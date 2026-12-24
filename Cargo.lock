@@ -2747,6 +2747,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "form_urlencoded",

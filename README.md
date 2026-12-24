@@ -43,6 +43,7 @@ Complete configurations to start from:
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
+| [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
 
 One for each protocol, which takes queries with it and also asks the upstream
 server with it. To offer several, put their listeners into one file.
@@ -204,6 +205,30 @@ close open connections. Those are closed after 5 minutes without data. HTTP/3
 isn't forwarded, browsers use HTTP/2 instead. The metrics are
 `routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
 `direct`, and `.error`.
+
+## HTTP and SOCKS5 proxies
+
+Listeners with `protocol = "http-proxy"` (port 3128) and `protocol = "socks5"`
+(port 1080) are for clients that are set to use a proxy, for any site. They
+aren't in RouteDNS. See [examples/proxies.toml](examples/proxies.toml).
+
+- `users`: `["name:password", "${NAME}"]`, where the second one is an environment
+  variable with both. The metrics count the connections of each user. A wrong
+  password is only answered after a second.
+- `allowed-net`: the addresses that may connect. Without `users`, these are all
+  that is needed to use the proxy, so one of the two has to be there. With both,
+  clients need both.
+- `resolver` finds the addresses of the sites, with its blocklists. Local
+  networks can't be reached.
+- `names` and `ports` are the only ones that clients can use. `names` are like
+  those of the SNI proxy, and then sites can't be asked for by address. Without
+  `ports`, it is all but 25, which spammers would use.
+
+The HTTP proxy takes `CONNECT` and requests for `http://` sites. SOCKS5 only has
+TCP, neither UDP nor `BIND`. The login isn't encrypted on the way to the proxy,
+which is how clients do it, so use passwords that are for nothing else. Limits,
+bans, idle connections and metrics are as for the SNI proxy, but `.forward`
+counts by user.
 
 ## Docker
 
@@ -438,6 +463,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `deploy/test/run.py IMAGE` | every push | The image behind HAProxy and with Valkey, on x86-64 and ARM64 |
 | `tests/examples.py` | every push | All examples are valid, and the complete ones do what they say |
 | `tests/interop.py` | pull requests | kdig, curl, dnsproxy and RouteDNS with our server, and our client with theirs |
+| `tests/proxies.py` | pull requests | The SNI, HTTP and SOCKS5 proxies with curl, through to sites. Needs root |
 | `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
 | `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |
 | `tests/load.py` | every night | Speed compared with RouteDNS, lost queries, memory. Needs a release build: `ROUTEDNS_RS=target/release/routedns-rs` |

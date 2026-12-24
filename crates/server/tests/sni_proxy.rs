@@ -9,7 +9,7 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rdns_core::metrics::Metrics;
 use routedns_rs::config::Config;
 use routedns_rs::pipeline::build;
-use routedns_rs::sni_proxy::SniProxy;
+use routedns_rs::proxy::{ProxyListener, ProxyMetrics};
 use rustls::pki_types::{PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -150,7 +150,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    async fn start(routes: &str, edit: impl FnOnce(&mut SniProxy)) -> Self {
+    async fn start(routes: &str, edit: impl FnOnce(&mut ProxyListener)) -> Self {
         let config = format!(
             "[listeners.dns]\nprotocol = 'udp'\naddress = '127.0.0.1:0'\nresolver = 'drop'\n\
              [groups.drop]\ntype = 'drop'\n\
@@ -161,10 +161,10 @@ impl Proxy {
              routes = [{routes}]"
         );
         let mut pipeline = build(Config::parse(&config).unwrap()).unwrap();
-        let mut proxy = pipeline.proxies.pop().unwrap();
+        let mut proxy = pipeline.sni_proxies.pop().unwrap();
         let metrics = Arc::new(Metrics::default());
-        proxy.metrics = routedns_rs::sni_proxy::SniProxyMetrics::new("sni", &metrics);
-        edit(&mut proxy);
+        proxy.listener.metrics = ProxyMetrics::new("sni", &metrics);
+        edit(&mut proxy.listener);
         let bound = proxy.bind().await.unwrap();
         let address = bound.local_addrs().unwrap()[0];
         let shutdown = CancellationToken::new();

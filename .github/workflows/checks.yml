@@ -30,6 +30,7 @@ jobs:
       - run: cargo build --locked --package routedns-rs
       - run: python3 tests/interop.py
       - run: sudo python3 tests/network.py
+      - run: sudo python3 tests/proxies.py
 
   fuzz:
     runs-on: ubuntu-24.04

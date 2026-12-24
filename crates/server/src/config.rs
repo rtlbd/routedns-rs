@@ -254,6 +254,10 @@ pub enum Listener {
         /// The first one that matches is used.
         routes: Vec<SniRoute>,
     },
+    /// For clients that are set to use an HTTP proxy.
+    HttpProxy(ForwardProxy),
+    /// For clients that are set to use a SOCKS5 proxy.
+    Socks5(ForwardProxy),
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
@@ -262,6 +266,22 @@ pub enum Listener {
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ForwardProxy {
+    pub address: ListenAddress,
+    /// Finds the addresses of the sites.
+    pub resolver: String,
+    /// Clients that may connect. Without it, there have to be `users`.
+    pub allowed_net: Option<Vec<IpNet>>,
+    /// `name:password` of those who may log in.
+    pub users: Option<Vec<String>>,
+    /// The only sites that clients may use, as in the routes of `sni-proxy`.
+    pub names: Option<Vec<String>>,
+    /// The only ports that clients may use.
+    pub ports: Option<Vec<u16>>,
 }
 
 #[derive(Debug, Deserialize)]
