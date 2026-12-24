@@ -1,0 +1,12 @@
+# Refuses every query. Shows the listener that HAProxy connects to:
+#   server routedns 127.0.0.1:5301 send-proxy-v2 set-proxy-v2-tlv-fmt(0xE1) %[var(txn.tenant_code)]
+[listeners.local-tcp]
+address = "127.0.0.1:5301"
+protocol = "tcp"
+resolver = "refused"
+allowed-net = ["0.0.0.0/0", "::/0"]
+proxy-protocol = true
+
+[groups.refused]
+type = "static-responder"
+rcode = 5

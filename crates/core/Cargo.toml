@@ -1,0 +1,16 @@
+[package]
+name = "rdns-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hickory-proto.workspace = true
+thiserror.workspace = true

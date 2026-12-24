@@ -1,0 +1,82 @@
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use routedns_rs::config::Config;
+use routedns_rs::pipeline;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+/// How long queries in progress may take after a shutdown request. Docker
+/// kills a container 10 seconds after asking it to stop.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Multi-tenant DNS resolver.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Validate the configuration and exit.
+    #[arg(long)]
+    check: bool,
+    /// Configuration file.
+    config: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(tracing::Level::INFO.into())
+                .from_env()
+                .context("invalid RUST_LOG")?,
+        )
+        .init();
+
+    let args = Args::parse();
+    let path = args.config.display();
+    let text = std::fs::read_to_string(&args.config).with_context(|| format!("reading {path}"))?;
+    let listeners = Config::parse(&text)
+        .and_then(pipeline::build)
+        .with_context(|| path.to_string())?;
+    if args.check {
+        println!("{path}: configuration is valid");
+        return Ok(());
+    }
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let shutdown = CancellationToken::new();
+    let mut sockets = Vec::new();
+    // Bind everything first: starting with only some listeners is worse than
+    // not starting.
+    for listener in listeners {
+        let socket = listener
+            .bind()
+            .await
+            .with_context(|| format!("listener {:?} on {}", listener.id, listener.address))?;
+        sockets.push((listener, socket));
+    }
+    let mut running = JoinSet::new();
+    for (listener, socket) in sockets {
+        running.spawn(listener.serve(socket, shutdown.clone()));
+    }
+
+    tokio::select! {
+        _ = terminate.recv() => {}
+        result = tokio::signal::ctrl_c() => result?,
+    }
+    info!("shutting down");
+    shutdown.cancel();
+    if timeout(DRAIN_TIMEOUT, running.join_all()).await.is_err() {
+        warn!("some queries didn't finish in time");
+    }
+    Ok(())
+}

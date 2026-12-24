@@ -1,0 +1,15 @@
+# This project is proprietary: a GPL or AGPL dependency must fail the build.
+[licenses]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
