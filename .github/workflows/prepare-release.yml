@@ -1,0 +1,78 @@
+# The start of a release: Actions > Prepare release > Run workflow. It opens a
+# pull request with the new version. After that is merged, ci.yml publishes the
+# image and drafts the release.
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'Fixes: patch. New features: minor. Changes that need another configuration: major'
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # to start the tests of the new branch
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KIND: ${{ inputs.kind }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are made from main"
+          exit 1
+      - uses: actions/checkout@v7
+      - name: The tests of main have to be green
+        run: |
+          for workflow in ci.yml checks.yml; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&branch=main" \
+              --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+            echo "$workflow: $result"
+            if [ "$result" != success ]; then
+              echo "::error::$workflow is $result for the last commit of main"
+              exit 1
+            fi
+          done
+      - name: Change the version
+        run: |
+          version="v$(deploy/release.py "$KIND")"
+          if gh release view "$version" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "$version" >/dev/null; then
+            echo "::error::There is a release $version already"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "BRANCH=release/$version" >> "$GITHUB_ENV"
+      - name: Push the branch and test it
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --create "$BRANCH"
+          git commit --all --message "Release $VERSION"
+          git push --force origin "$BRANCH" # may be there from an earlier try
+          gh workflow run ci.yml --ref "$BRANCH"
+      - name: Open the pull request
+        run: |
+          cat > body.md <<END
+          Merging this publishes the image \`ghcr.io/$GITHUB_REPOSITORY:$VERSION\` if all tests pass, and drafts the release.
+          \`latest\` only changes when the release is published.
+          END
+          url=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // ""')
+          if [ -z "$url" ] && ! url=$(gh pr create --base main --head "$BRANCH" --title "Release $VERSION" --body-file body.md); then
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
+            echo "::warning::GitHub Actions may not open pull requests here. Open it yourself: $url"
+          fi
+          echo "[Release $VERSION]($url)" >> "$GITHUB_STEP_SUMMARY"

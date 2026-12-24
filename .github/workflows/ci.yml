@@ -3,11 +3,16 @@ name: CI
 on:
   push:
     branches: ['**']
-    tags: ['v*.*.*']
   pull_request:
+  # Used by prepare-release.yml, as branches that a workflow pushes start nothing.
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# One at a time on main, so that a version is only released once.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
 
 jobs:
   test:
@@ -20,6 +25,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --locked --package routedns-rs
       - run: python3 tests/examples.py
+      - run: deploy/release.py # fails if the version isn't the same everywhere
 
   dependencies:
     runs-on: ubuntu-latest
@@ -27,6 +33,44 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  # Decides whether this is a release: on main, when there is no image yet of
+  # the version in Cargo.toml.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: plan
+        run: |
+          version="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::12}" release=
+          if [ "$GITHUB_EVENT_NAME $GITHUB_REF" = "push refs/heads/main" ]; then
+            number=$(deploy/release.py)
+            if [ "$number" = 0.1.0 ]; then
+              echo "0.1.0 is from before there were releases"
+            elif error=$(docker buildx imagetools inspect "ghcr.io/$GITHUB_REPOSITORY:v$number" 2>&1 >/dev/null); then
+              echo "v$number is released already"
+            elif [[ "$error" == *": not found"* ]]; then
+              version="v$number" release="v$number"
+            else
+              echo "$error"
+              exit 1
+            fi
+          fi
+          echo "building $version"
+          printf 'version=%s\nrelease=%s\n' "$version" "$release" >> "$GITHUB_OUTPUT"
 
   # Builds the image and tests it behind HAProxy, on both kinds of processors.
   image:
@@ -38,44 +82,48 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    needs: [test, dependencies]
+    needs: [test, dependencies, plan]
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - name: Build
         run: |
           docker build \
-            --build-arg VERSION="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::12}" \
+            --build-arg VERSION="$VERSION" \
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$VERSION" \
             --tag "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" .
+          test "$(docker run --rm "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" --version)" = "routedns-rs $VERSION"
       - name: Test behind HAProxy
         run: deploy/test/run.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker push "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
 
-  # Images of main and of version tags get their name in the private registry
-  # when both work. Docker then takes the one for its processor.
+  # Images of main get their name in the registry when both work. Docker then
+  # takes the one for its processor. "latest" is only changed by release.yml.
   publish:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: image
+    needs: [plan, image]
     permissions:
       packages: write
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      RELEASE: ${{ needs.plan.outputs.release }}
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -83,6 +131,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then name="$GITHUB_REF_NAME"; else name=latest; fi
-          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:$name" \
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:main" ${RELEASE:+--tag "$IMAGE:$RELEASE"} \
             "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+
+  # The release is only visible to others, and "latest", once someone publishes it.
+  draft:
+    if: needs.plan.outputs.release != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [plan, publish]
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: ${{ needs.plan.outputs.release }}
+    steps:
+      - run: |
+          if gh release view "$RELEASE" >/dev/null 2>&1; then
+            echo "there is a release $RELEASE already"
+            exit
+          fi
+          notes="Image: \`ghcr.io/$GITHUB_REPOSITORY:$RELEASE\` for x86-64 and ARM64"
+          url=$(gh release create "$RELEASE" --draft --target "$GITHUB_SHA" --title "$RELEASE" --notes "$notes" --generate-notes)
+          echo "[Check and publish $RELEASE]($url)" >> "$GITHUB_STEP_SUMMARY"
