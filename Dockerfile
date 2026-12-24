@@ -3,6 +3,7 @@ FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+COPY third-party third-party
 ARG VERSION=dev
 RUN ROUTEDNS_RS_VERSION="$VERSION" cargo build --release --locked --package routedns-rs
 
