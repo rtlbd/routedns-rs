@@ -1,9 +1,11 @@
 //! DNS over QUIC (RFC 9250): one connection, and a stream for each query.
 
+use std::future::poll_fn;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::pin::{Pin, pin};
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,7 +13,8 @@ use hickory_proto::op::{Message, OpCode};
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
-    ClientConfig, Connection, Endpoint, ReadError, ReadExactError, TransportConfig, WriteError,
+    AsyncTimer, AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, ReadError,
+    ReadExactError, RecvStream, Runtime, SendStream, TokioRuntime, TransportConfig, WriteError,
 };
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad};
@@ -23,6 +26,9 @@ use crate::{PADDING_BLOCK, Stats};
 
 /// Reopening a connection is cheap, so there is no need to keep it alive.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a query waits for a stream before it gets a new connection. Servers
+/// allow about a hundred at a time, and some don't notice the end of each.
+const STREAM_WAIT: Duration = Duration::from_millis(100);
 /// Error codes of DNS over QUIC.
 const NO_ERROR: u32 = 0;
 const PROTOCOL_ERROR: u32 = 2;
@@ -63,6 +69,46 @@ pub(crate) struct Open {
     pub(crate) connection: Connection,
     /// False while queries are sent as early data.
     ready: watch::Receiver<bool>,
+    gate: Gate,
+}
+
+/// Lets either the connection or one query do something, but not both at once.
+///
+/// Otherwise the connection could send a query before it is marked as the end
+/// of its stream, which then follows in another packet. Servers that only read
+/// the query, such as RouteDNS, never see that, and count the stream as open
+/// forever. After about 65,000 queries none was left.
+#[derive(Debug, Clone, Default)]
+struct Gate(Arc<std::sync::Mutex<()>>);
+
+impl Gate {
+    async fn run<T>(&self, future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        poll_fn(|context| {
+            let _hold = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            future.as_mut().poll(context)
+        })
+        .await
+    }
+}
+
+impl Runtime for Gate {
+    fn new_timer(&self, at: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(at)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let gate = self.clone();
+        tokio::spawn(async move { gate.run(future).await });
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(socket)
+    }
+
+    fn now(&self) -> Instant {
+        TokioRuntime.now()
+    }
 }
 
 enum Failure {
@@ -115,7 +161,10 @@ impl Connector {
             SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
         };
         // It lives as long as the connection.
-        let endpoint = Endpoint::client(local)?;
+        let gate = Gate::default();
+        let socket = UdpSocket::bind(local)?;
+        let runtime = Arc::new(gate.clone());
+        let endpoint = Endpoint::new(EndpointConfig::default(), None, socket, runtime)?;
         let mut connecting = endpoint
             .connect_with(self.config.clone(), address, &self.server_name)
             .map_err(io::Error::other)?;
@@ -128,7 +177,11 @@ impl Connector {
                         debug!(accepted, "handshake with early data finished");
                         sender.send_replace(true);
                     });
-                    return Ok(Open { connection, ready });
+                    return Ok(Open {
+                        connection,
+                        ready,
+                        gate,
+                    });
                 }
                 Err(unchanged) => connecting = unchanged,
             }
@@ -136,6 +189,7 @@ impl Connector {
         Ok(Open {
             connection: connecting.await?,
             ready: watch::channel(true).1,
+            gate,
         })
     }
 }
@@ -181,6 +235,18 @@ impl QuicClient {
         Ok(open)
     }
 
+    /// Lets others open a new connection. Queries on this one can still finish.
+    async fn retire(&self, connection: &Connection) {
+        let mut current = self.current.lock().await;
+        let id = connection.stable_id();
+        if current
+            .as_ref()
+            .is_some_and(|open| open.connection.stable_id() == id)
+        {
+            *current = None;
+        }
+    }
+
     async fn exchange(&self, frame: &[u8], early: bool) -> Result<Vec<u8>, Failure> {
         let mut result = Err(Failure::Retry(String::new()));
         // The server may close a connection just as it is used again, or
@@ -195,7 +261,15 @@ impl QuicClient {
                 let _ = open.ready.wait_for(|ready| *ready).await;
             }
             let watchdog = CloseIfSilent::new(&open.connection);
-            result = ask(&open.connection, frame).await;
+            result = match timeout(STREAM_WAIT, open.connection.open_bi()).await {
+                Ok(Ok(streams)) => ask(streams, &open.gate, frame).await,
+                Ok(Err(error)) => Err(Failure::Retry(error.to_string())),
+                Err(_) => {
+                    debug!(host = self.connector.host, "no free stream");
+                    self.retire(&open.connection).await;
+                    Err(Failure::Retry("no free stream".into()))
+                }
+            };
             watchdog.finished();
             if !matches!(result, Err(Failure::Retry(_))) {
                 break;
@@ -235,7 +309,11 @@ impl Drop for CloseIfSilent<'_> {
     }
 }
 
-async fn ask(connection: &Connection, frame: &[u8]) -> Result<Vec<u8>, Failure> {
+async fn ask(
+    (mut send, mut receive): (SendStream, RecvStream),
+    gate: &Gate,
+    frame: &[u8],
+) -> Result<Vec<u8>, Failure> {
     let retry = |error: &dyn std::fmt::Display| Failure::Retry(error.to_string());
     let write = |error: WriteError| match error {
         WriteError::ConnectionLost(_) | WriteError::ZeroRttRejected => retry(&error),
@@ -247,10 +325,14 @@ async fn ask(connection: &Connection, frame: &[u8]) -> Result<Vec<u8>, Failure> 
         }
         _ => Failure::Final("read", error.to_string()),
     };
-    let (mut send, mut receive) = connection.open_bi().await.map_err(|e| retry(&e))?;
-    send.write_all(frame).await.map_err(write)?;
-    // Only fails if it was finished before.
-    let _ = send.finish();
+    gate.run(async {
+        send.write_all(frame).await?;
+        // Only fails if it was finished before.
+        let _ = send.finish();
+        Ok(())
+    })
+    .await
+    .map_err(write)?;
     let mut len = [0; 2];
     receive.read_exact(&mut len).await.map_err(read)?;
     let mut wire = vec![0; u16::from_be_bytes(len).into()];

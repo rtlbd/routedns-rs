@@ -1,0 +1,51 @@
+# DNS over DTLS (RFC 8094, UDP port 853). Hardly anything else than RouteDNS uses
+# it, and there are no public servers. For new setups, DoQ is the better choice.
+#
+# It uses the same port as DoQ, so only one of them can have port 853.
+#
+# The certificate, for example from Let's Encrypt, has to be readable for the
+# user with ID 1000, which the image uses. Restart the server when it is renewed.
+# The key has to be one for ECDSA with P-256, or for Ed25519, but not RSA.
+
+# Without this, the number of connections isn't limited. "address" is for each
+# client. These are the defaults.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.dtls]
+address = ":853"
+protocol = "dtls"
+resolver = "cache"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+[resolvers.upstream]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+
+# The other side, which usually runs on another machine, for example at home. It
+# takes plain DNS and sends it to the server above.
+[listeners.local]
+address = "127.0.0.1:53"
+protocol = "udp"
+resolver = "own-server"
+
+[listeners.local-tcp]
+address = "127.0.0.1:53"
+protocol = "tcp"
+resolver = "own-server"
+
+[resolvers.own-server]
+address = "dns.example.com:853"
+protocol = "dtls"
+bootstrap-address = "192.0.2.53" # the address of the server
+query-timeout = 3

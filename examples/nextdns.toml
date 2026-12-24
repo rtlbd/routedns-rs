@@ -1,0 +1,51 @@
+# NextDNS with a profile of your own. Replace abc123 with its ID, and keep the ID
+# secret: whoever knows it can use the profile and fill its log.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+# Fewer queries count towards the limit of the free plan, but changes to the
+# profile take up to 10 minutes.
+[groups.cache]
+type = "cache"
+resolvers = ["ttl"]
+cache-negative-ttl = 300
+backend = { type = "memory", size = 50000 }
+
+[groups.ttl]
+type = "ttl-modifier"
+resolvers = ["nextdns"]
+ttl-min = 300
+ttl-max = 600
+
+# Three ways to the same profile. A server without the profile would answer
+# names that it blocks.
+[groups.nextdns]
+type = "fail-back"
+resolvers = ["nextdns-doq", "nextdns-doh", "nextdns-dot"]
+reset-after = 60
+
+[resolvers.nextdns-doq]
+address = "abc123.dns.nextdns.io:853"
+protocol = "doq"
+query-timeout = 3
+
+# "Office" is the name of the device in the log of NextDNS.
+[resolvers.nextdns-doh]
+address = "https://dns.nextdns.io/abc123/Office"
+protocol = "doh"
+query-timeout = 3
+
+[resolvers.nextdns-dot]
+address = "abc123.dns.nextdns.io:853"
+protocol = "dot"
+query-timeout = 3

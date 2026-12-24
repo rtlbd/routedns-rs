@@ -1,0 +1,86 @@
+# For an office: internal names come from the internal DNS servers, guests don't
+# see them, and all queries are logged.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "log"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "log"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8"]
+
+# One line of JSON for each query, to the standard output
+[groups.log]
+type = "query-log"
+resolvers = ["networks"]
+output-format = "json"
+
+[routers.networks]
+routes = [
+  { source = "10.0.50.0/24", resolver = "guests" },
+  { name = '(^|\.)corp\.example\.$', resolver = "internal" },
+  { name = '\.10\.in-addr\.arpa\.$', resolver = "internal" },
+  { resolver = "malware" },
+]
+
+# Without a blocklist-resolver, blocked names don't exist.
+[groups.guests]
+type = "blocklist-v2"
+resolvers = ["malware"]
+blocklist-format = "domain"
+blocklist = [".corp.example", ".10.in-addr.arpa"]
+
+[groups.malware]
+type = "blocklist-v2"
+resolvers = ["no-internal-addresses"]
+blocklist-refresh = 21600
+blocklist-source = [
+  { name = "hagezi-tif", format = "adblock", source = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.medium.txt", allow-failure = true },
+]
+edns0-ede = { code = 15, text = "{{ .Question }} is blocked, ask the IT department" }
+
+# Names from outside may not lead to addresses in the office (DNS rebinding).
+[groups.no-internal-addresses]
+type = "response-blocklist-ip"
+resolvers = ["cache"]
+blocklist = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7"]
+
+[groups.cache]
+type = "cache"
+resolvers = ["internet"]
+backend = { type = "memory", size = 100000 }
+
+[groups.internet]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+
+# Not cached, so that changes are seen at once
+[groups.internal]
+type = "fail-back"
+resolvers = ["internal-1", "internal-2"]
+reset-after = 30
+
+[resolvers.internal-1]
+address = "10.0.0.10:53"
+protocol = "udp"
+query-timeout = 2
+
+[resolvers.internal-2]
+address = "10.0.0.11:53"
+protocol = "udp"
+query-timeout = 2
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"

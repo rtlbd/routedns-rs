@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Asks public DNS servers with every protocol, to notice when they change or
-when our clients don't work with them. If routedns is in the PATH, it gets the
+when our clients don't work with them. Also loads the lists of the examples. If routedns is in the PATH, it gets the
 queries that failed as well, which shows whose mistake it is."""
 
+import re
 import shutil
 import time
+import urllib.request
 
-from common import NOERROR, NXDOMAIN, Lab, Report, ask_tcp, listener
+from common import NOERROR, NXDOMAIN, ROOT, Lab, Report, ask_tcp, listener
 
 UPSTREAMS = {
     "Google over UDP": ("udp", "8.8.8.8:53", ""),
@@ -21,6 +23,9 @@ UPSTREAMS = {
                                       'transport = "quic"\ndoh = { method = "GET" }'),
     "Cloudflare over ODoH": ("odoh", None, 'target = "https://odoh.cloudflare-dns.com/dns-query"'),
     "Quad9 over DoT": ("dot", "dns.quad9.net:853", 'bootstrap-address = "9.9.9.9"'),
+    "Cloudflare for families": ("dot", "family.cloudflare-dns.com:853", 'bootstrap-address = "1.1.1.3"'),
+    "CleanBrowsing for families": ("dot", "family-filter-dns.cleanbrowsing.org:853",
+                                   'bootstrap-address = "185.228.168.168"'),
     "AdGuard over DoQ": ("doq", "dns.adguard-dns.com:853", ""),
 }
 
@@ -50,8 +55,22 @@ def config(base):
     return text
 
 
+def lists():
+    """The addresses of all lists in the examples."""
+    texts = [path.read_text() for path in (ROOT / "examples").rglob("*.toml")]
+    return sorted({url for text in texts for url in re.findall(r'source = "(https://[^"]+)"', text)})
+
+
+def rules(url):
+    """How many lines a list has that aren't comments."""
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return sum(line[:1] not in (b"", b"#", b"!") for line in map(bytes.strip, response))
+
+
 def main():
     report = Report()
+    for url in lists():
+        report.check(url, lambda: rules(url) > 10, True)
     with Lab() as lab:
         lab.resolver("client", config(5200))
         lab.wait_for(*range(5200, 5200 + len(UPSTREAMS)))

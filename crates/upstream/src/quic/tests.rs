@@ -1,5 +1,6 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use hickory_proto::op::{Edns, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::EdnsOption;
@@ -127,9 +128,17 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        Self::with_streams(100)
+    }
+
+    /// The server allows this many queries at the same time.
+    fn with_streams(count: u32) -> Self {
         let certificate = Certificate::new();
         let any = "127.0.0.1:0".parse().unwrap();
-        let endpoint = Endpoint::server(certificate.server(), any).unwrap();
+        let mut config = certificate.server();
+        let transport = Arc::get_mut(&mut config.transport).unwrap();
+        transport.max_concurrent_bidi_streams(count.into());
+        let endpoint = Endpoint::server(config, any).unwrap();
         let counts = Arc::new(Counts::default());
         tokio::spawn(serve(endpoint.clone(), counts.clone()));
         Self {
@@ -200,6 +209,68 @@ async fn shares_a_connection() {
     assert_eq!(setup.connections(), 1);
     assert_eq!(setup.metrics.counter("client.up.query").get(), 4);
     assert_eq!(setup.errors("querytimeout"), 1);
+}
+
+#[tokio::test]
+async fn opens_a_connection_if_no_stream_is_free() {
+    let setup = Setup::with_streams(1);
+    let client = setup.client("dns.test", false);
+    let (silent, a) = tokio::join!(ask(&client, "silent."), ask(&client, "a."));
+    assert!(silent.is_err());
+    a.unwrap();
+    ask(&client, "b.").await.unwrap();
+    assert_eq!(setup.connections(), 2);
+}
+
+/// Some servers never see the end of a stream if it comes after the query, and
+/// allow fewer and fewer queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sends_the_end_of_a_stream_with_the_query() {
+    let certificate = Certificate::new();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let endpoint = Endpoint::server(certificate.server(), any).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let late = Arc::new(AtomicUsize::new(0));
+    let count = late.clone();
+    tokio::spawn(async move {
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        while let Ok((mut send, mut receive)) = connection.accept_bi().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut frame = [0; 2 + 128];
+                receive.read_exact(&mut frame).await.unwrap();
+                let mut rest = [0; 1];
+                let mut end = pin!(receive.read(&mut rest));
+                let end = poll_fn(|context| Poll::Ready(end.as_mut().poll(context))).await;
+                count.fetch_add(end.is_pending().into(), Ordering::SeqCst);
+                frame[4] |= 0x80; // a response
+                send.write_all(&frame).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            });
+        }
+    });
+    let options = QuicOptions {
+        host: address.ip().to_string(),
+        port: address.port(),
+        timeout: Duration::from_secs(10),
+        server_name: "dns.test".into(),
+        tls: certificate.client(),
+        early_data: false,
+    };
+    let client = Arc::new(QuicClient::new("up", options, &Metrics::default()).unwrap());
+    let clients = (0..8).map(|_| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            for _ in 0..1000 {
+                ask(&client, "a.").await.unwrap();
+            }
+        })
+    });
+    for client in clients.collect::<Vec<_>>() {
+        client.await.unwrap();
+    }
+    assert_eq!(late.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

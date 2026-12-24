@@ -1,0 +1,75 @@
+# For a home network, on a small computer such as a Raspberry Pi: blocks ads and
+# trackers, and knows the names of the devices at home. Set its address as the
+# DNS server in the router.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "local-names"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "local-names"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+# Devices at home, as in /etc/hosts. The address also leads back to the name.
+[groups.local-names]
+type = "blocklist-v2"
+resolvers = ["router"]
+blocklist-format = "hosts"
+blocklist = [
+  "192.168.1.1 router.home.arpa",
+  "192.168.1.10 nas.home.arpa",
+  "192.168.1.20 printer.home.arpa",
+]
+
+# Other names and addresses at home are nobody's business outside.
+[routers.router]
+routes = [
+  { name = '(^|\.)home\.arpa\.$', resolver = "unknown" },
+  { name = '\.(10|168\.192|(1[6-9]|2[0-9]|3[01])\.172)\.in-addr\.arpa\.$', resolver = "unknown" },
+  { resolver = "ads" },
+]
+
+[groups.unknown]
+type = "static-responder"
+rcode = 3
+
+# The server also starts if a list can't be loaded, and tries it again later.
+[groups.ads]
+type = "blocklist-v2"
+resolvers = ["cache"]
+blocklist-refresh = 86400
+blocklist-source = [
+  { name = "adguard", format = "adblock", source = "https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/main/assets/filter_1.txt", allow-failure = true },
+  { name = "stevenblack", format = "hosts", source = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", allow-failure = true },
+]
+# If something doesn't work any more, allow its name here. A dot in front
+# includes all names below it.
+allowlist-format = "domain"
+allowlist = [".example.com"]
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 20000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["quad9", "cloudflare"]
+reset-after = 60
+
+# Also blocks names of malware
+[resolvers.quad9]
+address = "dns.quad9.net:853"
+protocol = "dot"
+bootstrap-address = "9.9.9.9"
+
+[resolvers.cloudflare]
+address = "https://cloudflare-dns.com/dns-query"
+protocol = "doh"
+bootstrap-address = "1.1.1.1"

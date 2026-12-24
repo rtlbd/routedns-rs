@@ -1,0 +1,42 @@
+# Runs one of the examples for port 53 on its own, without HAProxy. Copy this
+# file and the example to a folder, the example as config.toml, and then:
+#
+#   docker compose -f compose.standalone.yml run --rm --no-deps dns --check /etc/routedns-rs/config.toml
+#   docker compose -f compose.standalone.yml up -d
+services:
+  dns:
+    image: ${ROUTEDNS_RS_IMAGE:-ghcr.io/rtlbd/routedns-rs:latest}
+    restart: unless-stopped
+    environment:
+      - RUST_LOG=info
+      - TZ=${TZ:-Asia/Dhaka} # for routes that depend on the time
+    # Only IPv4: Docker can hide the addresses of IPv6 clients, and then
+    # allowed-net and rate limits don't work as they should.
+    ports:
+      - "0.0.0.0:53:53/udp"
+      - "0.0.0.0:53:53/tcp"
+      # For public-server.toml, use these instead, and probe port 853 below.
+      # The examples in protocols/ need only some of them, see the README.
+      # - "0.0.0.0:853:853/tcp"
+      # - "0.0.0.0:853:853/udp"
+      # - "0.0.0.0:443:443/tcp"
+      # - "0.0.0.0:443:443/udp"
+    volumes:
+      - ./config.toml:/etc/routedns-rs/config.toml:ro
+      # - ./certs:/certs:ro
+    # The container shouldn't ask itself for the addresses of upstream servers
+    # and blocklists.
+    dns: [1.1.1.1, 8.8.8.8]
+    # The image checks port 5301, which only exists behind HAProxy.
+    healthcheck:
+      test: ["CMD", "/routedns-rs", "--probe", "127.0.0.1:53"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 5
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "25m", max-file: "5" }

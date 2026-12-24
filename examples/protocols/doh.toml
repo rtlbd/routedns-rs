@@ -1,0 +1,34 @@
+# DNS over HTTPS (RFC 8484, TCP port 443) with HTTP/1.1 and HTTP/2: for browsers,
+# Windows and Apple devices. Looks like any other website from outside.
+#
+#   Browser: https://dns.example.com/dns-query
+#   kdig @dns.example.com +https=/dns-query +tls-hostname=dns.example.com example.com
+#
+# The certificate, for example from Let's Encrypt, has to be readable for the
+# user with ID 1000, which the image uses. Restart the server when it is renewed.
+
+# Without this, the number of connections isn't limited. "address" is for each
+# client. These are the defaults.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.doh]
+address = ":443"
+protocol = "doh"
+resolver = "cache"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+# For GET instead of POST, end the address with {?dns} and add
+# doh = { method = "GET" }
+[resolvers.upstream]
+address = "https://dns.google/dns-query"
+protocol = "doh"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

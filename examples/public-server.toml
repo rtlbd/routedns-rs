@@ -1,0 +1,107 @@
+# A public resolver with encryption, for everyone: DoT and DoQ (port 853), and
+# DoH with HTTP/2 and HTTP/3 (port 443). Open these ports for TCP and UDP.
+# There is no port 53, see private-dns.toml for the reason.
+#
+#   Android: Settings > Private DNS: dns.example.com
+#   Browser: https://dns.example.com/dns-query
+#
+# The certificate, for example from Let's Encrypt, has to be readable for the
+# user with ID 1000, which the image uses. Restart the server when it is renewed.
+
+# These are the defaults, and enough for a household behind one address. Raise
+# "address" if many clients share one, as with mobile networks.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh]
+address = ":443"
+protocol = "doh"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh3]
+address = ":443"
+protocol = "doh"
+transport = "quic"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+# Metrics at http://127.0.0.1:8080/routedns/vars. In a container, this is only
+# reachable for others that share its network.
+[listeners.metrics]
+address = "127.0.0.1:8080"
+protocol = "admin"
+
+[groups.rate-limit]
+type = "rate-limiter"
+resolvers = ["no-any"]
+limit-resolver = "refused"
+requests = 600
+window = 60
+prefix4 = 32
+prefix6 = 64
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+
+[routers.no-any]
+routes = [
+  { type = "ANY", resolver = "refused" },
+  { resolver = "cache" },
+]
+
+[groups.cache]
+type = "cache"
+resolvers = ["privacy"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+cache-harden-below-nxdomain = true
+backend = { type = "memory", size = 250000 }
+
+# Upstream servers don't get the network of the client.
+[groups.privacy]
+type = "ecs-modifier"
+resolvers = ["upstream"]
+ecs-op = "delete"
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["quad9", "cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.quad9]
+address = "dns.quad9.net:853"
+protocol = "dot"
+bootstrap-address = "9.9.9.9"
+query-timeout = 3
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

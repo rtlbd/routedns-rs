@@ -1,0 +1,91 @@
+# For a family: no adult sites, safe search, and no social media and games for
+# the devices of the children at night. Times are those of the TZ variable, such
+# as TZ=Asia/Dhaka.
+#
+# Children can use another DNS server, so also block ports 53 and 853 to the
+# internet in the router.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "no-bypass"
+allowed-net = ["127.0.0.0/8", "192.168.0.0/16"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "no-bypass"
+allowed-net = ["127.0.0.0/8", "192.168.0.0/16"]
+
+# Browsers and iPhones use this network's DNS server if these names don't
+# exist. The others are DNS servers that apps could use instead.
+[groups.no-bypass]
+type = "blocklist-v2"
+resolvers = ["who"]
+blocklist-format = "domain"
+blocklist = [
+  "use-application-dns.net",
+  "mask.icloud.com",
+  "mask-h2.icloud.com",
+  "dns.google",
+  ".cloudflare-dns.com",
+  ".quad9.net",
+  ".nextdns.io",
+  ".adguard-dns.com",
+]
+
+# The router has to give the devices of the children addresses in this network,
+# here 192.168.1.128 to 192.168.1.191.
+[routers.who]
+routes = [
+  { source = "192.168.1.128/26", after = "21:00", resolver = "bedtime" },
+  { source = "192.168.1.128/26", before = "07:00", resolver = "bedtime" },
+  { resolver = "safe-search" },
+]
+
+[groups.bedtime]
+type = "blocklist-v2"
+resolvers = ["safe-search"]
+blocklist-format = "domain"
+blocklist = [
+  ".facebook.com",
+  ".instagram.com",
+  ".tiktok.com",
+  ".tiktokv.com",
+  ".snapchat.com",
+  ".youtube.com",
+  ".googlevideo.com",
+  ".roblox.com",
+]
+
+# The search engines offer these names for it.
+[groups.safe-search]
+type = "replace"
+resolvers = ["cache"]
+replace = [
+  { from = '^www\.google\.(com|com\.bd|co\.uk|co\.in|ae)\.$', to = "forcesafesearch.google.com." },
+  { from = '^(www\.youtube\.com|m\.youtube\.com|youtubei\.googleapis\.com|youtube\.googleapis\.com|www\.youtube-nocookie\.com)\.$', to = "restrict.youtube.com." },
+  { from = '^www\.bing\.com\.$', to = "strict.bing.com." },
+  { from = '^(www\.)?duckduckgo\.com\.$', to = "safe.duckduckgo.com." },
+]
+
+[groups.cache]
+type = "cache"
+resolvers = ["family"]
+backend = { type = "memory", size = 20000 }
+
+# Both block adult sites and malware. Don't add a server that doesn't.
+[groups.family]
+type = "fail-back"
+resolvers = ["cloudflare-family", "cleanbrowsing-family"]
+reset-after = 60
+
+[resolvers.cloudflare-family]
+address = "family.cloudflare-dns.com:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.3"
+
+[resolvers.cleanbrowsing-family]
+address = "family-filter-dns.cleanbrowsing.org:853"
+protocol = "dot"
+bootstrap-address = "185.228.168.168"
