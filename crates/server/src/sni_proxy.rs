@@ -31,7 +31,7 @@ use crate::listener::accept_stream;
 /// Far more than clients send, also with post-quantum keys.
 const MAX_HELLO: usize = 16 * 1024;
 const MAX_CONNECT_RESPONSE: usize = 8 * 1024;
-const BUFFER: usize = 16 * 1024;
+const BUFFER: usize = 64 * 1024;
 /// HTTP proxies are asked for this port, since only the name is known.
 const HTTPS: u16 = 443;
 
