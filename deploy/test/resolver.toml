@@ -1,0 +1,19 @@
+[listeners]
+local-tcp = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "query-log", proxy-protocol = true }
+local-tcp-inactive = { protocol = "tcp", address = "0.0.0.0:5302", resolver = "bd-split-inactive", proxy-protocol = true }
+admin = { protocol = "admin", address = "0.0.0.0:443", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+
+[groups]
+query-log = { type = "query-log", resolvers = ["tenant-rate-limit"], output-format = "json" }
+tenant-rate-limit = { type = "tenant-rate-limiter", resolvers = ["adblock"], requests = 5, window = 86400 }
+adblock = { type = "blocklist-v2", resolvers = ["bd-split"], blocklist = ["0.0.0.0 ads.example"], blocklist-format = "hosts" }
+bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-lb", blocklist = [".bd"] }
+bd-split-inactive = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"] }
+nxdomain = { type = "static-responder", rcode = 3 }
+global-cache = { type = "cache", resolvers = ["global"] }
+bd-lb = { type = "fail-back", resolvers = ["bd1", "bd2"] }
+
+[resolvers]
+global = { protocol = "dot", address = "haproxy:854", server-name = "dns.test", ca = "/certs/ca.pem" }
+bd1 = { protocol = "tcp", address = "bd1:5302" }
+bd2 = { protocol = "tcp", address = "upstream:5302" }

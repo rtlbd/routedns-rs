@@ -22,8 +22,10 @@ proxy-protocol = true
 
 # Metrics at /routedns/vars
 [listeners.local-admin]
-address = "127.0.0.1:5380"
+address = "0.0.0.0:443"
 protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
 
 
 # --- Active tenants ---

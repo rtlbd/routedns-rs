@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Tests a container image behind a real HAProxy, with fake upstream servers.
+
+Usage: deploy/test/run.py IMAGE
+"""
+
+import json
+import os
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CERTS = HERE / "generated"
+NOERROR, NXDOMAIN, REFUSED = 0, 3, 5
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout
+
+
+def compose(*args):
+    return run("docker", "compose", "--project-directory", str(HERE), "-f", str(HERE / "compose.yml"), *args)
+
+
+def make_certificates():
+    shutil.rmtree(CERTS, ignore_errors=True)
+    CERTS.mkdir()
+    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    (CERTS / "ext").write_text("subjectAltName=DNS:dns.test,DNS:*.dns.test\nbasicConstraints=CA:FALSE\nauthorityKeyIdentifier=keyid\n")
+    commands = [
+        ["req", "-x509", *key, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=test",
+         "-addext", "keyUsage=critical,keyCertSign"],
+        ["req", *key, "-keyout", "key.pem", "-out", "csr", "-subj", "/CN=dns.test"],
+        ["x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+         "-days", "2", "-extfile", "ext", "-out", "cert.pem"],
+    ]
+    for command in commands:
+        run("openssl", *command, cwd=CERTS)
+    (CERTS / "haproxy.pem").write_text((CERTS / "cert.pem").read_text() + (CERTS / "key.pem").read_text())
+    # The containers run as other users. These keys are only for this test.
+    for path in CERTS.iterdir():
+        path.chmod(0o644)
+
+
+def port(service, number):
+    return int(compose("port", service, str(number)).strip().rsplit(":", 1)[1])
+
+
+def receive(stream, size):
+    data = b""
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        data += chunk
+    return data
+
+
+def ask(tenant, name):
+    """The response code and the last byte of the address in the answer."""
+    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+    query = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + question
+    with socket.create_connection(("127.0.0.1", DOT), timeout=10) as plain:
+        with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
+            stream.sendall(struct.pack("!H", len(query)) + query)
+            response = receive(stream, struct.unpack("!H", receive(stream, 2))[0])
+    number, flags, _, answers = struct.unpack("!4H", response[:8])
+    assert number == 7, response
+    return flags & 15, response[-1] if answers else None
+
+
+def expect(what, actual, expected):
+    if actual != expected:
+        raise AssertionError(f"{what}: expected {expected}, got {actual}")
+    print(f"ok  {what}")
+
+
+def wait_until(what, condition, seconds=40):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out: {what}")
+        time.sleep(0.3)
+    print(f"ok  {what}")
+
+
+def inspect(service, template):
+    return run("docker", "inspect", "-f", template, compose("ps", "-aq", service).strip()).strip()
+
+
+def haproxy_sees_both_listeners():
+    with urllib.request.urlopen(f"http://127.0.0.1:{STATS}/;csv", timeout=5) as response:
+        rows = [line.split(",") for line in response.read().decode().splitlines()]
+    states = [row[17] for row in rows if row[0].startswith("bk_dot") and row[1] == "routedns"]
+    return states == ["UP", "UP"]
+
+
+def test():
+    wait_until("container is healthy", lambda: inspect("routedns", "{{.State.Health.Status}}") == "healthy")
+    wait_until("HAProxy health checks pass", haproxy_sees_both_listeners)
+
+    expect("global name over DoT upstream", ask("acme", "www.example.com"), (NOERROR, 1))
+    expect("Bangladeshi name", ask("acme", "www.gov.bd"), (NOERROR, 2))
+    expect("blocked name", ask("acme", "ads.example"), (NXDOMAIN, None))
+    expect("expired tenant, global name", ask("expired", "www.example.com"), (NOERROR, 1))
+    expect("expired tenant, Bangladeshi name", ask("expired", "www.gov.bd"), (NXDOMAIN, None))
+    codes = [ask("BUSY", "www.example.com")[0] for _ in range(6)]
+    expect("tenant limit", codes, [NOERROR] * 5 + [REFUSED])
+    compose("stop", "bd1")
+    expect("fail over to the next server", ask("other", "other.gov.bd"), (NOERROR, 2))
+
+    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+    context.check_hostname = False
+    with urllib.request.urlopen(f"https://127.0.0.1:{ADMIN}/routedns/vars", context=context, timeout=5) as response:
+        metrics = json.load(response)
+    expect("metrics per tenant", metrics["routedns.tenant.queries"], {"acme": 3, "busy": 5, "other": 1})
+    expect("fail-over metric", metrics["routedns.router.bd-lb.failure"], {"bd1": 1})
+
+    compose("stop", "routedns")
+    expect("stops cleanly", inspect("routedns", "{{.State.ExitCode}}"), "0")
+    container = compose("ps", "-aq", "routedns").strip()
+    # Only standard output, where the log collector finds the events.
+    events = [json.loads(line) for line in run("docker", "logs", container).splitlines()]
+    expect("query log", [e["tenant"] for e in events], ["acme"] * 3 + ["busy"] * 6 + ["other"])
+    haproxy = inspect("haproxy", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{end}}").split()
+    # The test connects through the gateway of the network.
+    expect("client address, not that of HAProxy", {e["client_ip"] for e in events}, {haproxy[1]})
+
+
+os.environ["IMAGE"] = sys.argv[1]
+make_certificates()
+try:
+    compose("up", "-d")
+    DOT, STATS, ADMIN = port("haproxy", 853), port("haproxy", 8404), port("routedns", 443)
+    test()
+    print("all passed")
+except BaseException as error:
+    print(compose("logs", "--no-color", "--tail", "60"))
+    print(getattr(error, "stderr", "") or "")
+    raise
+finally:
+    compose("down", "-v", "--timeout", "3")
+    shutil.rmtree(CERTS, ignore_errors=True)

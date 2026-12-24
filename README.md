@@ -8,8 +8,8 @@ Proprietary: see [LICENSE](LICENSE).
 ## Status
 
 Phase 1. It resolves names and has everything that the production pipeline
-needs except what phase 2 lists. It hasn't run behind HAProxy or with the real
-upstream servers yet, so try it with a small share of the traffic first.
+needs except what phase 2 lists. The image is tested behind HAProxy, but
+it hasn't run with the real upstream servers yet. Try it on staging first.
 
 | Phase | Content | State |
 |---|---|---|
@@ -34,6 +34,25 @@ as it is supported. `RUST_LOG=debug` shows why connections are closed.
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
 are.
+
+## Docker
+
+```sh
+docker build -t routedns-rs .
+deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
+```
+
+CI does the same and pushes the images of `main` (`latest`) and of version tags
+to `ghcr.io/rtlbd/routedns-rs`. Keep that package private.
+
+[deploy/compose.routedns.yml](deploy/compose.routedns.yml) runs the image in
+place of RouteDNS in the stack of routedns-core. Before using it, note that:
+
+- The configuration is `examples/tenants.toml`. Changes to
+  `routedns/config.toml`, by hand or through routedns-api, have no effect, and
+  the API reports that a reload timed out.
+- A changed configuration needs a restart of the container.
+- The cache is empty after a restart, until there is a Valkey cache.
 
 ## Compared with RouteDNS
 
@@ -68,6 +87,7 @@ are.
 | `crates/cache` | Memory cache |
 | `crates/upstream` | Clients for DNS over TCP and TLS |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
+| `deploy` | Compose file for routedns-core, image test |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
 
 ## A/B comparison

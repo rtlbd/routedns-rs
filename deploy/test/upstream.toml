@@ -1,0 +1,20 @@
+# Port 5301 is a global server, 5302 a Bangladeshi one.
+[listeners]
+global = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "global" }
+bangladesh = { protocol = "tcp", address = "0.0.0.0:5302", resolver = "bangladesh" }
+
+[groups.global]
+type = "blocklist-v2"
+resolvers = ["nxdomain"]
+blocklist-format = "hosts"
+blocklist = ["192.0.2.1 www.example.com", "192.0.2.1 www.gov.bd"]
+
+[groups.bangladesh]
+type = "blocklist-v2"
+resolvers = ["nxdomain"]
+blocklist-format = "hosts"
+blocklist = ["192.0.2.2 www.gov.bd", "192.0.2.2 other.gov.bd"]
+
+[groups.nxdomain]
+type = "static-responder"
+rcode = 3
