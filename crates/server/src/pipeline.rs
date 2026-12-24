@@ -43,12 +43,14 @@ use crate::config::{
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
+use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sni_proxy::{self, SniProxy};
+use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
@@ -116,7 +118,16 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             "device-lock: devices and ttl must not be 0"
         );
         let ttl = Duration::from_secs(lock.ttl.into());
-        let devices = Arc::new(DeviceLock::new(lock.devices, ttl));
+        let mut devices = DeviceLock::new(lock.devices, ttl);
+        let has_report = lock.report.is_some();
+        if let Some(report) = lock.report {
+            let report = device_report(report, &metrics).context("device-lock.report")?;
+            devices = devices.with_report(report);
+        }
+        let devices = Arc::new(devices);
+        if has_report {
+            builder.services.push(devices.clone());
+        }
         if let Some(token) = lock.reset_token {
             let token = from_environment(token, |name| std::env::var(name).ok())
                 .context("device-lock: reset-token")?;
@@ -136,7 +147,20 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         );
         let refresh = Duration::from_secs(tenants.refresh);
         let (map, suspended) = (tenants.map, tenants.suspended_map);
-        let tenants = Arc::new(Tenants::new(&tenants.zone, map, suspended, refresh));
+        let source = tenants.source.map(|source| {
+            let options = tenant_source::Options {
+                url: from_environment(source.url, |name| std::env::var(name).ok())?,
+                key: from_environment(source.key, |name| std::env::var(name).ok())?,
+                interval: Duration::from_secs(source.interval),
+                max_shrink: source.max_shrink,
+                time_zone: source.time_zone,
+            };
+            tenant_source::Source::new(options, &metrics)
+        });
+        let source = source.transpose().context("tenants.source")?;
+        let zone = &tenants.zone;
+        let tenants = Tenants::new(zone, map, suspended, refresh, source, &metrics);
+        let tenants = Arc::new(tenants);
         builder.services.push(tenants.clone());
         builder.tenants = Some(tenants);
     }
@@ -452,6 +476,13 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn device_report(report: config::DeviceReport, metrics: &Metrics) -> anyhow::Result<Report> {
+    let url = from_environment(report.url, |name| std::env::var(name).ok())?;
+    let key = from_environment(report.key, |name| std::env::var(name).ok())?;
+    let interval = Duration::from_secs(report.interval);
+    Report::new(&url, &key, interval, metrics)
 }
 
 fn log_format(format: config::LogFormat) -> LogFormat {

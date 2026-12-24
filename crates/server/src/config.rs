@@ -56,6 +56,38 @@ pub struct Tenants {
     /// How often to read them, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+    /// Writes `map` with the tenants from there.
+    pub source: Option<TenantSource>,
+}
+
+/// The API of the customer database, which the tenant-updater asks as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TenantSource {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How often to ask it, in seconds.
+    #[serde(default = "default_source_interval")]
+    pub interval: u64,
+    /// The new list is refused if more tenants are missing, in percent.
+    #[serde(default = "default_max_shrink")]
+    pub max_shrink: u8,
+    /// Of expiry times that don't name one.
+    #[serde(default = "default_time_zone")]
+    pub time_zone: String,
+}
+
+fn default_source_interval() -> u64 {
+    60
+}
+
+fn default_max_shrink() -> u8 {
+    50
+}
+
+fn default_time_zone() -> String {
+    "Asia/Dhaka".into()
 }
 
 /// Addresses that don't get answers from any listener.
@@ -100,6 +132,25 @@ pub struct DeviceLock {
     pub ttl: u32,
     /// With this token, the API can free the places through an admin listener.
     pub reset_token: Option<String>,
+    /// Lists the devices in the API.
+    pub report: Option<DeviceReport>,
+}
+
+/// The API of the customer database, which the device-binder uses as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DeviceReport {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How soon to report a device again, in seconds. The API forgets those
+    /// that it doesn't hear of.
+    #[serde(default = "default_report_interval")]
+    pub interval: u64,
+}
+
+fn default_report_interval() -> u64 {
+    240
 }
 
 impl Default for DeviceLock {
@@ -108,6 +159,7 @@ impl Default for DeviceLock {
             devices: 3,
             ttl: 600,
             reset_token: None,
+            report: None,
         }
     }
 }

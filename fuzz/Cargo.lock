@@ -2708,6 +2708,7 @@ dependencies = [
  "rdns-proxy-protocol",
  "rdns-upstream",
  "regex",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",

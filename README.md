@@ -72,6 +72,7 @@ Complete configurations to start from:
 | [office](examples/office.toml) | Internal names, guests, logs |
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
+| [tenant-server](examples/tenant-server.toml) | Customers with their own names, from the API of your database, without HAProxy |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
 | [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
@@ -126,6 +127,28 @@ For the second way, `[tenants]` names the files that HAProxy uses as well:
   expired one (`0`) by `inactive-resolver`, and others can't connect.
 - `suspended-map` is `suspended.map`. Its tenants can't connect.
 
+With `[tenants.source]`, the server writes `map` itself, with the tenants from
+the API of the customer database. This replaces the `tenant-updater` of
+routedns-core, and asks the same API. See
+[examples/tenant-server.toml](examples/tenant-server.toml).
+
+- `url` and `key` are its `MAP_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- `interval`: how often to ask, 60 seconds by default. The new list is used at
+  once, and written to `map`. A tenant whose `expires_at` is over becomes
+  inactive in time, even if the API doesn't work.
+- If the API doesn't work, the previous list stays, also after a restart. Keep
+  `map` on a volume for that. In the image, `/data` is meant for it.
+- `max-shrink`: an empty list, or one with more than 50% fewer tenants, is
+  refused. 100 allows everything.
+- `time-zone`, for times without one, is `Asia/Dhaka` by default.
+- Metrics: `routedns.tenants.status` has the number of tenants,
+  `routedns.tenants.source.updated` the time when the list was last
+  up to date, and `routedns.tenants.source.failure` counts failures. Set an alert
+  for an old `updated`.
+- Don't use it for a file that `tenant-updater` writes as well. With HAProxy, use
+  that: it also changes the map in the memory of HAProxy, and removes the
+  addresses of expired tenants from RouteProxy. This server does neither.
+
 The files are read every 5 seconds (`refresh`). Changes also apply to open
 connections. If a file can't be read, the previous tenants stay, and at the
 start there are none. A change that is only made in the memory of HAProxy, as
@@ -135,8 +158,8 @@ An HTTPS request for another host than the server name gets status 421, so
 that a client doesn't use the connection of one tenant for another.
 
 Clients that don't come through HAProxy aren't added to the allowlist of
-RouteProxy, or reported to `device-binder`, so the API doesn't list their
-devices.
+RouteProxy. The API only lists their devices with
+[`[device-lock.report]`](#device-lock).
 
 ## Certificates
 
@@ -213,6 +236,19 @@ X-Internal-Token: <token>
 
 This also closes the connections of the tenant. The API only knows one address
 for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
+
+`[device-lock.report]` tells the API which devices have a place, so that it can
+list them. This replaces the `device-binder` of routedns-core and `bind.lua`:
+
+- `url` and `key` are its `BIND_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- A device is reported when it connects, and again every 240 seconds
+  (`interval`) while it is connected, since the API forgets it after 10 minutes.
+- `ja3` has the form of JA3, but only contains the cipher suites and groups.
+  HAProxy sends something else, so a device that uses both servers counts twice
+  in the API.
+- Clients never wait for the API, and its answer doesn't change who may connect.
+  `routedns.device-lock.report.sent`, `.denied`, `.failure` and `.lost` count
+  what happened. `lost` means that too many were waiting.
 
 ## SNI proxy
 

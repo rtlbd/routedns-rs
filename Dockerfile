@@ -5,6 +5,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY third-party third-party
 ARG VERSION=dev
+# For volumes: they get the owner of the folder.
+RUN mkdir /data
 RUN ROUTEDNS_RS_VERSION="$VERSION" cargo build --release --locked --package routedns-rs
 
 # Has CA certificates and time zones, but no shell.
@@ -16,6 +18,7 @@ LABEL org.opencontainers.image.title="routedns-rs" \
     org.opencontainers.image.version="$VERSION"
 COPY LICENSE THIRD_PARTY_NOTICES /licenses/
 COPY --from=builder /build/target/release/routedns-rs /routedns-rs
+COPY --from=builder --chown=1000:1000 /data /data
 # Works without any options. Mount another file over it for everything else.
 COPY examples/public-dns.toml /etc/routedns-rs/config.toml
 # Who may use it: addresses and networks with commas between them
