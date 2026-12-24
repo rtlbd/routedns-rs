@@ -38,6 +38,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-udp = "0.5"
 rand = "0.9"
+aho-corasick = "1"
 regex = "1"
 redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "system-proxy"] }

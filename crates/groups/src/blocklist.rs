@@ -70,13 +70,13 @@ impl Resolver for Blocklist {
             return self.next.resolve(query, client).await;
         };
         if let Some(allowlist) = &self.options.allowlist
-            && allowlist.find(|rules| rules.find(question)).is_some()
+            && allowlist.find_query(question).is_some()
         {
             self.allowed.inc();
             let resolver = self.options.on_allowed.as_ref().unwrap_or(&self.next);
             return resolver.resolve(query, client).await;
         }
-        let Some((list, (found, rule))) = self.blocklist.find(|rules| rules.find(question)) else {
+        let Some((list, (found, rule))) = self.blocklist.find_query(question) else {
             self.allowed.inc();
             return self.next.resolve(query, client).await;
         };
@@ -190,7 +190,7 @@ impl ResponseLists {
             }
             Self::Names(lists) => {
                 let name = name_in(data)?;
-                lists.find(|rules| rules.find_name(&name))
+                lists.find_name(&name)
             }
         }
         .unzip();

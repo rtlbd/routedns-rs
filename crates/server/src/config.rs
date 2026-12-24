@@ -679,6 +679,9 @@ pub struct List {
     /// For messages. Without it, the source is the name.
     pub name: Option<String>,
     pub format: ListFormat,
+    /// Names in the format "domain" also match all names below them.
+    #[serde(default)]
+    pub include_subdomains: bool,
     /// URL or path of a file.
     pub source: String,
     #[serde(default)]
@@ -690,6 +693,8 @@ pub struct List {
 #[serde(rename_all = "kebab-case")]
 pub enum ListFormat {
     Domain,
+    /// The syntax of ad blockers such as AdGuard.
+    Adblock,
     Hosts,
 }
 

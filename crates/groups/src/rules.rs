@@ -6,7 +6,8 @@ use std::net::IpAddr;
 use hickory_proto::op::Query;
 use hickory_proto::rr::{Name, RecordType};
 
-use crate::lists::List;
+use crate::adblock::Adblock;
+use crate::lists::{List, without_comments};
 
 /// How many addresses or names one entry of a hosts file can give.
 const MAX_HOSTS_RESPONSES: usize = 10;
@@ -16,6 +17,13 @@ pub enum Format {
     /// `name` matches only itself, `.name` also the names below it, and
     /// `*.name` only the names below it.
     Domain,
+    /// The same, except that `name` also matches the names below it.
+    Subdomains,
+    /// The syntax of ad blockers.
+    Adblock,
+    /// The same for a list of names to allow, where exceptions count like all
+    /// others.
+    AdblockAllow,
     /// The format of `/etc/hosts`. An unspecified address such as `0.0.0.0`
     /// blocks the name.
     Hosts,
@@ -24,6 +32,7 @@ pub enum Format {
 #[derive(Debug)]
 pub enum Rules {
     Domains(HashMap<Box<str>, Scope>),
+    Adblock(Box<Adblock>),
     Hosts {
         /// Empty for a blocked name.
         names: HashMap<Box<str>, Vec<IpAddr>>,
@@ -32,10 +41,37 @@ pub enum Rules {
     },
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
-    name: bool,
-    below: bool,
+    pub(crate) name: bool,
+    pub(crate) below: bool,
+}
+
+/// What one list says about a name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict<R> {
+    Listed(R),
+    /// Whatever other lists say, unless it is important there.
+    Excepted,
+    /// In spite of exceptions.
+    Important(R),
+}
+
+impl<R> Verdict<R> {
+    fn map<S>(self, map: impl FnOnce(R) -> S) -> Verdict<S> {
+        match self {
+            Self::Listed(rule) => Verdict::Listed(map(rule)),
+            Self::Excepted => Verdict::Excepted,
+            Self::Important(rule) => Verdict::Important(map(rule)),
+        }
+    }
+
+    pub(crate) fn rule(self) -> Option<R> {
+        match self {
+            Self::Listed(rule) | Self::Important(rule) => Some(rule),
+            Self::Excepted => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,8 +95,15 @@ impl List for Rules {
     fn parse<'a>(format: Format, lines: impl Iterator<Item = &'a str>) -> (Self, usize) {
         let mut invalid = 0;
         let rules = match format {
-            Format::Domain => Self::Domains(domains(lines, &mut invalid)),
-            Format::Hosts => hosts(lines, &mut invalid),
+            Format::Domain | Format::Subdomains => {
+                let below = format == Format::Subdomains;
+                Self::Domains(domains(without_comments(lines), below, &mut invalid))
+            }
+            Format::Hosts => hosts(without_comments(lines), &mut invalid),
+            Format::Adblock | Format::AdblockAllow => {
+                let allow = format == Format::AdblockAllow;
+                Self::Adblock(Adblock::parse(allow, lines, &mut invalid).into())
+            }
         };
         (rules, invalid)
     }
@@ -68,6 +111,7 @@ impl List for Rules {
     fn len(&self) -> usize {
         match self {
             Self::Domains(names) => names.len(),
+            Self::Adblock(list) => list.len(),
             Self::Hosts { names, .. } => names.len(),
         }
     }
@@ -75,47 +119,70 @@ impl List for Rules {
 
 impl Rules {
     /// What to do with a query, and the rule that says so.
-    pub fn find(&self, query: &Query) -> Option<(Match, String)> {
+    pub fn judge(&self, query: &Query) -> Option<Verdict<(Match, String)>> {
         let name = lookup_form(&query.name().to_ascii());
         if let Self::Hosts { names, pointers } = self {
             if query.query_type() == RecordType::PTR {
                 let names = pointers.get(name.as_str())?;
                 let rule = names.first()?.to_string();
                 let names = names.iter().filter_map(|n| Name::from_ascii(n).ok());
-                return Some((Match::Pointers(names.collect()), rule));
+                return Some(Verdict::Listed((Match::Pointers(names.collect()), rule)));
             }
             if let addresses @ [_, ..] = names.get(name.as_str())?.as_slice() {
-                return Some((Match::Addresses(addresses.to_vec()), name));
+                return Some(Verdict::Listed((
+                    Match::Addresses(addresses.to_vec()),
+                    name,
+                )));
             }
         }
-        Some((Match::Blocked, self.find_name(&name)?))
+        let verdict = self.judge_name(&name)?;
+        Some(verdict.map(|rule| (Match::Blocked, rule)))
     }
 
     /// The rule for this name.
-    pub fn find_name(&self, name: &str) -> Option<String> {
+    pub fn judge_name(&self, name: &str) -> Option<Verdict<String>> {
         let name = lookup_form(name);
         match self {
             Self::Domains(names) => {
-                if let Some(scope) = names.get(name.as_str()).filter(|scope| scope.name) {
-                    return Some(if scope.below {
-                        format!(".{name}")
-                    } else {
-                        name
-                    });
-                }
-                let mut rest = name.as_str();
-                while let Some((_, parent)) = rest.split_once('.') {
-                    if let Some(scope) = names.get(parent).filter(|scope| scope.below) {
-                        let prefix = if scope.name { "." } else { "*." };
-                        return Some(format!("{prefix}{parent}"));
-                    }
-                    rest = parent;
-                }
-                None
+                let (name, scope) = lookup(names, &name)?;
+                let prefix = match (scope.name, scope.below) {
+                    (_, false) => "",
+                    (true, true) => ".",
+                    (false, true) => "*.",
+                };
+                Some(Verdict::Listed(format!("{prefix}{name}")))
             }
-            Self::Hosts { names, .. } => names.contains_key(name.as_str()).then_some(name),
+            Self::Hosts { names, .. } => {
+                let is_listed = names.contains_key(name.as_str());
+                is_listed.then_some(Verdict::Listed(name))
+            }
+            Self::Adblock(list) => list.judge(&name),
         }
     }
+}
+
+/// The closest entry that covers this name.
+pub(crate) fn lookup<'a>(
+    names: &HashMap<Box<str>, Scope>,
+    name: &'a str,
+) -> Option<(&'a str, Scope)> {
+    if let Some(scope) = names.get(name).filter(|scope| scope.name) {
+        return Some((name, *scope));
+    }
+    let mut rest = name;
+    while let Some((_, parent)) = rest.split_once('.') {
+        if let Some(scope) = names.get(parent).filter(|scope| scope.below) {
+            return Some((parent, *scope));
+        }
+        rest = parent;
+    }
+    None
+}
+
+pub(crate) fn add(names: &mut HashMap<Box<str>, Scope>, name: Box<str>, scope: Scope) {
+    let entry = names.entry(name).or_default();
+    entry.name |= scope.name;
+    entry.below |= scope.below;
 }
 
 fn lookup_form(name: &str) -> String {
@@ -125,7 +192,7 @@ fn lookup_form(name: &str) -> String {
 }
 
 /// The form in which names are stored, or `None` if this can't be one.
-fn normalize(name: &str) -> Option<Box<str>> {
+pub(crate) fn normalize(name: &str) -> Option<Box<str>> {
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
     let valid = !name.is_empty()
         && name.len() <= 253
@@ -140,6 +207,7 @@ fn normalize(name: &str) -> Option<Box<str>> {
 
 fn domains<'a>(
     lines: impl Iterator<Item = &'a str>,
+    include_below: bool,
     invalid: &mut usize,
 ) -> HashMap<Box<str>, Scope> {
     let mut names: HashMap<Box<str>, Scope> = HashMap::new();
@@ -149,14 +217,12 @@ fn domains<'a>(
         } else if let Some(name) = line.strip_prefix('.') {
             (name, (true, true))
         } else {
-            (line, (true, false))
+            // Not a whole top-level domain because of a mistake in a list
+            (line, (true, include_below && line.contains('.')))
         };
+        let (at, below) = scope;
         match normalize(name) {
-            Some(name) => {
-                let entry = names.entry(name).or_default();
-                entry.name |= scope.0;
-                entry.below |= scope.1;
-            }
+            Some(name) => add(&mut names, name, Scope { name: at, below }),
             None => *invalid += 1,
         }
     }
@@ -202,7 +268,7 @@ mod tests {
 
     fn find(rules: &Rules, name: &str, record_type: RecordType) -> Option<Match> {
         let query = Query::query(Name::from_ascii(name).unwrap(), record_type);
-        Some(rules.find(&query)?.0)
+        Some(rules.judge(&query)?.rule()?.0)
     }
 
     #[test]
@@ -223,9 +289,27 @@ mod tests {
             ("com.", None),
             (".", None),
         ] {
-            assert_eq!(rules.find_name(name).as_deref(), expected, "{name}");
+            let rule = rules.judge_name(name).and_then(Verdict::rule);
+            assert_eq!(rule.as_deref(), expected, "{name}");
             let blocked = expected.map(|_| Match::Blocked);
             assert_eq!(find(&rules, name, RecordType::A), blocked);
+        }
+    }
+
+    #[test]
+    fn domains_with_all_below() {
+        let list = "ads.example # comment\ncom\n*.below.org";
+        let (rules, invalid) = Rules::parse(Format::Subdomains, list.lines());
+        assert_eq!((rules.len(), invalid), (3, 0));
+        for (name, expected) in [
+            ("ads.example.", true),
+            ("a.b.ads.example.", true),
+            ("bads.example.", false),
+            ("example.com.", false),
+            ("below.org.", false),
+            ("a.below.org.", true),
+        ] {
+            assert_eq!(rules.judge_name(name).is_some(), expected, "{name}");
         }
     }
 

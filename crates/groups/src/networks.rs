@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 
-use crate::lists::List;
+use crate::lists::{List, without_comments};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkFormat {
@@ -43,7 +43,7 @@ impl List for Networks {
     fn parse<'a>(_: NetworkFormat, lines: impl Iterator<Item = &'a str>) -> (Self, usize) {
         let mut list = Self::default();
         let mut invalid = 0;
-        for line in lines {
+        for line in without_comments(lines) {
             let network = line
                 .parse::<IpNet>()
                 .or_else(|_| line.parse::<IpAddr>().map(IpNet::from));

@@ -626,9 +626,10 @@ impl Builder {
                 allowlist_format,
                 edns0_ede,
             } => {
-                let sources = name_sources(id, blocklist, blocklist_format, blocklist_source)
-                    .context("blocklist")?;
-                let allowed = name_sources(id, allowlist, allowlist_format, allowlist_source)
+                let sources =
+                    name_sources(id, blocklist, blocklist_format, blocklist_source, false)
+                        .context("blocklist")?;
+                let allowed = name_sources(id, allowlist, allowlist_format, allowlist_source, true)
                     .context("allowlist")?;
                 ensure!(
                     !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
@@ -659,9 +660,10 @@ impl Builder {
                     format,
                     source,
                     allow_failure: false,
+                    include_subdomains: false,
                 });
                 let source = source.into_iter().collect();
-                let sources = name_sources(id, blocklist, Some(format), source)?;
+                let sources = name_sources(id, blocklist, Some(format), source, false)?;
                 let options = BlocklistOptions::default();
                 self.blocklist(id, &resolvers, sources, refresh, options)?
             }
@@ -701,7 +703,8 @@ impl Builder {
                 inverted,
                 edns0_ede,
             } => {
-                let sources = name_sources(id, blocklist, blocklist_format, blocklist_source)?;
+                let sources =
+                    name_sources(id, blocklist, blocklist_format, blocklist_source, false)?;
                 let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
@@ -1168,9 +1171,12 @@ fn name_sources(
     rules: Vec<String>,
     format: Option<ListFormat>,
     lists: Vec<config::List>,
+    allow: bool,
 ) -> anyhow::Result<Vec<Source<Format>>> {
     let format_of = |format| match format {
         ListFormat::Domain => Format::Domain,
+        ListFormat::Adblock if allow => Format::AdblockAllow,
+        ListFormat::Adblock => Format::Adblock,
         ListFormat::Hosts => Format::Hosts,
     };
     let mut sources = Vec::new();
@@ -1179,12 +1185,19 @@ fn name_sources(
         let format = format.context("the format of the rules is needed")?;
         sources.push(inline(id, rules, format_of(format)));
     }
-    sources.extend(lists.into_iter().map(|list| Source {
-        location: location(&list.source),
-        name: list.name.unwrap_or(list.source),
-        format: format_of(list.format),
-        allow_failure: list.allow_failure,
-    }));
+    for list in lists {
+        let format = match (list.format, list.include_subdomains) {
+            (format, false) => format_of(format),
+            (ListFormat::Domain, true) => Format::Subdomains,
+            (_, true) => bail!("include-subdomains only works with the format \"domain\""),
+        };
+        sources.push(Source {
+            location: location(&list.source),
+            name: list.name.unwrap_or(list.source),
+            format,
+            allow_failure: list.allow_failure,
+        });
+    }
     Ok(sources)
 }
 
@@ -1363,6 +1376,31 @@ mod tests {
         assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.device_lock.is_some()));
         assert_eq!(pipeline.services.len(), 3);
+    }
+
+    #[test]
+    fn formats_of_lists() {
+        let config = |options: &str| {
+            format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                 [groups.b]\ntype = 'blocklist-v2'\nresolvers = ['c']\n{options}\n\
+                 [groups.c]\ntype = 'drop'"
+            )
+        };
+        for options in [
+            "blocklist-format = 'adblock'\nblocklist = ['||a.example^']",
+            "blocklist-source = [{ format = 'adblock', source = 'f' }]\n\
+             allowlist-source = [{ format = 'adblock', source = 'f' }]",
+            "blocklist-source = [{ format = 'domain', source = 'f', include-subdomains = true }]",
+        ] {
+            build(Config::parse(&config(options)).unwrap()).unwrap();
+        }
+        for format in ["hosts", "adblock"] {
+            let error = error(&config(&format!(
+                "blocklist-source = [{{ format = '{format}', source = 'f', include-subdomains = true }}]"
+            )));
+            assert!(error.contains("include-subdomains only"), "{error}");
+        }
     }
 
     #[test]

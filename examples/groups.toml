@@ -87,6 +87,13 @@ type = "blocklist-v2"
 resolvers = ["answers"]
 blocklist-format = "domain"
 blocklist = ["ads.example", ".tracker.example"]
+# Lists from files or the web can be added, as many as needed:
+# blocklist-refresh = 86400
+# blocklist-source = [
+#   { name = "adguard", format = "adblock", source = "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt", allow-failure = true },
+#   { name = "stevenblack", format = "hosts", source = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", allow-failure = true },
+#   { name = "hagezi", format = "domain", include-subdomains = true, source = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", allow-failure = true },
+# ]
 allowlist-format = "domain"
 allowlist = ["good.tracker.example"]
 edns0-ede = { code = 15, text = "{{ .Question }} is blocked by {{ .Blocklist }}" }

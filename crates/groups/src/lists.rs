@@ -7,16 +7,26 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
+use hickory_proto::op::Query;
 use rdns_core::Service;
 use tracing::{info, warn};
 
 use crate::networks::Networks;
-use crate::rules::Rules;
+use crate::rules::{Match, Rules, Verdict};
 
 /// How soon to try again after a list couldn't be loaded.
 const RETRY: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LIST_SIZE: usize = 256 << 20;
+
+/// The lines that have something besides comments, in most formats.
+pub(crate) fn without_comments<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    lines
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+}
 
 /// The contents of a list. Without any, it is empty.
 pub trait List: Default + Send + Sync + 'static {
@@ -103,11 +113,7 @@ impl<T: List> Lists<T> {
                 .await
                 .with_context(|| format!("downloading {url}"))?,
         };
-        let lines = text
-            .lines()
-            .map(|line| line.split('#').next().unwrap_or_default().trim())
-            .filter(|line| !line.is_empty());
-        let (list, invalid) = T::parse(source.format, lines);
+        let (list, invalid) = T::parse(source.format, text.lines());
         if list.is_empty() && !matches!(source.location, Location::Inline(_)) {
             // More likely an error page or a broken upload than intended.
             bail!("no rules found, {invalid} invalid lines");
@@ -115,6 +121,41 @@ impl<T: List> Lists<T> {
         info!(group = %self.group, list = %source.name, rules = list.len(), invalid, "list loaded");
         self.loaded.write().unwrap()[index] = Arc::new(list);
         Ok(())
+    }
+}
+
+impl Lists<Rules> {
+    pub(crate) fn find_query(&self, query: &Query) -> Option<(&str, (Match, String))> {
+        self.decide(|rules| rules.judge(query))
+    }
+
+    pub(crate) fn find_name(&self, name: &str) -> Option<(&str, String)> {
+        self.decide(|rules| rules.judge_name(name))
+    }
+
+    /// Combines what the lists say. Exceptions in one of them count for all.
+    /// The rules in the configuration itself have the last word, or else a
+    /// list could make them useless.
+    fn decide<R>(&self, judge: impl Fn(&Rules) -> Option<Verdict<R>>) -> Option<(&str, R)> {
+        let loaded = self.loaded.read().unwrap();
+        let mut listed = None;
+        let mut important = None;
+        let mut is_excepted = false;
+        for (source, rules) in self.sources.iter().zip(loaded.iter()) {
+            let Some(verdict) = judge(rules) else {
+                continue;
+            };
+            let name = source.name.as_str();
+            if matches!(source.location, Location::Inline(_)) {
+                return Some((name, verdict.rule()?));
+            }
+            match verdict {
+                Verdict::Listed(rule) => listed = listed.or(Some((name, rule))),
+                Verdict::Important(rule) => important = important.or(Some((name, rule))),
+                Verdict::Excepted => is_excepted = true,
+            }
+        }
+        important.or(listed.filter(|_| !is_excepted))
     }
 }
 
@@ -182,6 +223,9 @@ pub(crate) fn inline<F>(name: &str, format: F, lines: &[&str]) -> Source<F> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hickory_proto::rr::{Name, RecordType};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -231,7 +275,7 @@ mod tests {
         let url = web(&[Some("one.example"), None, Some(""), Some("two.example")]).await;
         let lists = lists(url, false, Some(Duration::from_millis(50)));
         lists.clone().start().await.unwrap();
-        let has = |name| lists.find(|rules| rules.find_name(name)).is_some();
+        let has = |name| lists.find_name(name).is_some();
         assert!(has("one.example."));
         // Neither the error nor the empty list may remove the first one.
         let started = std::time::Instant::now();
@@ -241,6 +285,63 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!has("one.example."));
+    }
+
+    #[tokio::test]
+    async fn exceptions_count_for_all_lists() {
+        let list = |lines: &str, format| Source {
+            name: lines.into(),
+            location: Location::File(write(lines)),
+            format,
+            allow_failure: false,
+        };
+        let sources = vec![
+            inline(
+                "own",
+                Format::Adblock,
+                &["||own.example^", "@@||free.example^"],
+            ),
+            list("0.0.0.0 a.example\n0.0.0.0 b.example", Format::Hosts),
+            list(
+                "||c.example^$important\n||free.example^$important",
+                Format::Adblock,
+            ),
+            list(
+                "||d.example^\n@@||a.example^\n@@||c.example^\n@@||own.example^",
+                Format::Adblock,
+            ),
+        ];
+        let lists = Arc::new(Lists::new("b", sources, None));
+        lists.clone().start().await.unwrap();
+        for source in &lists.sources {
+            if let Location::File(path) = &source.location {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        for (name, rule) in [
+            ("own.example.", Some("||own.example^")),
+            ("free.example.", None),
+            ("a.example.", None),
+            ("b.example.", Some("b.example")),
+            ("x.c.example.", Some("||c.example^")),
+            ("d.example.", Some("||d.example^")),
+            ("e.example.", None),
+        ] {
+            let found = lists.find_name(name).map(|(_, rule)| rule);
+            assert_eq!(found.as_deref(), rule, "{name}");
+            let query = Query::query(Name::from_ascii(name).unwrap(), RecordType::A);
+            assert_eq!(lists.find_query(&query).is_some(), rule.is_some(), "{name}");
+        }
+    }
+
+    /// A new file with this text.
+    fn write(text: &str) -> PathBuf {
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("rdns-list-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
     }
 
     #[tokio::test]

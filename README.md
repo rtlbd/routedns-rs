@@ -20,7 +20,7 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 4 | Other groups and modifiers, conditions of routes, cache options | done |
 | | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
 | | Bans, connection limits and device lock without HAProxy | done |
-| 5 | Other blocklist formats | next |
+| 5 | Other blocklist formats | `adblock` done, others next |
 | 6 | ODoH, DTLS, Lua | |
 
 ## Usage
@@ -197,6 +197,19 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 
 - The formats `regexp`, `mac`, `location` and `asn` aren't supported yet, nor
   are `cache-dir` and `location-db`.
+- In the format `domain`, `name` only matches that name and `.name` also all
+  below it. With `include-subdomains = true` in an entry of `blocklist-source`
+  or `allowlist-source`, `name` does too, unless it has no dot. Many lists on
+  the web need this, such as `*-onlydomains.txt` of HaGeZi.
+- The format `adblock` is new. It takes the lists of AdGuard, HaGeZi, OISD and
+  others: `||name^`, `|name^`, parts of names, `*`, `/regular expressions/`,
+  lines of hosts files, exceptions with `@@`, and the modifiers `$important`
+  and `$badfilter`. Rules with other modifiers and rules for web pages are left
+  out and counted as `invalid` in the log.
+- Exceptions of an `adblock` list count for all lists of the group, except for
+  `$important` rules. Rules in `blocklist` itself come before those of lists,
+  and `allowlist` before everything. In an `allowlist-source`, `@@||name^` and
+  `||name^` mean the same.
 - `blocklist` and `allowlist` need a format. In RouteDNS they are regular
   expressions without one. `allowlist-format` is respected; RouteDNS uses
   `blocklist-format` for both.

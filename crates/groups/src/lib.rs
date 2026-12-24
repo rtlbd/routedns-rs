@@ -1,5 +1,6 @@
 //! Pipeline stages that decide where a query goes or change its answer.
 
+mod adblock;
 mod balance;
 mod blocklist;
 mod fail_back;
