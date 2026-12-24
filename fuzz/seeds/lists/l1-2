@@ -1,0 +1,4 @@
+||ads.example^
+@@||good.ads.example^$important
+/^track[0-9]+\./
+||x.y^$badfilter

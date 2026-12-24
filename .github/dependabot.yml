@@ -1,0 +1,25 @@
+# One pull request a week with all updates.
+version: 2
+
+multi-ecosystem-groups:
+  all:
+    schedule:
+      interval: weekly
+      day: monday
+
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/fuzz"]
+    patterns: ["*"]
+    multi-ecosystem-group: all
+    ignore:
+      # A changed copy, see third-party/README.md
+      - dependency-name: dtls
+  - package-ecosystem: github-actions
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: all
+  - package-ecosystem: docker
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: all

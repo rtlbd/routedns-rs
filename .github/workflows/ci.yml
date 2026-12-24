@@ -37,10 +37,15 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  # Builds the image and tests it behind HAProxy. Images of main and of version
-  # tags are pushed to the private registry.
+  # Builds the image and tests it behind HAProxy, on both kinds of processors.
   image:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     needs: [test, dependencies]
     permissions:
@@ -56,9 +61,9 @@ jobs:
             --build-arg VERSION="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::12}" \
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
-            --tag "$IMAGE:$GITHUB_SHA" .
+            --tag "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" .
       - name: Test behind HAProxy
-        run: deploy/test/run.py "$IMAGE:$GITHUB_SHA"
+        run: deploy/test/run.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         with:
@@ -67,8 +72,26 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
-        run: |
+        run: docker push "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
+
+  # Images of main and of version tags get their name in the private registry
+  # when both work. Docker then takes the one for its processor.
+  publish:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: image
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then name="$GITHUB_REF_NAME"; else name=latest; fi
-          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$name"
-          docker push "$IMAGE:$GITHUB_SHA"
-          docker push "$IMAGE:$name"
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:$name" \
+            "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
