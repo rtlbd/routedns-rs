@@ -5,6 +5,36 @@ engine behind HAProxy, and then to support every RouteDNS listener and group.
 
 Proprietary: see [LICENSE](LICENSE).
 
+## Start
+
+A DNS server on port 53, UDP and TCP, for everyone:
+
+```sh
+docker run -d --name dns --restart unless-stopped \
+  -p 0.0.0.0:53:53/udp -p 0.0.0.0:53:53/tcp \
+  ghcr.io/rtlbd/routedns-rs:latest
+dig @127.0.0.1 example.com
+```
+
+It has a cache and asks Cloudflare over DoT, or Google if that doesn't work. The
+image is private, so run `docker login ghcr.io` before.
+
+- **Only for some clients:** add `-e ALLOWED_NET="192.0.2.10,198.51.100.0/24"`
+  before the name of the image. Do this if you can. Attackers search servers for
+  everyone, to flood others with their answers. The limits in
+  [public-dns.toml](examples/public-dns.toml), which is the configuration here,
+  only keep that small, and some providers don't allow such servers.
+- **Port 53 is in use:** on Ubuntu this is `systemd-resolved`. Replace `0.0.0.0`
+  by the address of the server.
+- **Keep the `0.0.0.0`** otherwise. Without it, Docker can give all IPv6 clients
+  the same address, which is one of its own. They would share the limits, and
+  the networks in `ALLOWED_NET` couldn't tell them apart.
+- **Everything else:** write a `config.toml`, starting from an
+  [example](#usage), and add `-v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro"`
+  and its ports. If it has no TCP port 53, also add
+  `--health-cmd "/routedns-rs --probe 127.0.0.1:853"` with one that it has. Or use
+  [compose.standalone.yml](deploy/compose.standalone.yml).
+
 ## Status
 
 Phase 6. It has everything that the production pipeline needs, and the other
@@ -36,6 +66,7 @@ Complete configurations to start from:
 | Example | For |
 |---|---|
 | [private-dns](examples/private-dns.toml) | Port 53 on a server in the internet, for your own addresses only |
+| [public-dns](examples/public-dns.toml) | Port 53 for everyone. The image uses this by itself |
 | [home](examples/home.toml) | A home network: no ads, names for devices |
 | [family](examples/family.toml) | No adult sites, safe search, no social media at night |
 | [office](examples/office.toml) | Internal names, guests, logs |
@@ -264,6 +295,7 @@ counted, and so are those that never asked for a site.
 
 ```sh
 docker build -t routedns-rs .
+deploy/test/default.py routedns-rs # tests it without a configuration
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
 ```
 

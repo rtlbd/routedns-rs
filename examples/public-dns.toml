@@ -1,0 +1,104 @@
+# DNS on port 53 (UDP and TCP) for everyone. This is what the image uses if you
+# don't give it a configuration:
+#
+#   docker run -d --name dns --restart unless-stopped \
+#     -p 0.0.0.0:53:53/udp -p 0.0.0.0:53:53/tcp ghcr.io/rtlbd/routedns-rs:latest
+#
+# Senders of UDP can pretend to be someone else, whom the answers then flood.
+# Servers that everyone can use are searched and used for this, so the limits
+# below matter. They keep it small, but can't prevent it. If you know the
+# addresses of your clients, only allow those: -e ALLOWED_NET="192.0.2.10,198.51.100.0/24"
+
+[listeners.udp]
+address = ":53"
+protocol = "udp"
+resolver = "udp-limit"
+allowed-net = ["${ALLOWED_NET}"]
+
+[listeners.tcp]
+address = ":53"
+protocol = "tcp"
+resolver = "tcp-limit"
+allowed-net = ["${ALLOWED_NET}"]
+
+# Many customers of a mobile network share an address.
+[connection-limits]
+total = 5000
+address = { open = 200, new = 1000, window = 30 }
+
+# For each address in a minute. Above 1000, clients are told to use TCP, where
+# nobody can pretend to be someone else. Real clients do that by themselves.
+# Above 10000, there is no answer.
+[groups.udp-limit]
+type = "rate-limiter"
+resolvers = ["udp-to-tcp"]
+requests = 10000
+window = 60
+prefix4 = 32
+prefix6 = 64
+
+[groups.udp-to-tcp]
+type = "rate-limiter"
+resolvers = ["no-any"]
+limit-resolver = "use-tcp"
+requests = 1000
+window = 60
+prefix4 = 32
+prefix6 = 64
+
+[groups.use-tcp]
+type = "static-responder"
+truncate = true
+
+[groups.tcp-limit]
+type = "rate-limiter"
+resolvers = ["no-any"]
+limit-resolver = "refused"
+requests = 10000
+window = 60
+prefix4 = 32
+prefix6 = 64
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+
+# The largest answers, which only attacks need
+[routers.no-any]
+routes = [
+  { type = "ANY", resolver = "refused" },
+  { resolver = "cache" },
+]
+
+[groups.cache]
+type = "cache"
+resolvers = ["privacy"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+cache-harden-below-nxdomain = true
+backend = { type = "memory", size = 250000 }
+
+# Upstream servers don't get the network of the client.
+[groups.privacy]
+type = "ecs-modifier"
+resolvers = ["upstream"]
+ecs-op = "delete"
+
+# Uses the second one if the first one doesn't answer, for a minute
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

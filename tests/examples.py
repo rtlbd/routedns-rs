@@ -374,7 +374,7 @@ def behind_tcp(at):
 
 def main():
     report = Report()
-    environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED}
+    environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)

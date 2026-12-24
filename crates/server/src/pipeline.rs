@@ -39,7 +39,7 @@ use crate::bans::Bans;
 use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
-    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
+    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
@@ -1661,19 +1661,6 @@ fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
             })
         }
     })
-}
-
-/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
-/// secrets don't have to be in the configuration.
-fn from_environment(
-    text: String,
-    variable: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<String> {
-    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
-    let Some(name) = name else { return Ok(text) };
-    variable(name)
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("environment variable {name} is not set"))
 }
 
 fn response_code(number: u8) -> anyhow::Result<ResponseCode> {

@@ -27,7 +27,7 @@ services:
     # The container shouldn't ask itself for the addresses of upstream servers
     # and blocklists.
     dns: [1.1.1.1, 8.8.8.8]
-    # The image checks port 5301, which only exists behind HAProxy.
+    # A TCP port that config.toml has
     healthcheck:
       test: ["CMD", "/routedns-rs", "--probe", "127.0.0.1:53"]
       interval: 15s

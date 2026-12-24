@@ -4,7 +4,7 @@
 # It uses the same port as DoQ, so only one of them can have port 853.
 #
 # The certificate, for example from Let's Encrypt, has to be readable for the
-# user with ID 1000, which the image uses. Restart the server when it is renewed.
+# user with ID 1000, which the image uses. A renewed one is used without a restart.
 # The key has to be one for ECDSA with P-256, or for Ed25519, but not RSA.
 
 # Without this, the number of connections isn't limited. "address" is for each
