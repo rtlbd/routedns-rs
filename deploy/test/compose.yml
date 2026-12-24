@@ -30,7 +30,7 @@ services:
     volumes:
       - ./resolver.toml:/etc/routedns-rs/config.toml:ro
       - ./generated:/certs:ro
-    ports: ["127.0.0.1::443", "127.0.0.1::8853", "127.0.0.1::5300/udp", "127.0.0.1::5310/udp", "127.0.0.1::5311/udp"]
+    ports: ["127.0.0.1::443", "127.0.0.1::8853", "127.0.0.1::8854", "127.0.0.1::5300/udp", "127.0.0.1::5310/udp", "127.0.0.1::5311/udp"]
 
   # Fake upstream servers, which are resolvers with fixed answers.
   upstream: &upstream

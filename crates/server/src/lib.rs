@@ -5,5 +5,6 @@ pub mod listener;
 pub mod pipeline;
 mod quic;
 pub mod tcp;
+pub mod tenants;
 pub mod tls;
 mod udp;

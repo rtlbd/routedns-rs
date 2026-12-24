@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::bail;
 use hickory_proto::op::OpCode;
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hyper::StatusCode;
@@ -27,6 +28,8 @@ use crate::tls::TlsFiles;
 const NO_ERROR: u32 = 0;
 const PROTOCOL_ERROR: u32 = 2;
 const UNSPECIFIED_ERROR: u32 = 5;
+/// Error code of HTTP/3 if nothing was processed.
+const HTTP_REJECTED: u32 = 0x010b;
 
 /// Time allowed for a complete query once its stream is open.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,18 +104,32 @@ async fn connection(
     incoming: Incoming,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let connecting = incoming.accept()?;
+    let mut connecting = incoming.accept()?;
     let mut client = listener.client(connecting.remote_address().ip());
-    if listener.transport.http().is_some() {
+    let is_http = listener.transport.http().is_some();
+    // It isn't there yet if the client needed several packets to say hello.
+    let handshake = timeout(listener.limits.handshake, connecting.handshake_data());
+    let data = handshake.await??.downcast::<HandshakeData>().ok();
+    let server_name = data.and_then(|data| data.server_name).map(Into::into);
+    if let Err(reason) = listener.identify(&mut client, server_name) {
+        if let Ok((connection, _)) = connecting.into_0rtt() {
+            let code = if is_http {
+                HTTP_REJECTED
+            } else {
+                UNSPECIFIED_ERROR
+            };
+            connection.close(code.into(), b"");
+        }
+        bail!(reason);
+    }
+    if is_http {
         let connection = timeout(listener.limits.handshake, connecting).await??;
-        client.server_name = server_name(&connection);
         return http3(listener, connection, client, shutdown).await;
     }
     let connection = match connecting.into_0rtt() {
         Ok((connection, _)) => connection,
         Err(connecting) => timeout(listener.limits.handshake, connecting).await??,
     };
-    client.server_name = server_name(&connection);
     listener.metrics.sessions.inc();
     let client = Arc::new(client);
     let mut queries = JoinSet::new();
@@ -139,12 +156,6 @@ async fn connection(
         connection.close(NO_ERROR.into(), b"");
     }
     Ok(result?)
-}
-
-/// The name that the client asked for.
-fn server_name(connection: &Connection) -> Option<Arc<str>> {
-    let data = connection.handshake_data()?.downcast::<HandshakeData>();
-    Some(data.ok()?.server_name?.into())
 }
 
 /// Answers the query of one stream.

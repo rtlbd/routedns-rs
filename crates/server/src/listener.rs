@@ -21,6 +21,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::http::Http;
 use crate::quic::QuicServer;
+use crate::tenants::{Status, TenantAccess};
 use crate::tls::TlsFiles;
 use crate::udp::UdpServer;
 
@@ -38,6 +39,8 @@ pub struct Listener {
     pub resolver: Arc<dyn Resolver>,
     /// Clients that may send queries. Empty means everyone.
     pub allowed_net: Vec<IpNet>,
+    /// If set, clients need a server name that belongs to a tenant.
+    pub tenants: Option<TenantAccess>,
     pub limits: Limits,
     pub metrics: ListenerMetrics,
     pub transport: Transport,
@@ -167,6 +170,40 @@ impl Listener {
         }
     }
 
+    /// Finds out which tenant a client belongs to, once it has said which
+    /// server it wants to talk to. The error is the reason to turn it away.
+    pub(crate) fn identify(
+        &self,
+        client: &mut ClientInfo,
+        server_name: Option<Arc<str>>,
+    ) -> Result<(), &'static str> {
+        client.server_name = server_name;
+        let Some(access) = &self.tenants else {
+            return Ok(());
+        };
+        let name = client.server_name.as_deref();
+        client.tenant = name.and_then(|name| access.tenants.by_name(name));
+        self.resolver_for(client)?;
+        Ok(())
+    }
+
+    /// Who answers this client. Its tenant may have changed since it connected.
+    fn resolver_for(&self, client: &ClientInfo) -> Result<&Arc<dyn Resolver>, &'static str> {
+        let Some(access) = &self.tenants else {
+            return Ok(&self.resolver);
+        };
+        let status = client.tenant.as_ref().map(|t| access.tenants.status(t));
+        let reason = match status {
+            Some(Some(Status::Active)) => return Ok(&self.resolver),
+            Some(Some(Status::Inactive)) => return Ok(&access.inactive),
+            Some(Some(Status::Suspended)) => "tenant-suspended",
+            Some(None) => "tenant-unknown",
+            None => "tenant-missing",
+        };
+        self.metrics.errors.inc(reason);
+        Err(reason)
+    }
+
     pub(crate) fn is_allowed(&self, ip: IpAddr) -> bool {
         self.allowed_net.is_empty() || self.allowed_net.iter().any(|net| net.contains(&ip))
     }
@@ -181,7 +218,11 @@ impl Listener {
         let metrics = &self.metrics;
         metrics.queries.inc();
         let mut response = if self.is_allowed(client.source_ip) {
-            match self.resolver.resolve(query, client).await {
+            let Ok(resolver) = self.resolver_for(client) else {
+                metrics.dropped.inc();
+                return None;
+            };
+            match resolver.resolve(query, client).await {
                 Ok(answer) => {
                     let message = answer.into_message();
                     if message.is_none() {
@@ -191,7 +232,7 @@ impl Listener {
                 }
                 Err(error) => {
                     metrics.errors.inc("resolve");
-                    warn!(resolver = self.resolver.id(), listener = %self.id, %error, "failed to resolve");
+                    warn!(resolver = resolver.id(), listener = %self.id, %error, "failed to resolve");
                     reply(query, ResponseCode::ServFail)
                 }
             }

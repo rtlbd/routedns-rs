@@ -25,6 +25,12 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout
 
 
+def write_map(name, text):
+    """As the updater of the tenants does it: the file is replaced."""
+    (CERTS / "new").write_text(text)
+    (CERTS / "new").rename(CERTS / name)
+
+
 def compose(*args):
     return run("docker", "compose", "--project-directory", str(HERE), "-f", str(HERE / "compose.yml"), *args)
 
@@ -151,13 +157,30 @@ def test():
     expect("without HAProxy, over DoT", ask("any", "www.example.com", port("routedns", 8853)), (NOERROR, 1))
     for number, what in [(5300, "UDP"), (5310, "UDP and DoH"), (5311, "UDP and DoQ")]:
         expect(f"without HAProxy, over {what}", ask_udp(number, "www.example.com"), (NOERROR, 1))
+
+    def ask_sni(tenant, name):
+        try:
+            return ask(tenant, name, port("routedns", 8854))
+        except (ConnectionError, ssl.SSLError):
+            return "refused"
+
+    expect("tenant by server name", ask_sni("DIRECT", "www.gov.bd"), (NOERROR, 2))
+    expect("expired tenant by server name", ask_sni("old", "www.gov.bd"), (NXDOMAIN, None))
+    expect("suspended tenant by server name", ask_sni("bad", "www.example.com"), "refused")
+    expect("unknown server name", ask_sni("nobody", "www.example.com"), "refused")
+    write_map("suspended.map", "bad 1\ndirect 1\n")
+    wait_until("suspended while it runs", lambda: ask_sni("direct", "www.gov.bd") == "refused", 5)
+
     codes = [ask("BUSY", "www.example.com")[0] for _ in range(6)]
     expect("tenant limit", codes, [NOERROR] * 5 + [REFUSED])
     compose("stop", "bd1")
     expect("fail over to the next server", ask("other", "other.gov.bd"), (NOERROR, 2))
 
     metrics = read_metrics()
-    expect("metrics per tenant", metrics["routedns.tenant.queries"], {"acme": 3, "busy": 5, "other": 1})
+    queries = metrics["routedns.tenant.queries"]
+    # As often as it took to see the suspension.
+    expect("metrics of the tenant by server name", queries.pop("direct", 0) >= 1, True)
+    expect("metrics per tenant", queries, {"acme": 3, "busy": 5, "other": 1})
     expect("fail-over metric", metrics["routedns.router.bd-lb.failure"], {"bd1": 1})
 
     compose("stop", "routedns")
@@ -165,7 +188,9 @@ def test():
     container = compose("ps", "-aq", "routedns").strip()
     # Only standard output, where the log collector finds the events.
     events = [json.loads(line) for line in run("docker", "logs", container).splitlines()]
-    expect("query log", [e["tenant"] for e in events], ["acme"] * 3 + ["busy"] * 6 + ["other"])
+    direct = [e for e in events if e["tenant"] == "direct"]
+    expect("query log of the tenant by server name", {e["protocol"] for e in direct}, {"sni"})
+    expect("query log", [e["tenant"] for e in events if e not in direct], ["acme"] * 3 + ["busy"] * 6 + ["other"])
     haproxy = inspect("haproxy", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{end}}").split()
     # The test connects through the gateway of the network.
     expect("client address, not that of HAProxy", {e["client_ip"] for e in events}, {haproxy[1]})
@@ -189,6 +214,8 @@ def test():
 
 os.environ["IMAGE"] = sys.argv[1]
 make_certificates()
+write_map("tenants.map", "direct 1\nold 0\nbad 1\n")
+write_map("suspended.map", "bad 1\n")
 try:
     compose("up", "-d")
     test()

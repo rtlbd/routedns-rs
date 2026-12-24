@@ -39,6 +39,7 @@ use crate::config::{
 };
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
 /// Like RouteDNS.
@@ -63,7 +64,20 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         services: Vec::new(),
         metrics: metrics.clone(),
         system_tls: None,
+        tenants: None,
     };
+    if let Some(tenants) = config.tenants {
+        ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
+        ensure!(
+            !tenants.zone.trim_matches('.').is_empty(),
+            "tenants: zone is empty"
+        );
+        let refresh = Duration::from_secs(tenants.refresh);
+        let (map, suspended) = (tenants.map, tenants.suspended_map);
+        let tenants = Arc::new(Tenants::new(&tenants.zone, map, suspended, refresh));
+        builder.services.push(tenants.clone());
+        builder.tenants = Some(tenants);
+    }
     let upstreams = config.resolvers.into_iter().map(|(id, u)| (id, u.into()));
     let groups = config.groups.into_iter().map(|(id, g)| (id, g.into()));
     let routers = config.routers.into_iter().map(|(id, r)| (id, r.into()));
@@ -87,6 +101,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         }
     }
     ensure!(!listeners.is_empty(), "no DNS listeners are configured");
+    ensure!(
+        builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
+        "[tenants] has no effect without a listener with tenant-from-sni"
+    );
     Ok(Pipeline {
         listeners,
         admin,
@@ -102,6 +120,7 @@ fn add_listener(
     admin: &mut Vec<AdminListener>,
 ) -> anyhow::Result<()> {
     let metrics = builder.metrics.clone();
+    let mut sni = (false, None);
     let (address, resolver, allowed_net, transport) = match listener {
         config::Listener::Udp {
             address,
@@ -135,7 +154,10 @@ fn add_listener(
             server_key,
             mutual_tls,
             ca,
+            tenant_from_sni,
+            inactive_resolver,
         } => {
+            sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Tcp {
                 proxy_protocol,
                 tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
@@ -151,7 +173,10 @@ fn add_listener(
             server_key,
             mutual_tls,
             ca,
+            tenant_from_sni,
+            inactive_resolver,
         } => {
+            sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Quic {
                 tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
                 http: None,
@@ -169,8 +194,12 @@ fn add_listener(
             server_key,
             mutual_tls,
             ca,
+            tenant_from_sni,
+            inactive_resolver,
             frontend,
         } => {
+            ensure!(!no_tls || !tenant_from_sni, "tenant-from-sni needs TLS");
+            sni = (tenant_from_sni, inactive_resolver);
             let tls = match (no_tls, server_crt, server_key) {
                 (false, Some(cert), Some(key)) => Some(tls_files(cert, key, mutual_tls, ca)?),
                 (true, None, None) if !mutual_tls && ca.is_none() => None,
@@ -213,7 +242,20 @@ fn add_listener(
             return Ok(());
         }
     };
+    let tenants = match sni {
+        (false, None) => None,
+        (false, Some(_)) => bail!("inactive-resolver has no effect without tenant-from-sni"),
+        (true, None) => bail!("tenant-from-sni needs an inactive-resolver"),
+        (true, Some(inactive)) => Some(TenantAccess {
+            tenants: builder
+                .tenants
+                .clone()
+                .context("tenant-from-sni needs [tenants]")?,
+            inactive: builder.resolver(&inactive)?,
+        }),
+    };
     listeners.push(Listener {
+        tenants,
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
         id: id.into(),
@@ -273,6 +315,7 @@ struct Builder {
     /// What is being built, outermost first.
     path: Vec<String>,
     services: Vec<Arc<dyn Service>>,
+    tenants: Option<Arc<Tenants>>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -1226,6 +1269,59 @@ mod tests {
         assert_eq!(pipeline.listeners.len(), 2);
         // Lists of clients, names, addresses, aliases, exceptions and two caches.
         assert_eq!(pipeline.services.len(), 7);
+    }
+
+    #[test]
+    fn sni_example_is_valid() {
+        let text = include_str!("../../../examples/sni.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert!(pipeline.listeners.iter().all(|l| l.tenants.is_some()));
+        assert_eq!(pipeline.services.len(), 2);
+    }
+
+    #[test]
+    fn rejects_inconsistent_tenants() {
+        const TENANTS: &str = "[tenants]\nzone = 'z'\nmap = 'm'\nsuspended-map = 's'\n";
+        const TLS: &str = "server-crt = 'c'\nserver-key = 'k'";
+        const SNI: &str = "tenant-from-sni = true\ninactive-resolver = 'b'";
+        for (tenants, listener, expected) in [
+            ("", format!("protocol = 'doq'\n{TLS}\n{SNI}"), "[tenants]"),
+            (TENANTS, format!("protocol = 'doq'\n{TLS}"), "no effect"),
+            (
+                TENANTS,
+                format!("protocol = 'dot'\n{TLS}\ntenant-from-sni = true"),
+                "needs an inactive-resolver",
+            ),
+            (
+                TENANTS,
+                format!("protocol = 'dot'\n{TLS}\ninactive-resolver = 'b'"),
+                "without tenant-from-sni",
+            ),
+            (
+                TENANTS,
+                format!("protocol = 'doh'\nno-tls = true\n{SNI}"),
+                "needs TLS",
+            ),
+        ] {
+            let error = error(&format!(
+                "{tenants}[listeners.a]\naddress = ':0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'drop'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (key, value) in [("refresh", "0"), ("zone", "'.'")] {
+            let text = TENANTS.replace("zone = 'z'\n", "");
+            let zone = if key == "zone" { "" } else { "zone = 'z'\n" };
+            let error = error(&format!("{text}{zone}{key} = {value}"));
+            assert!(error.contains(key), "{key:?} not in {error:?}");
+        }
+        // They come over UDP or in the clear, without a server name.
+        for protocol in ["udp", "tcp"] {
+            let text = format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = '{protocol}'\n{SNI}"
+            );
+            assert!(Config::parse(&text).is_err(), "{protocol}");
+        }
     }
 
     #[test]

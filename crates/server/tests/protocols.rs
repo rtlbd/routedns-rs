@@ -10,7 +10,7 @@ use hickory_proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use rdns_core::metrics::Metrics;
-use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, reply};
+use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, Service, reply};
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use rdns_upstream::{
     HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
@@ -20,6 +20,7 @@ use reqwest::StatusCode;
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::tcp::TENANT_TLV;
+use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,8 +53,9 @@ impl Files {
         std::fs::write(files.path("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
         let issuer = Issuer::new(ca, ca_key);
         for name in ["dns.test", "client.test"] {
+            let names = vec![name.to_owned(), format!("*.{name}")];
             let key = KeyPair::generate().unwrap();
-            let leaf = CertificateParams::new(vec![name.into()]).unwrap();
+            let leaf = CertificateParams::new(names).unwrap();
             let leaf = leaf.signed_by(&key, &issuer).unwrap();
             std::fs::write(files.path(&format!("{name}.pem")), leaf.pem()).unwrap();
             std::fs::write(files.path(&format!("{name}.key")), key.serialize_pem()).unwrap();
@@ -128,6 +130,14 @@ struct Server {
 }
 
 async fn start(address: &str, transport: impl FnOnce(&Metrics) -> Transport) -> Server {
+    start_for(address, transport, None).await
+}
+
+async fn start_for(
+    address: &str,
+    transport: impl FnOnce(&Metrics) -> Transport,
+    tenants: Option<TenantAccess>,
+) -> Server {
     let probe = Arc::new(Probe::default());
     let metrics = Metrics::default();
     let listener = Listener {
@@ -135,6 +145,7 @@ async fn start(address: &str, transport: impl FnOnce(&Metrics) -> Transport) -> 
         address: address.parse().unwrap(),
         resolver: probe.clone(),
         allowed_net: vec![],
+        tenants,
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", &metrics),
         transport: transport(&metrics),
@@ -182,20 +193,30 @@ const ENCRYPTED: [Protocol; 6] = [
 impl Protocol {
     async fn server(self, files: &Files, client_ca: bool) -> Server {
         let tls = files.server(client_ca);
-        start(ANY, |metrics| {
-            let http = Some(Http::new("test", None, metrics));
-            match self {
-                Self::Udp => Transport::Udp,
-                Self::Dot => tcp(Some(tls), None, false),
-                Self::Https(_) => tcp(Some(tls), http, false),
-                Self::Http3(_) => Transport::Quic { tls, http },
-                Self::Doq => Transport::Quic { tls, http: None },
-            }
-        })
-        .await
+        start(ANY, |metrics| self.transport(tls, metrics)).await
+    }
+
+    fn transport(self, tls: TlsFiles, metrics: &Metrics) -> Transport {
+        let http = Some(Http::new("test", None, metrics));
+        match self {
+            Self::Udp => Transport::Udp,
+            Self::Dot => tcp(Some(tls), None, false),
+            Self::Https(_) => tcp(Some(tls), http, false),
+            Self::Http3(_) => Transport::Quic { tls, http },
+            Self::Doq => Transport::Quic { tls, http: None },
+        }
     }
 
     fn client(self, server: SocketAddr, tls: Arc<rustls::ClientConfig>) -> Box<dyn Resolver> {
+        self.client_for("dns.test", server, tls)
+    }
+
+    fn client_for(
+        self,
+        name: &str,
+        server: SocketAddr,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Box<dyn Resolver> {
         let metrics = Metrics::default();
         let (host, port) = (server.ip().to_string(), server.port());
         let timeout = TIMEOUT;
@@ -211,7 +232,7 @@ impl Protocol {
             }
             Self::Dot => {
                 let tls = Some(Tls {
-                    server_name: ServerName::try_from("dns.test").unwrap(),
+                    server_name: ServerName::try_from(name.to_owned()).unwrap(),
                     config: tls,
                 });
                 let options = rdns_upstream::Options {
@@ -224,7 +245,7 @@ impl Protocol {
             }
             Self::Https(method) | Self::Http3(method) => {
                 let options = HttpsOptions {
-                    url: format!("https://dns.test:{port}/dns-query{{?dns}}"),
+                    url: format!("https://{name}:{port}/dns-query{{?dns}}"),
                     bootstrap: Some(server.ip()),
                     method,
                     timeout,
@@ -239,7 +260,7 @@ impl Protocol {
                     host,
                     port,
                     timeout,
-                    server_name: "dns.test".into(),
+                    server_name: name.into(),
                     tls,
                     early_data: true,
                 };
@@ -476,6 +497,7 @@ async fn closes_idle_http_connections() {
         address: ANY.parse().unwrap(),
         resolver: probe,
         allowed_net: vec![],
+        tenants: None,
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
         transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
@@ -525,4 +547,101 @@ async fn udp_answers_from_the_address_that_was_asked() {
     let (len, _) = received.unwrap().unwrap();
     let message = Message::from_vec(&buffer[..len]).unwrap();
     assert_eq!(message.queries[0].name().to_string(), "b.");
+}
+
+/// Two servers in one: `probe` for active tenants and `inactive` for others.
+async fn tenant_server(files: &Files, protocol: Protocol) -> (Server, Arc<Probe>) {
+    let (map, suspended) = (files.path("tenants.map"), files.path("suspended.map"));
+    std::fs::write(&map, "acme 1\nold 0\nbad 1\n").unwrap();
+    std::fs::write(&suspended, "bad 1\n").unwrap();
+    let refresh = Duration::from_millis(20);
+    let tenants = Arc::new(Tenants::new("dns.test", map, suspended, refresh));
+    tenants.clone().start().await.unwrap();
+    let inactive = Arc::new(Probe::default());
+    let access = TenantAccess {
+        tenants,
+        inactive: inactive.clone(),
+    };
+    let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
+    let server = start_for(ANY, transport, Some(access)).await;
+    (server, inactive)
+}
+
+#[tokio::test]
+async fn finds_the_tenant_by_the_server_name() {
+    for protocol in ENCRYPTED {
+        let files = Files::new();
+        let (server, inactive) = tenant_server(&files, protocol).await;
+        let tls = files.client(false);
+        let client = |name| protocol.client_for(name, server.address, tls.clone());
+        let seen = |probe: &Probe| probe.clients.lock().unwrap().pop();
+
+        let acme = client("ACME.dns.test");
+        ask(&*acme, "a.").await.unwrap();
+        let tenant = seen(&server.probe).unwrap().tenant.unwrap();
+        assert_eq!(tenant.as_str(), "acme", "{protocol:?}");
+        ask(&*client("old.dns.test"), "a.").await.unwrap();
+        let tenant = seen(&inactive).unwrap().tenant.unwrap();
+        assert_eq!(tenant.as_str(), "old", "{protocol:?}");
+        for (name, reason) in [
+            ("bad.dns.test", "tenant-suspended"),
+            ("nobody.dns.test", "tenant-unknown"),
+            ("dns.test", "tenant-missing"),
+        ] {
+            let started = Instant::now();
+            let answer = ask(&*client(name), "a.").await;
+            assert!(answer.is_err(), "{protocol:?} {name}");
+            // The client is told, and doesn't have to wait.
+            assert!(started.elapsed() < TIMEOUT / 2, "{protocol:?} {name}");
+            let errors = server.metrics.map("listener.test.error");
+            assert!(errors.get(reason) >= 1, "{protocol:?} {name}");
+        }
+
+        // What changes in the files also counts for open connections.
+        std::fs::write(files.path("tenants.map"), "acme 0\n").unwrap();
+        let started = Instant::now();
+        while seen(&inactive).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{protocol:?}");
+            ask(&*acme, "a.").await.unwrap();
+        }
+        std::fs::write(files.path("suspended.map"), "acme 1\n").unwrap();
+        while ask(&*acme, "a.").await.is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{protocol:?}");
+        }
+        for probe in [&server.probe, &inactive] {
+            probe.clients.lock().unwrap().clear();
+        }
+        assert!(ask(&*acme, "a.").await.is_err(), "{protocol:?}");
+        assert!(seen(&server.probe).is_none() && seen(&inactive).is_none());
+    }
+}
+
+/// A connection of one tenant can't be used for another.
+#[tokio::test]
+async fn http_host_has_to_be_the_server_name() {
+    let files = Files::new();
+    let (server, _) = tenant_server(&files, Protocol::Https(HttpMethod::Post)).await;
+    let connector = tokio_rustls::TlsConnector::from(files.client(false));
+    let port = server.address.port();
+    for (host, expected) in [
+        ("acme.dns.test".to_owned(), "200"),
+        (format!("ACME.dns.test:{port}"), "200"),
+        ("old.dns.test".to_owned(), "421"),
+        ("a b".to_owned(), "421"),
+    ] {
+        let stream = TcpStream::connect(server.address).await.unwrap();
+        let name = ServerName::try_from("acme.dns.test").unwrap();
+        let mut stream = connector.connect(name, stream).await.unwrap();
+        let wire = query("a.").to_vec().unwrap();
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            wire.len()
+        )
+        .into_bytes();
+        request.extend(wire);
+        stream.write_all(&request).await.unwrap();
+        let mut start = [0; 12];
+        stream.read_exact(&mut start).await.unwrap();
+        assert_eq!(&start[9..], expected.as_bytes(), "{host}");
+    }
 }

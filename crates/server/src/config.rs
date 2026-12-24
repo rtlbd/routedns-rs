@@ -14,6 +14,8 @@ use serde::Deserialize;
 pub struct Config {
     /// Only for the reader of the file.
     pub title: Option<String>,
+    /// Needed for listeners with `tenant-from-sni`.
+    pub tenants: Option<Tenants>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -22,6 +24,24 @@ pub struct Config {
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub routers: BTreeMap<String, Router>,
+}
+
+/// Where to find out about tenants that clients name in TLS.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Tenants {
+    /// The server name is `<tenant>.<zone>`.
+    pub zone: String,
+    /// The files that HAProxy uses as well.
+    pub map: PathBuf,
+    pub suspended_map: PathBuf,
+    /// How often to read them, in seconds.
+    #[serde(default = "default_tenants_refresh")]
+    pub refresh: u64,
+}
+
+fn default_tenants_refresh() -> u64 {
+    5
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +81,11 @@ pub enum Listener {
         #[serde(default)]
         mutual_tls: bool,
         ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
     },
     Doh {
         address: ListenAddress,
@@ -80,6 +105,11 @@ pub enum Listener {
         #[serde(default)]
         mutual_tls: bool,
         ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
         #[serde(default)]
         frontend: Frontend,
     },
@@ -93,6 +123,11 @@ pub enum Listener {
         #[serde(default)]
         mutual_tls: bool,
         ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
     },
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {

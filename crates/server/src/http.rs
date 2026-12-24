@@ -10,8 +10,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderValue};
 use hyper::http::request::Parts;
+use hyper::http::uri::Authority;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -125,6 +126,10 @@ pub(crate) async fn respond(
     client: &ClientInfo,
 ) -> Response<Bytes> {
     let http = listener.transport.http().expect("only called for HTTP");
+    if listener.tenants.is_some() && !is_for(head, client.server_name.as_deref()) {
+        listener.metrics.errors.inc("misdirected");
+        return status(StatusCode::MISDIRECTED_REQUEST);
+    }
     let wire = match head.method {
         Method::GET => {
             http.get.inc();
@@ -161,6 +166,21 @@ pub(crate) async fn respond(
     let dns = HeaderValue::from_static("application/dns-message");
     response.headers_mut().insert(CONTENT_TYPE, dns);
     response
+}
+
+/// Whether a request is for the server that the client asked for in TLS. With
+/// a certificate for all tenants, a client may use the connection of one of
+/// them for another, unless it is told not to.
+fn is_for(head: &Parts, server_name: Option<&str>) -> bool {
+    let host = match head.uri.host() {
+        Some(host) => Some(host.to_owned()),
+        None => head.headers.get(HOST).map(|value| {
+            let authority = Authority::try_from(value.as_bytes());
+            authority.map_or_else(|_| String::new(), |a| a.host().to_owned())
+        }),
+    };
+    // The server name counts if there is nothing to compare it with.
+    host.is_none_or(|host| server_name.is_some_and(|name| name.eq_ignore_ascii_case(&host)))
 }
 
 pub(crate) fn status(code: StatusCode) -> Response<Bytes> {

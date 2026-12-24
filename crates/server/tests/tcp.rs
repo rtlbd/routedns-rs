@@ -64,6 +64,7 @@ async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
         address: "127.0.0.1:0".parse().unwrap(),
         resolver: probe.clone(),
         allowed_net: vec![],
+        tenants: None,
         transport: tcp(true),
         limits: Limits {
             handshake: Duration::from_millis(200),

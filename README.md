@@ -18,6 +18,7 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | done |
 | 3 | Listeners and clients for UDP, DoT, DoH (HTTP/1.1, 2 and 3) and DoQ | done |
 | 4 | Other groups and modifiers, conditions of routes, cache options | done |
+| | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
 | 5 | Other blocklist formats | next |
 | 6 | ODoH, DTLS, Lua | |
 
@@ -34,13 +35,43 @@ needs the environment variable `VALKEY_PASSWORD`.
 listener and client, and [examples/groups.toml](examples/groups.toml) every
 other group. `RUST_LOG=debug` shows why connections are closed.
 
-A tenant is only known from the PROXY protocol, so clients that connect to a
-listener directly, or over UDP or QUIC, have none. The number of connections
-isn't limited: a listener on the internet needs a firewall or proxy in front.
+The number of connections isn't limited: a listener on the internet needs a
+firewall or proxy in front.
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
 are.
+
+## Tenants
+
+There are two ways to know the tenant of a client:
+
+- HAProxy sends it with the PROXY protocol (`proxy-protocol = true`).
+- The listener takes it from the server name in TLS, such as
+  `acme.dns.routedns.io` (`tenant-from-sni = true`). This works for DoT, DoH,
+  DoH over HTTP/3, and DoQ. See [examples/sni.toml](examples/sni.toml).
+
+Clients of plain DNS over UDP and TCP have no tenant, unless they come through
+HAProxy.
+
+For the second way, `[tenants]` names the files that HAProxy uses as well:
+
+- `map` is `tenants.map`. An active tenant (`1`) is served by `resolver`, an
+  expired one (`0`) by `inactive-resolver`, and others can't connect.
+- `suspended-map` is `suspended.map`. Its tenants can't connect.
+
+The files are read every 5 seconds (`refresh`). Changes also apply to open
+connections. If a file can't be read, the previous tenants stay, and at the
+start there are none. A change that is only made in the memory of HAProxy, as
+`/api/v1/maps/tenants` does, isn't seen here.
+
+An HTTPS request for another host than the server name gets status 421, so
+that a client doesn't use the connection of one tenant for another.
+
+Clients that don't come through HAProxy also bypass what it checks: banned
+addresses, the device lock, limits for connections and traffic, and the
+allowlist of RouteProxy. The certificate is only read at the start, so restart
+the server when it is renewed.
 
 ## Docker
 

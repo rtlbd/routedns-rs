@@ -1,4 +1,11 @@
+[tenants]
+zone = "dns.test"
+map = "/certs/tenants.map"
+suspended-map = "/certs/suspended.map"
+refresh = 1
+
 [listeners]
+sni = { protocol = "dot", address = "0.0.0.0:8854", resolver = "query-log", tenant-from-sni = true, inactive-resolver = "bd-split-inactive", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
 local-tcp = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "query-log", proxy-protocol = true }
 over-doh = { protocol = "udp", address = "0.0.0.0:5310", resolver = "self-doh" }
 over-doq = { protocol = "udp", address = "0.0.0.0:5311", resolver = "self-doq" }

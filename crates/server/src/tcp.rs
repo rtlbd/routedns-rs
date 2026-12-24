@@ -68,7 +68,10 @@ pub(crate) async fn connection(
                 () = shutdown.cancelled() => return Ok(()),
                 stream = timeout(handshake, tls.accept(stream)) => stream??,
             };
-            client.server_name = stream.get_ref().1.server_name().map(Into::into);
+            let server_name = stream.get_ref().1.server_name().map(Into::into);
+            listener
+                .identify(&mut client, server_name)
+                .map_err(io::Error::other)?;
             if http.is_some() {
                 return Http::connection(listener, stream, client, shutdown).await;
             }

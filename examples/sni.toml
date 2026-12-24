@@ -1,0 +1,67 @@
+# Listeners for clients that connect directly, not through HAProxy. The tenant
+# is the first part of the server name, as in "acme.dns.routedns.io". Only
+# active and expired tenants can connect; suspended and unknown ones can't.
+#
+# To use it with the pipeline of tenants.toml, add [tenants] and the listeners
+# to that file, with "query-log" and "query-log-inactive" as the resolvers. The
+# container also needs the volume "haproxy_maps", the certificate, and ports
+# 853/udp and 443/udp.
+#
+# These clients also bypass the other checks in HAProxy: banned addresses, the
+# device lock, limits for connections, and the allowlist of RouteProxy.
+
+[tenants]
+zone = "dns.routedns.io"
+map = "/usr/local/etc/haproxy/maps/tenants.map"
+suspended-map = "/usr/local/etc/haproxy/maps/suspended.map"
+refresh = 5
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/dot.pem"
+server-key = "/certs/dot.pem"
+
+# HTTP/3
+[listeners.doh3]
+address = ":443"
+protocol = "doh"
+transport = "quic"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/dot.pem"
+server-key = "/certs/dot.pem"
+
+# HTTP/1.1 and HTTP/2. Port 443/tcp belongs to HAProxy.
+[listeners.doh]
+address = ":8443"
+protocol = "doh"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/dot.pem"
+server-key = "/certs/dot.pem"
+
+
+# --- A small pipeline, to have a complete example ---
+
+[groups.active]
+type = "tenant-rate-limiter"
+resolvers = ["upstream"]
+requests = 400
+window = 60
+
+[groups.expired]
+type = "blocklist-v2"
+resolvers = ["upstream"]
+blocklist-format = "domain"
+blocklist = [".bd"]
+
+[resolvers.upstream]
+address = "8.8.8.8:853"
+protocol = "dot"
+server-name = "dns.google"
