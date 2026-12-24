@@ -97,8 +97,12 @@ def inspect(service, template):
 
 
 def haproxy_sees_both_listeners():
-    with urllib.request.urlopen(f"http://127.0.0.1:{STATS}/;csv", timeout=5) as response:
-        rows = [line.split(",") for line in response.read().decode().splitlines()]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{STATS}/;csv", timeout=5) as response:
+            rows = [line.split(",") for line in response.read().decode().splitlines()]
+    except OSError:
+        # Docker opens the port before HAProxy does.
+        return False
     states = [row[17] for row in rows if row[0].startswith("bk_dot") and row[1] == "routedns"]
     return states == ["UP", "UP"]
 
