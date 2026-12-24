@@ -142,16 +142,19 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         let result = match listener {
             config::Listener::SniProxy {
                 address,
+                additional_ports,
                 allowed_net,
                 routes,
-            } => sni_routes(routes).map(|routes| {
+            } => sni_routes(routes, &mut builder).map(|routes| {
                 proxies.push(SniProxy {
                     address: address.with_default(443),
+                    additional_ports,
                     allowed_net,
                     bans: builder.bans.clone(),
                     connections: builder.connections.clone(),
                     routes,
                     timeouts: sni_proxy::Timeouts::default(),
+                    allow_private: false,
                     metrics: SniProxyMetrics::new(&id, &metrics),
                     id,
                 });
@@ -414,11 +417,14 @@ fn add_listener(
     Ok(())
 }
 
-fn sni_routes(routes: Vec<config::SniRoute>) -> anyhow::Result<Vec<sni_proxy::Route>> {
+fn sni_routes(
+    routes: Vec<config::SniRoute>,
+    builder: &mut Builder,
+) -> anyhow::Result<Vec<sni_proxy::Route>> {
     ensure!(!routes.is_empty(), "routes is empty");
     let last = routes.len();
     let routes = routes.into_iter().zip(1..).map(|(route, number)| {
-        let route = sni_route(route).with_context(|| format!("route {number}"))?;
+        let route = sni_route(route, builder).with_context(|| format!("route {number}"))?;
         ensure!(
             !route.names.is_empty() || number == last,
             "route {number} has no names, so those after it have no effect"
@@ -428,21 +434,34 @@ fn sni_routes(routes: Vec<config::SniRoute>) -> anyhow::Result<Vec<sni_proxy::Ro
     routes.collect()
 }
 
-fn sni_route(route: config::SniRoute) -> anyhow::Result<sni_proxy::Route> {
+fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<sni_proxy::Route> {
     let has_names = route.names.is_some();
     let names = route.names.unwrap_or_default();
     ensure!(!has_names || !names.is_empty(), "names is empty");
     let names = names.iter().map(|name| NamePattern::parse(name));
     let names: Vec<_> = names.collect::<anyhow::Result<_>>()?;
-    ensure!(!route.servers.is_empty(), "servers is empty");
-    let servers = route.servers.into_iter().zip(1..).map(|(server, number)| {
+    let servers = match (route.resolver, route.servers) {
+        (Some(resolver), None) => {
+            // Clients choose where it connects to.
+            ensure!(has_names, "names are needed with a resolver");
+            ensure!(
+                route.balance.is_none() && !route.proxy_protocol,
+                "balance and proxy-protocol only work with servers"
+            );
+            let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
+            return Ok(sni_proxy::Route { names, target });
+        }
+        (None, Some(servers)) => servers,
+        _ => bail!("either a resolver or servers are needed"),
+    };
+    ensure!(!servers.is_empty(), "servers is empty");
+    let servers = servers.into_iter().zip(1..).map(|(server, number)| {
         let server = from_environment(server, |name| std::env::var(name).ok());
         let server = server.and_then(|server| sni_proxy::Server::parse(&server));
         server.with_context(|| format!("server {number}"))
     });
     let servers: Vec<_> = servers.collect::<anyhow::Result<_>>()?;
     if servers.iter().any(|server| server.is_http_proxy()) {
-        // Clients choose where an HTTP proxy connects to.
         ensure!(has_names, "names are needed for an HTTP proxy");
         ensure!(
             !route.proxy_protocol,
@@ -450,16 +469,12 @@ fn sni_route(route: config::SniRoute) -> anyhow::Result<sni_proxy::Route> {
         );
     }
     let balance = match route.balance {
-        config::Balance::FailBack => sni_proxy::Balance::FailBack,
-        config::Balance::RoundRobin => sni_proxy::Balance::RoundRobin,
+        None | Some(config::Balance::FailBack) => sni_proxy::Balance::FailBack,
+        Some(config::Balance::RoundRobin) => sni_proxy::Balance::RoundRobin,
     };
-    let proxy_protocol = route.proxy_protocol;
-    Ok(sni_proxy::Route::new(
-        names,
-        servers,
-        balance,
-        proxy_protocol,
-    ))
+    let servers = sni_proxy::Servers::new(servers, balance, route.proxy_protocol);
+    let target = sni_proxy::Target::Servers(servers);
+    Ok(sni_proxy::Route { names, target })
 }
 
 /// Reads a seed that is written in hexadecimal.
@@ -1644,7 +1659,8 @@ mod tests {
         let text = include_str!("../../../examples/sni-proxy.toml");
         let pipeline = build(Config::parse(text).unwrap()).unwrap();
         assert_eq!(pipeline.proxies.len(), 1);
-        assert_eq!(pipeline.proxies[0].routes.len(), 3);
+        assert_eq!(pipeline.proxies[0].routes.len(), 4);
+        assert_eq!(pipeline.proxies[0].additional_ports, [20002]);
     }
 
     #[test]
@@ -1662,6 +1678,26 @@ mod tests {
             (format!("{{ names = [], {plain} }}"), "names is empty"),
             (format!("{{ names = ['a b'], {plain} }}"), "invalid name"),
             ("{ servers = [] }".into(), "servers is empty"),
+            (
+                "{ names = ['a.example'] }".into(),
+                "either a resolver or servers",
+            ),
+            (
+                format!("{{ resolver = 'b', {plain} }}"),
+                "either a resolver or servers",
+            ),
+            (
+                "{ resolver = 'b' }".into(),
+                "names are needed with a resolver",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'x' }".into(),
+                "doesn't exist",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'b', proxy-protocol = true }".into(),
+                "only work with servers",
+            ),
             (
                 "{ servers = ['a.example:443'] }".into(),
                 "server 1: must be",

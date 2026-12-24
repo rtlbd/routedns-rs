@@ -250,10 +250,11 @@ def sni_proxy(lab, check):
     listeners = config["listeners"]
     for number, listener in enumerate(listeners.values()):
         listener["address"] = f"127.0.0.1:{5480 + number}"
+        listener.pop("additional-ports", None)
         if "server-crt" in listener:
             listener |= {"server-crt": f"{lab.path}/cert.pem", "server-key": f"{lab.path}/key.pem"}
-    bank, _, doh = listeners["https"]["routes"]
-    bank["servers"] = [f"127.0.0.1:{site.getsockname()[1]}"]
+    _, shop, _, doh = listeners["https"]["routes"]
+    shop["servers"] = [f"127.0.0.1:{site.getsockname()[1]}"]
     doh["servers"] = [listeners["doh"]["address"]]
     lab.resolver("sni-proxy", dump(config))
     client = Example.__new__(Example)
@@ -267,12 +268,12 @@ def sni_proxy(lab, check):
     )
     lab.wait_for(5480, client.port)
     check("others have their own address", lambda: client.ask("a.test"), "cloudflare")
-    for name in ("bank.example", "www.bank.example", "WWW.shop.example"):
+    for name in ("bank.example", "www.shop.example", "WWW.news.example"):
         check(f"{name} is this server", lambda: client.ask(name), "198.51.100.1")
     check("not similar names", lambda: client.ask("mybank.example"), "cloudflare")
     check("has no IPv6 address", lambda: ask_tcp(client.port, "bank.example", kind=28), (NOERROR, 0))
     hello = ssl.MemoryBIO()
-    tls = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), hello, server_hostname="www.bank.example")
+    tls = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), hello, server_hostname="www.shop.example")
     try:
         tls.do_handshake()
     except ssl.SSLWantReadError:

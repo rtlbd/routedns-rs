@@ -42,7 +42,7 @@ Complete configurations to start from:
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
-| [sni-proxy](examples/sni-proxy.toml) | Traffic for some names goes through other proxies, next to DoT, DoH and DoQ |
+| [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
 
 One for each protocol, which takes queries with it and also asks the upstream
 server with it. To offer several, put their listeners into one file.
@@ -170,11 +170,11 @@ for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
 
 ## SNI proxy
 
-A listener with `protocol = "sni-proxy"` forwards TLS connections to other
-servers, which depend on the server name that the client asks for. It isn't in
-RouteDNS. Nothing is decrypted, so it needs no certificate, and clients see that
-of the real site. DNS can only tell clients an address, not a port or a proxy,
-so let the names point to this server. See
+A listener with `protocol = "sni-proxy"` forwards TLS connections to the site
+that the client asks for, or to another proxy. Sites see the address of this
+server, so clients elsewhere can use those that only allow some countries. It
+isn't in RouteDNS. Nothing is decrypted, so it needs no certificate, and clients
+see that of the real site. Let the names point to this server. See
 [examples/sni-proxy.toml](examples/sni-proxy.toml).
 
 The first of the `routes` that matches is used:
@@ -182,10 +182,13 @@ The first of the `routes` that matches is used:
 - `names`: `a.example` is only this name, `.a.example` also all below it, and
   `*.a.example` only those below it. A route without `names` is for all others,
   also for clients that don't send a name. Without one, they are turned away.
-- `servers`: `ip:port` gets the connection as it is, such as another SNI proxy.
-  `http://ip:port` is an HTTP proxy, which is asked with `CONNECT <name>:443`,
-  and can have a login: `http://user:password@ip:port`. Only for given `names`,
-  or anyone could use it for any site.
+- `resolver`: connect to the site itself, at the address that this resolver
+  finds. It must be public, and not that of this server. Only for given `names`,
+  or anyone could use this server for any site.
+- `servers`, instead of `resolver`: `ip:port` or `ip` gets the connection as it
+  is, such as another SNI proxy. `http://ip:port` is an HTTP proxy, which is
+  asked with `CONNECT <name>:<port>`, also only for given `names`. It can have a
+  login: `http://user:password@ip:port`.
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
   turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
   refuses the login, is only used for lack of others for 30 seconds.
@@ -193,11 +196,14 @@ The first of the `routes` that matches is used:
   a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
   could claim any address.
 
+`additional-ports` are served in the same way as that of `address`. Sites, HTTP
+proxies and an `ip` without a port are asked on the port that the client uses.
+
 `[bans]`, `[connection-limits]` and `allowed-net` work as for DNS, but bans don't
 close open connections. Those are closed after 5 minutes without data. HTTP/3
 isn't forwarded, browsers use HTTP/2 instead. The metrics are
-`routedns.listener.<id>.session`, `.forward` and `.failure` for each server, and
-`.error`.
+`routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
+`direct`, and `.error`.
 
 ## Docker
 

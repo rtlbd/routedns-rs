@@ -245,6 +245,9 @@ pub enum Listener {
     /// Forwards TLS connections by server name, without decrypting them.
     SniProxy {
         address: ListenAddress,
+        /// More ports that are served in the same way.
+        #[serde(default)]
+        additional_ports: Vec<u16>,
         /// Clients that may connect. Empty means everyone.
         #[serde(default)]
         allowed_net: Vec<IpNet>,
@@ -267,20 +270,21 @@ pub struct SniRoute {
     /// As in lists of domains: `.example.com` is the domain and everything
     /// below it. Without any, the route is for all names.
     pub names: Option<Vec<String>>,
-    /// `ip:port`, or `http://user:password@ip:port` for an HTTP proxy.
-    pub servers: Vec<String>,
-    #[serde(default)]
-    pub balance: Balance,
+    /// Connect to the site itself, at the address that this resolver finds.
+    pub resolver: Option<String>,
+    /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
+    /// or `http://user:password@ip:port` for an HTTP proxy.
+    pub servers: Option<Vec<String>>,
+    pub balance: Option<Balance>,
     /// Tell the servers the address of the client with the PROXY protocol.
     #[serde(default)]
     pub proxy_protocol: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Balance {
-    /// The first server that works.
-    #[default]
+    /// The first server that works. This is the default.
     FailBack,
     RoundRobin,
 }

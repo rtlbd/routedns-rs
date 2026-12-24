@@ -2,9 +2,9 @@
 //! that the client asks for. It doesn't decrypt anything, so clients see the
 //! certificate of the real server.
 
-use std::fmt;
+use std::collections::HashSet;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,13 +12,18 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use hickory_proto::op::{Message, Query};
+use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
+use rdns_core::{ClientInfo, Resolver};
 use rdns_proxy_protocol::encode_v2;
+use rdns_upstream::is_public;
 use rustls::server::Acceptor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -32,12 +37,16 @@ use crate::listener::accept_stream;
 const MAX_HELLO: usize = 16 * 1024;
 const MAX_CONNECT_RESPONSE: usize = 8 * 1024;
 const BUFFER: usize = 64 * 1024;
-/// HTTP proxies are asked for this port, since only the name is known.
-const HTTPS: u16 = 443;
+/// How many addresses of a site to try.
+const MAX_ADDRESSES: usize = 4;
+/// Where the random number of the client is in its first message.
+const RANDOM: std::ops::Range<usize> = 11..43;
 
 pub struct SniProxy {
     pub id: String,
     pub address: SocketAddr,
+    /// More ports of this address.
+    pub additional_ports: Vec<u16>,
     /// Clients that may connect. Empty means everyone.
     pub allowed_net: Vec<IpNet>,
     pub bans: Option<Arc<Bans>>,
@@ -45,6 +54,8 @@ pub struct SniProxy {
     /// The first one that matches is used.
     pub routes: Vec<Route>,
     pub timeouts: Timeouts,
+    /// Connect to sites in local networks as well.
+    pub allow_private: bool,
     pub metrics: SniProxyMetrics,
 }
 
@@ -151,6 +162,23 @@ pub enum Balance {
 pub struct Route {
     /// Empty means every name, and clients that don't send one.
     pub names: Vec<NamePattern>,
+    pub target: Target,
+}
+
+pub enum Target {
+    /// The site itself, whose address this resolver knows.
+    Site(Arc<dyn Resolver>),
+    Servers(Servers),
+}
+
+impl Route {
+    fn matches(&self, name: Option<&str>) -> bool {
+        self.names.is_empty()
+            || name.is_some_and(|name| self.names.iter().any(|pattern| pattern.matches(name)))
+    }
+}
+
+pub struct Servers {
     pub servers: Vec<Server>,
     pub balance: Balance,
     /// Tell the servers the address of the client.
@@ -158,25 +186,14 @@ pub struct Route {
     next: AtomicUsize,
 }
 
-impl Route {
-    pub fn new(
-        names: Vec<NamePattern>,
-        servers: Vec<Server>,
-        balance: Balance,
-        proxy_protocol: bool,
-    ) -> Self {
+impl Servers {
+    pub fn new(servers: Vec<Server>, balance: Balance, proxy_protocol: bool) -> Self {
         Self {
-            names,
             servers,
             balance,
             proxy_protocol,
             next: AtomicUsize::new(0),
         }
-    }
-
-    fn matches(&self, name: Option<&str>) -> bool {
-        self.names.is_empty()
-            || name.is_some_and(|name| self.names.iter().any(|pattern| pattern.matches(name)))
     }
 
     /// The servers in the order in which to try them. Those that failed a
@@ -195,7 +212,9 @@ impl Route {
 }
 
 pub struct Server {
-    pub address: SocketAddr,
+    ip: IpAddr,
+    /// `None` is the one that the client has connected to.
+    port: Option<u16>,
     /// `None` if it takes TLS connections as they are.
     http: Option<HttpProxy>,
     /// After a failure, when to use it again.
@@ -207,15 +226,9 @@ struct HttpProxy {
     authorization: Option<String>,
 }
 
-impl fmt::Display for Server {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.address.fmt(f)
-    }
-}
-
 impl Server {
-    /// `ip:port`, or `http://ip:port` for an HTTP proxy, which can have
-    /// `user:password@` before the address. The errors don't repeat the text,
+    /// `ip:port`, `ip` for the port that the client uses, or `http://ip:port`
+    /// for an HTTP proxy, which can have `user:password@` before the address. The errors don't repeat the text,
     /// since it may contain a password.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let (http, address) = match text.strip_prefix("http://") {
@@ -230,11 +243,18 @@ impl Server {
                 (Some(HttpProxy { authorization }), address)
             }
         };
-        let address = address.parse().ok().filter(|a: &SocketAddr| a.port() != 0);
+        let (ip, port) = match address.parse::<SocketAddr>() {
+            Ok(address) => (Some(address.ip()), Some(address.port())),
+            // The port of an HTTP proxy can't be that of the site.
+            Err(_) if http.is_some() => (None, None),
+            Err(_) => (address.parse().ok(), None),
+        };
+        let ip = ip.filter(|_| port != Some(0));
         Ok(Self {
-            address: address.context(
-                "must be \"ip:port\", or \"http://ip:port\" for an HTTP proxy, not a name",
+            ip: ip.context(
+                "must be \"ip:port\", \"ip\", or \"http://ip:port\" for an HTTP proxy, not a name",
             )?,
+            port,
             http,
             failed_until: Mutex::new(None),
         })
@@ -242,6 +262,10 @@ impl Server {
 
     pub fn is_http_proxy(&self) -> bool {
         self.http.is_some()
+    }
+
+    fn address(&self, port: u16) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port.unwrap_or(port))
     }
 
     /// After a failure, only one client at a time finds out whether the server
@@ -263,16 +287,16 @@ impl Server {
     async fn connect(
         &self,
         name: Option<&str>,
+        port: u16,
         timeouts: &Timeouts,
     ) -> Result<(TcpStream, Vec<u8>), Failure> {
         let result = async {
-            let mut stream = timeout(timeouts.connect, TcpStream::connect(self.address)).await??;
-            stream.set_nodelay(true)?;
+            let mut stream = dial(self.address(port), timeouts).await?;
             let Some(proxy) = &self.http else {
                 return Ok((stream, Vec::new()));
             };
             let name = name.ok_or_else(|| io::Error::other("there is no name to ask for"))?;
-            let rest = timeout(timeouts.tunnel, proxy.open(&mut stream, name)).await??;
+            let rest = timeout(timeouts.tunnel, proxy.open(&mut stream, name, port)).await??;
             Ok((stream, rest))
         };
         let result = result.await;
@@ -286,6 +310,12 @@ impl Server {
     }
 }
 
+async fn dial(address: SocketAddr, timeouts: &Timeouts) -> Result<TcpStream, Failure> {
+    let stream = timeout(timeouts.connect, TcpStream::connect(address)).await??;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error("{0}")]
@@ -296,13 +326,22 @@ enum Failure {
     Login,
     #[error("the HTTP proxy answered with status {0}")]
     Refused(u16),
+    #[error("the site has no public address")]
+    NoAddress,
+    #[error("can't look up the site: {0}")]
+    Lookup(String),
 }
 
 impl HttpProxy {
     /// Asks for a tunnel to the name, which rustls has checked, so it can't
     /// contain anything else.
-    async fn open(&self, stream: &mut TcpStream, name: &str) -> Result<Vec<u8>, Failure> {
-        let mut request = format!("CONNECT {name}:{HTTPS} HTTP/1.1\r\nHost: {name}:{HTTPS}\r\n");
+    async fn open(
+        &self,
+        stream: &mut TcpStream,
+        name: &str,
+        port: u16,
+    ) -> Result<Vec<u8>, Failure> {
+        let mut request = format!("CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n");
         if let Some(authorization) = &self.authorization {
             request += &format!("Proxy-Authorization: {authorization}\r\n");
         }
@@ -345,15 +384,20 @@ fn status(response: &[u8]) -> Option<u16> {
 /// A listener that is ready to accept connections.
 pub struct Bound {
     proxy: Arc<SniProxy>,
-    socket: TcpListener,
+    sockets: Vec<TcpListener>,
 }
 
 impl SniProxy {
     pub async fn bind(self) -> anyhow::Result<Bound> {
-        let socket = TcpListener::bind(self.address).await?;
+        let mut sockets = vec![TcpListener::bind(self.address).await?];
+        for port in &self.additional_ports {
+            let address = SocketAddr::new(self.address.ip(), *port);
+            let socket = TcpListener::bind(address).await;
+            sockets.push(socket.with_context(|| format!("port {port}"))?);
+        }
         Ok(Bound {
             proxy: Arc::new(self),
-            socket,
+            sockets,
         })
     }
 
@@ -373,50 +417,157 @@ impl SniProxy {
         })
     }
 
-    async fn connection(&self, mut client: TcpStream, peer: SocketAddr) -> Result<(), Closed> {
+    async fn connection(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        passing: &Arc<Passing>,
+    ) -> Result<(), Closed> {
         client.set_nodelay(true)?;
         let hello = timeout(self.timeouts.hello, client_hello(&mut client));
         let (hello, name) = hello.await.map_err(io::Error::from)??;
+        let _passing = passing.enter(&hello).ok_or(Closed::Loop)?;
         let name = name.as_deref();
         let route = self.routes.iter().find(|route| route.matches(name));
         let route = route.ok_or_else(|| Closed::NoRoute(name.map(Into::into)))?;
+        let local = client.local_addr()?;
         let mut first = Vec::new();
-        if route.proxy_protocol {
-            let canonical = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
-            let (source, destination) = (canonical(peer), canonical(client.local_addr()?));
-            first = encode_v2(source, destination, &[]).map_err(io::Error::other)?;
-        }
+        let (mut stream, rest, label) = match &route.target {
+            Target::Site(resolver) => {
+                let stream = self.site(resolver, name, local.port(), peer.ip()).await?;
+                (stream, Vec::new(), DIRECT.to_owned())
+            }
+            Target::Servers(servers) => {
+                if servers.proxy_protocol {
+                    let canonical =
+                        |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+                    let header = encode_v2(canonical(peer), canonical(local), &[]);
+                    first = header.map_err(io::Error::other)?;
+                }
+                self.server(servers, name, local.port()).await?
+            }
+        };
+        self.metrics.forwarded.inc(&label);
         first.extend(hello);
+        let start = async {
+            client.write_all(&rest).await?;
+            stream.write_all(&first).await
+        };
+        timeout(self.timeouts.connect, start)
+            .await
+            .map_err(io::Error::from)??;
+        drop((first, rest));
+        let (sent, received) = relay(client, stream, self.timeouts.idle).await?;
+        debug!(listener = %self.id, %peer, name, server = label, sent, received, "done");
+        Ok(())
+    }
 
-        for server in route.order(self.timeouts.retry) {
-            let label = server.to_string();
-            match server.connect(name, &self.timeouts).await {
-                Ok((mut stream, rest)) => {
-                    self.metrics.forwarded.inc(&label);
-                    let start = async {
-                        client.write_all(&rest).await?;
-                        stream.write_all(&first).await
-                    };
-                    timeout(self.timeouts.connect, start)
-                        .await
-                        .map_err(io::Error::from)??;
-                    drop((first, rest));
-                    let (sent, received) = relay(client, stream, self.timeouts.idle).await?;
-                    debug!(listener = %self.id, %peer, name, server = label, sent, received, "done");
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.metrics.failed.inc(&label);
-                    // Clients can ask for any name below ours, and fill the log.
-                    if matches!(error, Failure::Refused(_)) {
-                        debug!(listener = %self.id, name, server = label, %error, "can't forward");
-                    } else {
-                        warn!(listener = %self.id, name, server = label, %error, "can't forward");
-                    }
-                }
+    /// Connects to one of the servers. Also returns what it has already sent,
+    /// and its address.
+    async fn server(
+        &self,
+        servers: &Servers,
+        name: Option<&str>,
+        port: u16,
+    ) -> Result<(TcpStream, Vec<u8>, String), Closed> {
+        for server in servers.order(self.timeouts.retry) {
+            let label = server.address(port).to_string();
+            match server.connect(name, port, &self.timeouts).await {
+                Ok((stream, rest)) => return Ok((stream, rest, label)),
+                Err(error) => self.failed(&label, name, &error),
             }
         }
         Err(Closed::Unavailable)
+    }
+
+    /// Connects to the site itself, on the port that the client uses.
+    async fn site(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        name: Option<&str>,
+        port: u16,
+        client: IpAddr,
+    ) -> Result<TcpStream, Closed> {
+        let name = name.ok_or(Closed::NoRoute(None))?;
+        let addresses = self.lookup(resolver, name, client).await;
+        let addresses = addresses.inspect_err(|error| self.failed(DIRECT, Some(name), error));
+        for ip in addresses.unwrap_or_default() {
+            match dial(SocketAddr::new(ip, port), &self.timeouts).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => self.failed(DIRECT, Some(name), &error),
+            }
+        }
+        Err(Closed::Unavailable)
+    }
+
+    async fn lookup(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        name: &str,
+        client: IpAddr,
+    ) -> Result<Vec<IpAddr>, Failure> {
+        let client = ClientInfo {
+            source_ip: client.to_canonical(),
+            tenant: None,
+            listener: self.id.as_str().into(),
+            server_name: None,
+            http_path: None,
+        };
+        let failed = |error: &dyn std::fmt::Display| Failure::Lookup(error.to_string());
+        let mut absolute = Name::from_ascii(name).map_err(|error| failed(&error))?;
+        absolute.set_fqdn(true);
+        for record_type in [RecordType::A, RecordType::AAAA] {
+            let mut query = Message::query();
+            query.metadata.recursion_desired = true;
+            query.add_query(Query::query(absolute.clone(), record_type));
+            let answer = timeout(self.timeouts.tunnel, resolver.resolve(&query, &client)).await?;
+            let answer = answer.map_err(|error| failed(&error))?;
+            // Aliases come with the addresses that they lead to.
+            let records = answer.message().map_or(&[][..], |message| &message.answers);
+            let addresses = records.iter().filter_map(|record| record.data.ip_addr());
+            // Whoever owns the name could lead clients into our own network.
+            let allowed = addresses.filter(|ip| self.allow_private || is_public(*ip));
+            let addresses: Vec<_> = allowed.take(MAX_ADDRESSES).collect();
+            if !addresses.is_empty() {
+                return Ok(addresses);
+            }
+        }
+        Err(Failure::NoAddress)
+    }
+
+    fn failed(&self, server: &str, name: Option<&str>, error: &Failure) {
+        self.metrics.failed.inc(server);
+        // Clients can ask for any name below ours, and fill the log.
+        if matches!(error, Failure::Refused(_) | Failure::NoAddress) {
+            debug!(listener = %self.id, name, server, %error, "can't forward");
+        } else {
+            warn!(listener = %self.id, name, server, %error, "can't forward");
+        }
+    }
+}
+
+/// What the metrics call the sites themselves.
+const DIRECT: &str = "direct";
+
+/// The connections that are being forwarded, by the random number that each
+/// client has sent. If one arrives a second time, the name of the site leads
+/// back to this server, and forwarding it again would never end.
+#[derive(Default)]
+struct Passing(Mutex<HashSet<Vec<u8>>>);
+
+struct Pass(Arc<Passing>, Vec<u8>);
+
+impl Passing {
+    fn enter(self: &Arc<Self>, hello: &[u8]) -> Option<Pass> {
+        let random = hello.get(RANDOM).unwrap_or(hello).to_vec();
+        let is_new = self.0.lock().unwrap().insert(random.clone());
+        is_new.then(|| Pass(self.clone(), random))
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -430,39 +581,65 @@ enum Closed {
     NoRoute(Option<String>),
     #[error("no server is available")]
     Unavailable,
+    #[error("the name leads back to this server")]
+    Loop,
 }
 
 impl Bound {
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+    /// The address of each port, in the order of the configuration.
+    pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.sockets.iter().map(TcpListener::local_addr).collect()
     }
 
     /// Serves clients until `shutdown`, and then those that are connected.
     pub async fn serve(self, shutdown: CancellationToken) {
-        let Self { proxy, socket } = self;
-        info!(listener = %proxy.id, address = %proxy.address, protocol = "sni-proxy", "listening");
+        let passing = Arc::new(Passing::default());
+        let mut accepting = JoinSet::new();
+        for socket in self.sockets {
+            let (proxy, passing) = (self.proxy.clone(), passing.clone());
+            accepting.spawn(proxy.accept(socket, passing, shutdown.clone()));
+        }
+        accepting.join_all().await;
+    }
+}
+
+impl SniProxy {
+    async fn accept(
+        self: Arc<Self>,
+        socket: TcpListener,
+        passing: Arc<Passing>,
+        shutdown: CancellationToken,
+    ) {
+        if let Ok(address) = socket.local_addr() {
+            info!(listener = %self.id, %address, protocol = "sni-proxy", "listening");
+        }
         let connections = TaskTracker::new();
-        while let Some((stream, peer)) = accept_stream(&proxy.id, &socket, &shutdown).await {
-            let permit = match proxy.admit(peer) {
+        while let Some((stream, peer)) = accept_stream(&self.id, &socket, &shutdown).await {
+            let permit = match self.admit(peer) {
                 Ok(permit) => permit,
                 Err(reason) => {
-                    proxy.metrics.errors.inc(reason);
+                    self.metrics.errors.inc(reason);
                     continue;
                 }
             };
-            proxy.metrics.sessions.inc();
-            let proxy = proxy.clone();
+            self.metrics.sessions.inc();
+            let (proxy, passing) = (self.clone(), passing.clone());
             connections.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = proxy.connection(stream, peer).await {
+                if let Err(error) = proxy.connection(stream, peer, &passing).await {
                     let reason = match error {
                         Closed::Io(_) => "connection",
                         Closed::Tls(_) => "tls",
                         Closed::NoRoute(_) => "no-route",
                         Closed::Unavailable => "unavailable",
+                        Closed::Loop => "loop",
                     };
                     proxy.metrics.errors.inc(reason);
-                    debug!(listener = %proxy.id, %peer, %error, "connection closed");
+                    if matches!(error, Closed::Loop) {
+                        warn!(listener = %proxy.id, %error, "connection closed");
+                    } else {
+                        debug!(listener = %proxy.id, %peer, %error, "connection closed");
+                    }
                 }
             });
         }
@@ -596,15 +773,18 @@ mod tests {
     fn servers() {
         let plain = Server::parse("192.0.2.1:443").unwrap();
         assert!(!plain.is_http_proxy());
+        assert_eq!(plain.address(20002).port(), 443);
+        let any_port = Server::parse("192.0.2.1").unwrap();
+        assert_eq!(any_port.address(20002).port(), 20002);
         let server = Server::parse("http://192.0.2.1:3128/").unwrap();
         assert!(server.http.unwrap().authorization.is_none());
         let server = Server::parse("http://me:p@ss@[2001:db8::1]:3128").unwrap();
-        assert_eq!(server.to_string(), "[2001:db8::1]:3128");
+        assert_eq!(server.address(443).to_string(), "[2001:db8::1]:3128");
         let authorization = server.http.unwrap().authorization.unwrap();
         assert_eq!(authorization, "Basic bWU6cEBzcw==");
         for invalid in [
             "",
-            "192.0.2.1",
+            "http://192.0.2.1",
             "192.0.2.1:0",
             "proxy.example:443",
             "https://192.0.2.1:1",

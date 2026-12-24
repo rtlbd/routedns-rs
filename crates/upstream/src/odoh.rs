@@ -405,7 +405,8 @@ static SPECIAL: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
     .into()
 });
 
-fn is_public(address: IpAddr) -> bool {
+/// Whether the address is one in the internet, not in a local network.
+pub fn is_public(address: IpAddr) -> bool {
     let address = address.to_canonical();
     if let IpAddr::V6(v6) = address
         && v6.segments()[0] & 0xe000 != 0x2000

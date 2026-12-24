@@ -154,6 +154,9 @@ impl Proxy {
         let config = format!(
             "[listeners.dns]\nprotocol = 'udp'\naddress = '127.0.0.1:0'\nresolver = 'drop'\n\
              [groups.drop]\ntype = 'drop'\n\
+             [groups.site]\ntype = 'static-responder'\nanswer = ['IN A 127.0.0.1']\n\
+             [groups.itself]\ntype = 'static-responder'\nanswer = ['IN A 127.0.0.2']\n\
+             [groups.nothing]\ntype = 'static-responder'\n\
              [listeners.sni]\nprotocol = 'sni-proxy'\naddress = '127.0.0.1:0'\n\
              routes = [{routes}]"
         );
@@ -163,7 +166,7 @@ impl Proxy {
         proxy.metrics = routedns_rs::sni_proxy::SniProxyMetrics::new("sni", &metrics);
         edit(&mut proxy);
         let bound = proxy.bind().await.unwrap();
-        let address = bound.local_addr().unwrap();
+        let address = bound.local_addrs().unwrap()[0];
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(bound.serve(shutdown.clone()));
         Self {
@@ -208,10 +211,13 @@ async fn forwards_by_name() {
     assert_eq!(tls.ask(proxy.address, "two.test").await.unwrap(), "two");
     assert_eq!(tls.ask(proxy.address, "other.test").await.unwrap(), "other");
     let request = String::from_utf8(seen.lock().unwrap()[0].clone()).unwrap();
+    let port = proxy.address.port();
     assert_eq!(
         request,
-        "CONNECT two.test:443 HTTP/1.1\r\nHost: two.test:443\r\n\
-         Proxy-Authorization: Basic bWU6c2VjcmV0\r\n\r\n"
+        format!(
+            "CONNECT two.test:{port} HTTP/1.1\r\nHost: two.test:{port}\r\n\
+             Proxy-Authorization: Basic bWU6c2VjcmV0\r\n\r\n"
+        )
     );
     assert_eq!(proxy.count("forward", &one.to_string()), 2);
     assert_eq!(proxy.count("forward", &http.to_string()), 1);
@@ -315,6 +321,76 @@ async fn http_proxies_that_fail() {
         }
         let expected = if is_down { 1 } else { 2 };
         assert_eq!(asked.lock().unwrap().len(), expected, "{status}");
+    }
+}
+
+/// The proxy is at 127.0.0.2, and the sites are at 127.0.0.1 with the ports
+/// that clients use.
+#[tokio::test]
+async fn connects_to_sites_on_the_same_port() {
+    let tls = Tls::new();
+    let (first, _) = tls.server("first", 0).await;
+    let (second, _) = tls.server("second", 0).await;
+    let (http, seen) = http_proxy("HTTP/1.1 200 OK", second).await;
+    let routes = format!(
+        "{{ names = ['.one.test'], resolver = 'site' }},
+         {{ names = ['two.test'], servers = ['127.0.0.1'] }},
+         {{ names = ['other.test'], servers = ['http://{http}'] }}"
+    );
+    let on = |port| SocketAddr::from(([127, 0, 0, 2], port));
+    let proxy = Proxy::start(&routes, |p| {
+        p.address = on(first.port());
+        p.additional_ports = vec![second.port()];
+        p.allow_private = true;
+    })
+    .await;
+    assert_eq!(proxy.address, on(first.port()));
+    for name in ["app.one.test", "two.test"] {
+        for (port, expected) in [(first.port(), "first"), (second.port(), "second")] {
+            assert_eq!(tls.ask(on(port), name).await.unwrap(), expected, "{name}");
+        }
+    }
+    assert_eq!(proxy.count("forward", "direct"), 2);
+    let port = second.port();
+    assert_eq!(tls.ask(on(port), "other.test").await.unwrap(), "second");
+    let request = String::from_utf8(seen.lock().unwrap()[0].clone()).unwrap();
+    assert!(request.starts_with(&format!("CONNECT other.test:{port} HTTP/1.1\r\n")));
+}
+
+#[tokio::test]
+async fn sites_that_have_no_usable_address() {
+    let tls = Tls::new();
+    let (site, _) = tls.server("inside", 0).await;
+    for resolver in ["site", "nothing", "drop"] {
+        let route = format!("{{ names = ['two.test'], resolver = '{resolver}' }}");
+        // The address is a private one.
+        let proxy = Proxy::start(&route, |p| {
+            p.address = SocketAddr::from(([127, 0, 0, 2], site.port()));
+        })
+        .await;
+        assert!(tls.ask(proxy.address, "two.test").await.is_err());
+        proxy.has_error("unavailable").await;
+        assert_eq!(proxy.count("failure", "direct"), 1, "{resolver}");
+        proxy.shutdown.cancel();
+        proxy.task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn notices_names_that_lead_back() {
+    let tls = Tls::new();
+    let route = "{ names = ['two.test'], resolver = 'itself' }";
+    let port = closed_port().await.port();
+    let proxy = Proxy::start(route, |p| {
+        p.address = SocketAddr::from(([127, 0, 0, 2], port));
+        p.allow_private = true;
+    })
+    .await;
+    for connections in [2, 4] {
+        assert!(tls.ask(proxy.address, "two.test").await.is_err());
+        proxy.has_error("loop").await;
+        let sessions = proxy.metrics.counter("listener.sni.session");
+        assert_eq!(sessions.get(), connections);
     }
 }
 

@@ -1,12 +1,12 @@
-# Sends the traffic for some names through other servers, such as proxies in
-# another network. For these names, clients get the address of this server. When
-# they connect to it, it looks for the name in the first message of TLS, and
-# forwards the connection. Nothing is decrypted, so clients see the certificate
-# of the real site.
+# Carries the traffic for some names itself. For these names, clients get the
+# address of this server. When they connect to it, it looks for the name in the
+# first message of TLS, and forwards the connection to the real site, or to
+# another proxy. Nothing is decrypted, so clients see the certificate of the
+# real site.
 #
 # Change: 198.51.100.1 (the public address of this server), the names, which are
 # in two places, the addresses of the proxies, and the certificate, which is
-# only for DNS. Ports 443/tcp and 853 have to be reachable.
+# only for DNS. The ports have to be reachable.
 
 [connection-limits]
 total = 10000
@@ -17,16 +17,22 @@ address = { open = 100, new = 300, window = 30 }
 
 [listeners.https]
 address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
 protocol = "sni-proxy"
 routes = [
-  # A proxy that finds the site by its name as well. ".bank.example" is the
-  # domain and everything below it. The second server is used while the first
-  # one fails. To use them in turns, add: balance = "round-robin"
-  { names = [".bank.example"], servers = ["192.0.2.10:443", "192.0.2.11:443"] },
+  # The site itself, which sees the address of this server. The resolver finds
+  # the address of the site, so it must not be "names", which gives our own.
+  # ".bank.example" is the domain and everything below it.
+  { names = [".bank.example"], resolver = "cache" },
+  # Another proxy that finds the site by its name. The second one is used while
+  # the first one fails. To use them in turns, add: balance = "round-robin"
+  # Without a port, it is the one that the client uses.
+  { names = [".shop.example"], servers = ["192.0.2.10", "192.0.2.11:443"] },
   # An HTTP proxy, which is asked with CONNECT. With a login, it is
   # "http://user:password@192.0.2.20:3128". "${NAME}" is replaced with that
   # environment variable, to keep the password out of this file.
-  { names = [".shop.example"], servers = ["http://192.0.2.20:3128", "http://192.0.2.21:3128"] },
+  { names = [".news.example"], servers = ["http://192.0.2.20:3128", "http://192.0.2.21:3128"] },
   # All others get DNS over HTTPS from the listener below.
   { servers = ["127.0.0.1:8443"], proxy-protocol = true },
 ]
@@ -69,9 +75,9 @@ rcode = 5
 
 [routers.names]
 routes = [
-  { name = '(^|\.)(bank|shop)\.example\.$', type = "A", resolver = "this-server" },
+  { name = '(^|\.)(bank|shop|news)\.example\.$', type = "A", resolver = "this-server" },
   # No IPv6 addresses or HTTPS records, or clients would go around the proxy.
-  { name = '(^|\.)(bank|shop)\.example\.$', resolver = "no-records" },
+  { name = '(^|\.)(bank|shop|news)\.example\.$', resolver = "no-records" },
   { resolver = "cache" },
 ]
 
