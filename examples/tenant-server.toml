@@ -12,7 +12,7 @@
 #   docker run -d --name dns --restart unless-stopped \
 #     -p 0.0.0.0:853:853/tcp -p 0.0.0.0:853:853/udp \
 #     -p 0.0.0.0:443:443/tcp -p 0.0.0.0:443:443/udp \
-#     -e MAP_BASE_URL -e API_KEY -v dns-data:/data -v "$PWD/certs:/certs:ro" \
+#     -e MAP_BASE_URL -e BIND_BASE_URL -e API_KEY -v dns-data:/data -v "$PWD/certs:/certs:ro" \
 #     -v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro" \
 #     --health-cmd "/routedns-rs --probe 127.0.0.1:853" \
 #     ghcr.io/rtlbd/routedns-rs:latest
@@ -33,6 +33,17 @@ interval = 60
 total = 5000
 address = { open = 200, new = 1000, window = 30 }
 tenant = { open = 30, new = 240, window = 60 }
+
+# At most 3 devices for each customer. A device is an address together with a
+# kind of TLS client. It keeps its place for "ttl" seconds after it has left.
+[device-lock]
+devices = 3
+ttl = 600
+
+# So that the API can list the devices. Remove this if you don't need it.
+[device-lock.report]
+url = "${BIND_BASE_URL}"
+key = "${API_KEY}"
 
 [listeners.dot]
 address = ":853"

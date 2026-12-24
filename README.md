@@ -158,8 +158,8 @@ An HTTPS request for another host than the server name gets status 421, so
 that a client doesn't use the connection of one tenant for another.
 
 Clients that don't come through HAProxy aren't added to the allowlist of
-RouteProxy, or reported to `device-binder`, so the API doesn't list their
-devices.
+RouteProxy. The API only lists their devices with
+[`[device-lock.report]`](#device-lock).
 
 ## Certificates
 
@@ -236,6 +236,19 @@ X-Internal-Token: <token>
 
 This also closes the connections of the tenant. The API only knows one address
 for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
+
+`[device-lock.report]` tells the API which devices have a place, so that it can
+list them. This replaces the `device-binder` of routedns-core and `bind.lua`:
+
+- `url` and `key` are its `BIND_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- A device is reported when it connects, and again every 240 seconds
+  (`interval`) while it is connected, since the API forgets it after 10 minutes.
+- `ja3` has the form of JA3, but only contains the cipher suites and groups.
+  HAProxy sends something else, so a device that uses both servers counts twice
+  in the API.
+- Clients never wait for the API, and its answer doesn't change who may connect.
+  `routedns.device-lock.report.sent`, `.denied`, `.failure` and `.lost` count
+  what happened. `lost` means that too many were waiting.
 
 ## SNI proxy
 

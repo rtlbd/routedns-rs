@@ -7,19 +7,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use rdns_core::metrics::{Counter, Metrics};
-use reqwest::header::{HeaderValue, USER_AGENT};
-use reqwest::{Client, Url};
+use reqwest::Method;
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::api::{self, Api};
 use crate::tenants::{entries, is_code};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SIZE: usize = 64 << 20;
 /// How soon to try again while there is no list at all.
 const RETRY: Duration = Duration::from_secs(5);
@@ -37,9 +36,7 @@ pub struct Options {
 }
 
 pub struct Source {
-    client: Client,
-    url: Url,
-    key: HeaderValue,
+    api: Api,
     interval: Duration,
     max_shrink: u8,
     time_zone: TimeZone,
@@ -77,34 +74,17 @@ struct Entry {
 
 impl Source {
     pub fn new(options: Options, metrics: &Metrics) -> anyhow::Result<Self> {
-        // The error would show the URL, which can contain a password.
-        let Ok(mut url) = Url::parse(&options.url) else {
-            bail!("invalid url");
-        };
-        ensure!(
-            matches!(url.scheme(), "http" | "https"),
-            "url must start with https:// or http://"
-        );
+        let user_agent = "HAProxy-TenantSync/1.0";
+        let mut api = Api::new(&options.url, &options.key, user_agent)?;
+        let url = &mut api.url;
         if url.query().is_none() {
             url.query_pairs_mut()
                 .append_pair("action", "get_all_tenants");
         }
-        let mut key = HeaderValue::from_str(&options.key)
-            .ok()
-            .filter(|key| !key.is_empty())
-            .context("invalid key")?;
-        key.set_sensitive(true);
         ensure!(!options.interval.is_zero(), "interval must not be 0");
         ensure!(options.max_shrink <= 100, "max-shrink is a percentage");
-        let client = Client::builder()
-            .timeout(TIMEOUT)
-            // Another server must not get the key.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         Ok(Self {
-            client,
-            url,
-            key,
+            api,
             interval: options.interval,
             max_shrink: options.max_shrink,
             time_zone: TimeZone::get(&options.time_zone).context("time-zone")?,
@@ -167,28 +147,8 @@ impl Source {
     }
 
     async fn fetch(&self) -> anyhow::Result<Vec<Entry>> {
-        let request = self
-            .client
-            .get(self.url.clone())
-            // The API can be set to only accept this one.
-            .header(USER_AGENT, "HAProxy-TenantSync/1.0")
-            .header("X-API-Key", self.key.clone());
-        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
-        let status = response.status();
-        ensure!(
-            !status.is_redirection(),
-            "the API redirects ({status}), so url has to be the new address"
-        );
-        ensure!(status.is_success(), "the API answered with {status}");
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)?
-        {
-            body.extend_from_slice(&chunk);
-            ensure!(body.len() <= MAX_SIZE, "the list is too large");
-        }
+        let request = self.api.request(Method::GET);
+        let body = api::send(request, None, MAX_SIZE).await?;
         let response: Response = serde_json::from_slice(&body).context("not a list of tenants")?;
         ensure!(response.success, "the API reports a failure");
         response.tenants.context("no tenants in the answer")
@@ -387,7 +347,7 @@ mod tests {
 
     #[test]
     fn checks_the_options() {
-        let url = |url| source(url, 50).map(|source| source.url.to_string());
+        let url = |url| source(url, 50).map(|source| source.api.url.to_string());
         let full = "https://api.example/a.php?action=get_all_tenants";
         assert_eq!(url("https://api.example/a.php").unwrap(), full);
         assert_eq!(url("http://api:80/?all=1").unwrap(), "http://api/?all=1");

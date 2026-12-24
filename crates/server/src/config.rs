@@ -132,6 +132,25 @@ pub struct DeviceLock {
     pub ttl: u32,
     /// With this token, the API can free the places through an admin listener.
     pub reset_token: Option<String>,
+    /// Lists the devices in the API.
+    pub report: Option<DeviceReport>,
+}
+
+/// The API of the customer database, which the device-binder uses as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DeviceReport {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How soon to report a device again, in seconds. The API forgets those
+    /// that it doesn't hear of.
+    #[serde(default = "default_report_interval")]
+    pub interval: u64,
+}
+
+fn default_report_interval() -> u64 {
+    240
 }
 
 impl Default for DeviceLock {
@@ -140,6 +159,7 @@ impl Default for DeviceLock {
             devices: 3,
             ttl: 600,
             reset_token: None,
+            report: None,
         }
     }
 }

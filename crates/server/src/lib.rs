@@ -1,9 +1,11 @@
 pub mod admin;
+mod api;
 pub mod bans;
 pub mod certificate;
 pub mod config;
 pub mod connections;
 pub mod device_lock;
+pub mod device_report;
 mod dtls;
 pub mod forward_proxy;
 pub mod http;

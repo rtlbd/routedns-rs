@@ -451,6 +451,103 @@ def tenant_source(lab, check):
     check("doesn't log the key or the URL", lambda: "s3cret" in log or "api.php" in log, False)
 
 
+class Binder:
+    """The API that lists devices. `mode` is how it behaves."""
+
+    def __init__(self):
+        self.mode = "ok"
+        self.requests = []
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                api.requests.append((self.path, self.headers["X-API-Key"], self.headers["X-Real-IP"], body))
+                if api.mode == "slow":
+                    time.sleep(3)
+                status, answer = {
+                    "broken": (500, "oops"),
+                    "wrong key": (403, '{"error": "forbidden"}'),
+                    "full": (403, '{"allowed": false}'),
+                }.get(api.mode, (200, '{"allowed": true}'))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(answer.encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{server.server_port}/api/v2/bind"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def device_report(lab, check):
+    """Not an example: devices that are reported to an API."""
+    api = Binder()
+    codes = [f"t{number}" for number in range(8)]
+    (lab.path / "devices.map").write_text("".join(f"{code} 1\n" for code in codes))
+    lab.resolver(
+        "device-report",
+        f'[tenants]\nzone = "dns.test"\nmap = "{lab.path}/devices.map"\nsuspended-map = "{lab.path}/none.map"\n'
+        "[device-lock]\ndevices = 1\nttl = 600\n"
+        '[device-lock.report]\nurl = "${BIND_BASE_URL}"\nkey = "${API_KEY}"\n'
+        '[listeners.dot]\nprotocol = "dot"\naddress = "127.0.0.1:5497"\nresolver = "active"\n'
+        f'tenant-from-sni = true\ninactive-resolver = "active"\n{lab.tls}'
+        '[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5498"\n'
+        '[groups.active]\ntype = "static-responder"\n',
+        env={"BIND_BASE_URL": api.url, "API_KEY": "s3cret-key"},
+    )
+    lab.wait_for(5497)
+
+    def ask(tenant, old=False):
+        """How long it takes, or `None` if it is refused."""
+        context = ssl.create_default_context(cafile=lab.ca)
+        if old:
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+        query = make_query("a.test")
+        started = time.monotonic()
+        try:
+            with socket.create_connection(("127.0.0.1", 5497), 5) as plain:
+                with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
+                    stream.sendall(struct.pack("!H", len(query)) + query)
+                    return time.monotonic() - started if stream.recv(4096) else None
+        except OSError:
+            return None
+
+    def metrics(name, expected=0):
+        """The value, as soon as it is as large as expected."""
+        deadline = time.monotonic() + 8
+        while True:
+            with urllib.request.urlopen("http://127.0.0.1:5498/routedns/vars", timeout=5) as response:
+                value = json.load(response)[f"routedns.device-lock.report.{name}"]
+            if value >= expected or time.monotonic() > deadline:
+                return value
+            time.sleep(0.05)
+
+    for _ in range(3):
+        ask("t0")
+    check("another device is refused", lambda: ask("t0", old=True), None)
+    check("one report for one device", lambda: (metrics("sent", 1), len(api.requests)), (1, 1))
+    path, key, address, body = api.requests[0]
+    check("request", lambda: (path, key, address), ("/api/v2/bind", "s3cret-key", "127.0.0.1"))
+    check("body", lambda: (body["code"], body["ip"], body["ja3"].count(",")), ("t0", "127.0.0.1", 4))
+    for number, mode in enumerate(("broken", "wrong key"), 1):
+        api.mode = mode
+        check(f"answers with a {mode} API", lambda: ask(f"t{number}") is not None, True)
+        check(f"counts a {mode} API", lambda: metrics("failure", number), number)
+    api.mode = "full"
+    check("answers when the API is full", lambda: ask("t3") is not None, True)
+    check("counts it", lambda: metrics("denied", 1), 1)
+    api.mode = "slow"
+    check("doesn't wait for a slow API", lambda: max(ask(code) or 9 for code in codes[4:]) < 1, True)
+    check("reports it later", lambda: metrics("sent", 6), 6)
+    check("loses nothing", lambda: metrics("lost"), 0)
+    log = (lab.path / "device-report.log").read_text()
+    check("says it once", lambda: log.count("can't report devices"), 1)
+    check("doesn't log the key or the URL", lambda: "s3cret" in log or "v2/bind" in log, False)
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -500,12 +597,12 @@ def behind_tcp(at):
 def main():
     report = Report()
     environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
-    environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key"}
+    environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key", "BIND_BASE_URL": "https://api.example/"}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

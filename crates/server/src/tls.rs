@@ -1,6 +1,5 @@
 //! TLS for listeners.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -66,9 +65,14 @@ impl TlsFiles {
     }
 }
 
+/// How many cipher suites and groups count. Real clients have fewer.
+const MAX_VALUES: usize = 64;
+
 /// Tells TLS implementations apart, and so kinds of devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Fingerprint(pub(crate) u64);
+/// This is `<version>,<cipher suites>,<extensions>,<groups>,<formats>` as in JA3,
+/// with a `-` for what isn't used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Fingerprint(pub(crate) Arc<str>);
 
 impl Fingerprint {
     /// Only takes what a device always sends. Browsers change the order of
@@ -90,9 +94,16 @@ impl Fingerprint {
         if suites.iter().any(is_tls13) {
             suites.retain(is_tls13);
         }
-        let mut hasher = DefaultHasher::new();
-        (suites, groups).hash(&mut hasher);
-        Self(hasher.finish())
+        // Clients could send thousands.
+        let list = |values: Vec<u16>| {
+            let values = values.iter().take(MAX_VALUES);
+            values.map(u16::to_string).collect::<Vec<_>>().join("-")
+        };
+        Self(format!("-,{},-,{},-", list(suites), list(groups)).into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -102,7 +113,7 @@ pub(crate) struct Seen(Arc<OnceLock<Fingerprint>>);
 
 impl Seen {
     pub(crate) fn get(&self) -> Option<Fingerprint> {
-        self.0.get().copied()
+        self.0.get().cloned()
     }
 }
 

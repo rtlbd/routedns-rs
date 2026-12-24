@@ -43,6 +43,7 @@ use crate::config::{
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
+use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
@@ -117,7 +118,16 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             "device-lock: devices and ttl must not be 0"
         );
         let ttl = Duration::from_secs(lock.ttl.into());
-        let devices = Arc::new(DeviceLock::new(lock.devices, ttl));
+        let mut devices = DeviceLock::new(lock.devices, ttl);
+        let has_report = lock.report.is_some();
+        if let Some(report) = lock.report {
+            let report = device_report(report, &metrics).context("device-lock.report")?;
+            devices = devices.with_report(report);
+        }
+        let devices = Arc::new(devices);
+        if has_report {
+            builder.services.push(devices.clone());
+        }
         if let Some(token) = lock.reset_token {
             let token = from_environment(token, |name| std::env::var(name).ok())
                 .context("device-lock: reset-token")?;
@@ -466,6 +476,13 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn device_report(report: config::DeviceReport, metrics: &Metrics) -> anyhow::Result<Report> {
+    let url = from_environment(report.url, |name| std::env::var(name).ok())?;
+    let key = from_environment(report.key, |name| std::env::var(name).ok())?;
+    let interval = Duration::from_secs(report.interval);
+    Report::new(&url, &key, interval, metrics)
 }
 
 fn log_format(format: config::LogFormat) -> LogFormat {
