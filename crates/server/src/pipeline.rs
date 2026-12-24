@@ -42,9 +42,12 @@ use crate::config::{
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
+use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
+use crate::proxy::{NamePattern, ProxyListener, ProxyMetrics, Timeouts};
+use crate::sni_proxy::{self, SniProxy};
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
@@ -56,6 +59,9 @@ const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Pipeline {
     pub listeners: Vec<Listener>,
     pub admin: Vec<AdminListener>,
+    pub sni_proxies: Vec<SniProxy>,
+    pub http_proxies: Vec<HttpProxy>,
+    pub socks_proxies: Vec<Socks5>,
     /// They have to be started before queries are answered, and stopped at the
     /// end.
     pub services: Vec<Arc<dyn Service>>,
@@ -134,13 +140,37 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
 
     let mut listeners = Vec::new();
     let mut admin = Vec::new();
+    let mut sni_proxies = Vec::new();
+    let mut http_proxies = Vec::new();
+    let mut socks_proxies = Vec::new();
     for (id, listener) in config.listeners {
         let context = format!("listener {id:?}");
-        if let Err(error) = add_listener(id, listener, &mut builder, &mut listeners, &mut admin) {
-            return Err(error.context(context));
-        }
+        let result = match listener {
+            config::Listener::SniProxy {
+                address,
+                additional_ports,
+                allowed_net,
+                routes,
+            } => sni_routes(routes, &mut builder).map(|routes| {
+                let address = address.with_default(443);
+                let mut listener = builder.proxy(id, address, allowed_net);
+                listener.additional_ports = additional_ports;
+                sni_proxies.push(SniProxy::new(listener, routes));
+            }),
+            config::Listener::HttpProxy(proxy) => forward_proxy(id, proxy, 3128, &mut builder)
+                .map(|options| http_proxies.push(HttpProxy(options))),
+            config::Listener::Socks5(proxy) => forward_proxy(id, proxy, 1080, &mut builder)
+                .map(|options| socks_proxies.push(Socks5(options))),
+            listener => add_listener(id, listener, &mut builder, &mut listeners, &mut admin),
+        };
+        result.context(context)?;
     }
-    ensure!(!listeners.is_empty(), "no DNS listeners are configured");
+    let has_proxies =
+        !sni_proxies.is_empty() || !http_proxies.is_empty() || !socks_proxies.is_empty();
+    ensure!(
+        !listeners.is_empty() || has_proxies,
+        "no listeners for DNS and no proxies are configured"
+    );
     ensure!(
         builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
         "[tenants] has no effect without a listener with tenant-from-sni"
@@ -160,6 +190,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     };
     ensure!(
         builder.connections.is_none()
+            || has_proxies
             || listeners
                 .iter()
                 .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
@@ -168,6 +199,9 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     Ok(Pipeline {
         listeners,
         admin,
+        sni_proxies,
+        http_proxies,
+        socks_proxies,
         services: builder.services,
     })
 }
@@ -362,6 +396,9 @@ fn add_listener(
             });
             return Ok(());
         }
+        config::Listener::SniProxy { .. }
+        | config::Listener::HttpProxy(_)
+        | config::Listener::Socks5(_) => unreachable!("they don't answer queries"),
     };
     let tenants = match sni {
         (false, None) => None,
@@ -389,6 +426,104 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn forward_proxy(
+    id: String,
+    proxy: config::ForwardProxy,
+    default_port: u16,
+    builder: &mut Builder,
+) -> anyhow::Result<forward_proxy::Options> {
+    let mut users = Users::default();
+    for (user, number) in proxy.users.iter().flatten().zip(1..) {
+        let user = from_environment(user.clone(), |name| std::env::var(name).ok());
+        user.and_then(|user| users.add(&user))
+            .with_context(|| format!("user {number}"))?;
+    }
+    let is_empty = proxy.users.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "users is empty");
+    let networks = proxy.allowed_net.unwrap_or_default();
+    // Others would use it for attacks, which seem to come from this server.
+    let is_open = networks.is_empty() || networks.iter().any(|net| net.prefix_len() == 0);
+    ensure!(
+        proxy.users.is_some() || !is_open,
+        "users or an allowed-net are needed, or anyone could use this server for any site"
+    );
+    let is_empty = proxy.names.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "names is empty");
+    let names = proxy.names.iter().flatten().map(|n| NamePattern::parse(n));
+    let is_empty = proxy.ports.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "ports is empty");
+    let address = proxy.address.with_default(default_port);
+    let mut listener = builder.proxy(id, address, networks);
+    listener.any_site = true;
+    Ok(forward_proxy::Options {
+        listener,
+        users,
+        names: names.collect::<anyhow::Result<_>>()?,
+        ports: proxy.ports.unwrap_or_default(),
+        resolver: builder.resolver(&proxy.resolver)?,
+    })
+}
+
+fn sni_routes(
+    routes: Vec<config::SniRoute>,
+    builder: &mut Builder,
+) -> anyhow::Result<Vec<sni_proxy::Route>> {
+    ensure!(!routes.is_empty(), "routes is empty");
+    let last = routes.len();
+    let routes = routes.into_iter().zip(1..).map(|(route, number)| {
+        let route = sni_route(route, builder).with_context(|| format!("route {number}"))?;
+        ensure!(
+            !route.names.is_empty() || number == last,
+            "route {number} has no names, so those after it have no effect"
+        );
+        Ok(route)
+    });
+    routes.collect()
+}
+
+fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<sni_proxy::Route> {
+    let has_names = route.names.is_some();
+    let names = route.names.unwrap_or_default();
+    ensure!(!has_names || !names.is_empty(), "names is empty");
+    let names = names.iter().map(|name| NamePattern::parse(name));
+    let names: Vec<_> = names.collect::<anyhow::Result<_>>()?;
+    let servers = match (route.resolver, route.servers) {
+        (Some(resolver), None) => {
+            // Clients choose where it connects to.
+            ensure!(has_names, "names are needed with a resolver");
+            ensure!(
+                route.balance.is_none() && !route.proxy_protocol,
+                "balance and proxy-protocol only work with servers"
+            );
+            let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
+            return Ok(sni_proxy::Route { names, target });
+        }
+        (None, Some(servers)) => servers,
+        _ => bail!("either a resolver or servers are needed"),
+    };
+    ensure!(!servers.is_empty(), "servers is empty");
+    let servers = servers.into_iter().zip(1..).map(|(server, number)| {
+        let server = from_environment(server, |name| std::env::var(name).ok());
+        let server = server.and_then(|server| sni_proxy::Server::parse(&server));
+        server.with_context(|| format!("server {number}"))
+    });
+    let servers: Vec<_> = servers.collect::<anyhow::Result<_>>()?;
+    if servers.iter().any(|server| server.is_http_proxy()) {
+        ensure!(has_names, "names are needed for an HTTP proxy");
+        ensure!(
+            !route.proxy_protocol,
+            "proxy-protocol doesn't work with an HTTP proxy"
+        );
+    }
+    let balance = match route.balance {
+        None | Some(config::Balance::FailBack) => sni_proxy::Balance::FailBack,
+        Some(config::Balance::RoundRobin) => sni_proxy::Balance::RoundRobin,
+    };
+    let servers = sni_proxy::Servers::new(servers, balance, route.proxy_protocol);
+    let target = sni_proxy::Target::Servers(servers);
+    Ok(sni_proxy::Route { names, target })
 }
 
 /// Reads a seed that is written in hexadecimal.
@@ -488,6 +623,26 @@ struct Builder {
 
 impl Builder {
     /// The resolver with this ID, after building it and all that it uses.
+    fn proxy(
+        &self,
+        id: String,
+        address: std::net::SocketAddr,
+        allowed_net: Vec<ipnet::IpNet>,
+    ) -> ProxyListener {
+        ProxyListener {
+            address,
+            additional_ports: Vec::new(),
+            allowed_net,
+            bans: self.bans.clone(),
+            connections: self.connections.clone(),
+            timeouts: Timeouts::default(),
+            allow_private: false,
+            any_site: false,
+            metrics: ProxyMetrics::new(&id, &self.metrics),
+            id,
+        }
+    }
+
     fn resolver(&mut self, id: &str) -> anyhow::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.built.get(id) {
             return Ok(resolver.clone());
@@ -1569,6 +1724,112 @@ mod tests {
     }
 
     #[test]
+    fn sni_proxy_example_is_valid() {
+        let text = include_str!("../../../examples/sni-proxy.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.sni_proxies.len(), 1);
+        assert_eq!(pipeline.sni_proxies[0].routes.len(), 4);
+        assert_eq!(pipeline.sni_proxies[0].listener.additional_ports, [20002]);
+    }
+
+    #[test]
+    fn forward_proxies() {
+        let config = |options: &str| {
+            format!(
+                "[groups.b]\ntype = 'drop'\n\
+                 [listeners.p]\nprotocol = 'socks5'\naddress = ':0'\nresolver = 'b'\n{options}"
+            )
+        };
+        for options in [
+            "users = ['a:b']",
+            "allowed-net = ['192.0.2.0/24']",
+            "users = ['a:b', 'c:d']\nallowed-net = ['0.0.0.0/0']\nnames = ['.a.example']\nports = [443]",
+        ] {
+            let pipeline = build(Config::parse(&config(options)).unwrap()).unwrap();
+            assert_eq!(pipeline.socks_proxies.len(), 1);
+        }
+        for (options, expected) in [
+            ("", "users or an allowed-net are needed"),
+            ("allowed-net = []", "users or an allowed-net are needed"),
+            (
+                "allowed-net = ['::/0']",
+                "users or an allowed-net are needed",
+            ),
+            ("users = []", "users is empty"),
+            ("users = ['a:b', 'secret']", "user 2: must be"),
+            ("users = ['a:secret', 'a:b']", "there are two users \"a\""),
+            ("users = ['${NOT_SET_HERE}']", "NOT_SET_HERE is not set"),
+            ("users = ['a:b']\nnames = []", "names is empty"),
+            ("users = ['a:b']\nnames = ['a b']", "invalid name"),
+            ("users = ['a:b']\nports = []", "ports is empty"),
+        ] {
+            let error = error(&config(options));
+            assert!(error.contains(expected), "{options}: {error}");
+            assert!(!error.contains("secret"), "{options}: {error}");
+        }
+    }
+
+    #[test]
+    fn routes_of_sni_proxies() {
+        let config = |routes: &str| {
+            format!(
+                "{LISTENER}\n[groups.b]\ntype = 'drop'\n\
+                 [listeners.p]\naddress = ':0'\nprotocol = 'sni-proxy'\nroutes = [{routes}]"
+            )
+        };
+        let plain = "servers = ['192.0.2.1:443']";
+        let http = "servers = ['http://192.0.2.1:3128']";
+        for (routes, expected) in [
+            (String::new(), "routes is empty"),
+            (format!("{{ names = [], {plain} }}"), "names is empty"),
+            (format!("{{ names = ['a b'], {plain} }}"), "invalid name"),
+            ("{ servers = [] }".into(), "servers is empty"),
+            (
+                "{ names = ['a.example'] }".into(),
+                "either a resolver or servers",
+            ),
+            (
+                format!("{{ resolver = 'b', {plain} }}"),
+                "either a resolver or servers",
+            ),
+            (
+                "{ resolver = 'b' }".into(),
+                "names are needed with a resolver",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'x' }".into(),
+                "doesn't exist",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'b', proxy-protocol = true }".into(),
+                "only work with servers",
+            ),
+            (
+                "{ servers = ['a.example:443'] }".into(),
+                "server 1: must be",
+            ),
+            (
+                format!("{{ {plain} }}, {{ {plain} }}"),
+                "route 1 has no names",
+            ),
+            (
+                format!("{{ {http} }}"),
+                "names are needed for an HTTP proxy",
+            ),
+            (
+                format!("{{ names = ['a.example'], proxy-protocol = true, {http} }}"),
+                "proxy-protocol doesn't work",
+            ),
+        ] {
+            let error = error(&config(&routes));
+            assert!(error.contains(expected), "{routes}: {error}");
+        }
+        let limits = "[connection-limits]\ntotal = 1\n";
+        let text = format!("{}\n{limits}", config(&format!("{{ {plain} }}")));
+        assert!(build(Config::parse(&text).unwrap()).is_ok());
+    }
+
+    #[test]
     fn formats_of_lists() {
         let config = |options: &str| {
             format!(
@@ -1825,7 +2086,7 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_configuration() {
-        assert!(error("").contains("no DNS listeners"));
+        assert!(error("").contains("no listeners"));
         assert!(error(LISTENER).contains("doesn't exist"));
         for (group, expected) in [
             ("type = 'static-responder'\nrcode = 16", "rcode 16"),

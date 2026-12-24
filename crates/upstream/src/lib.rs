@@ -38,7 +38,7 @@ use tracing::{debug, warn};
 pub use https::{HttpMethod, HttpsClient, HttpsOptions};
 pub use odoh::{
     CONFIG_PATH as ODOH_CONFIG_PATH, ForwardError, MEDIA_TYPE as ODOH_MEDIA_TYPE, OdohClient,
-    OdohForwarder, OdohOptions,
+    OdohForwarder, OdohOptions, is_public,
 };
 pub use quic::{QuicClient, QuicOptions};
 pub use udp::{UdpClient, UdpOptions};

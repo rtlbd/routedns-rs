@@ -36,7 +36,7 @@ hickory-proto = { version = "0.26.4", default-features = false, features = ["std
 http = "1"
 http-body-util = "0.1"
 jiff = "1.1"
-hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
 maxminddb = "0.34"

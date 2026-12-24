@@ -7,6 +7,7 @@ use anyhow::Context;
 use clap::Parser;
 use routedns_rs::config::Config;
 use routedns_rs::pipeline;
+use routedns_rs::proxy::ProxyListener;
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -104,12 +105,37 @@ async fn main() -> anyhow::Result<()> {
         let context = format!("listener {:?} on {}", listener.id, listener.address);
         listeners.push(listener.bind().await.context(context)?);
     }
+    let place = |proxy: &ProxyListener| format!("listener {:?} on {}", proxy.id, proxy.address);
+    let mut sni_proxies = Vec::new();
+    for proxy in pipeline.sni_proxies {
+        let context = place(&proxy.listener);
+        sni_proxies.push(proxy.bind().await.context(context)?);
+    }
+    let mut http_proxies = Vec::new();
+    for proxy in pipeline.http_proxies {
+        let context = place(&proxy.0.listener);
+        http_proxies.push(proxy.bind().await.context(context)?);
+    }
+    let mut socks_proxies = Vec::new();
+    for proxy in pipeline.socks_proxies {
+        let context = place(&proxy.0.listener);
+        socks_proxies.push(proxy.bind().await.context(context)?);
+    }
     let mut running = JoinSet::new();
     for listener in admin {
         running.spawn(listener.serve(shutdown.clone()));
     }
     for listener in listeners {
         running.spawn(listener.serve(shutdown.clone()));
+    }
+    for proxy in sni_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
+    }
+    for proxy in http_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
+    }
+    for proxy in socks_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
     }
 
     tokio::select! {

@@ -42,6 +42,8 @@ Complete configurations to start from:
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
+| [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
+| [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
 
 One for each protocol, which takes queries with it and also asks the upstream
 server with it. To offer several, put their listeners into one file.
@@ -167,6 +169,67 @@ X-Internal-Token: <token>
 This also closes the connections of the tenant. The API only knows one address
 for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
 
+## SNI proxy
+
+A listener with `protocol = "sni-proxy"` forwards TLS connections to the site
+that the client asks for, or to another proxy. Sites see the address of this
+server, so clients elsewhere can use those that only allow some countries. It
+isn't in RouteDNS. Nothing is decrypted, so it needs no certificate, and clients
+see that of the real site. Let the names point to this server. See
+[examples/sni-proxy.toml](examples/sni-proxy.toml).
+
+The first of the `routes` that matches is used:
+
+- `names`: `a.example` is only this name, `.a.example` also all below it, and
+  `*.a.example` only those below it. A route without `names` is for all others,
+  also for clients that don't send a name. Without one, they are turned away.
+- `resolver`: connect to the site itself, at the address that this resolver
+  finds. It must be public, and not that of this server. Only for given `names`,
+  or anyone could use this server for any site.
+- `servers`, instead of `resolver`: `ip:port` or `ip` gets the connection as it
+  is, such as another SNI proxy. `http://ip:port` is an HTTP proxy, which is
+  asked with `CONNECT <name>:<port>`, also only for given `names`. It can have a
+  login: `http://user:password@ip:port`.
+- `balance`: `fail-back` uses the first server that works, `round-robin` all in
+  turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
+  refuses the login, is only used for lack of others for 30 seconds.
+- `proxy-protocol = true` tells the servers the address of the client. This lets
+  a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
+  could claim any address.
+
+`additional-ports` are served in the same way as that of `address`. Sites, HTTP
+proxies and an `ip` without a port are asked on the port that the client uses.
+
+`[bans]`, `[connection-limits]` and `allowed-net` work as for DNS, but bans don't
+close open connections. Those are closed after 5 minutes without data. HTTP/3
+isn't forwarded, browsers use HTTP/2 instead. The metrics are
+`routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
+`direct`, and `.error`.
+
+## HTTP and SOCKS5 proxies
+
+Listeners with `protocol = "http-proxy"` (port 3128) and `protocol = "socks5"`
+(port 1080) are for clients that are set to use a proxy, for any site. They
+aren't in RouteDNS. See [examples/proxies.toml](examples/proxies.toml).
+
+- `users`: `["name:password", "${NAME}"]`, where the second one is an environment
+  variable with both. The metrics count the connections of each user. A wrong
+  password is only answered after a second.
+- `allowed-net`: the addresses that may connect. Without `users`, these are all
+  that is needed to use the proxy, so one of the two has to be there. With both,
+  clients need both.
+- `resolver` finds the addresses of the sites, with its blocklists. Local
+  networks can't be reached.
+- `names` and `ports` are the only ones that clients can use. `names` are like
+  those of the SNI proxy, and then sites can't be asked for by address. Without
+  `ports`, it is all but 25, which spammers would use.
+
+The HTTP proxy takes `CONNECT` and requests for `http://` sites. SOCKS5 only has
+TCP, neither UDP nor `BIND`. The login isn't encrypted on the way to the proxy,
+which is how clients do it, so use passwords that are for nothing else. Limits,
+bans, idle connections and metrics are as for the SNI proxy, but `.forward`
+counts by user.
+
 ## Docker
 
 ```sh
@@ -233,8 +296,9 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   An answer is also cached when its client has left.
 - After a failure of Valkey, the cache does without it for a second at a time.
   In RouteDNS every query waits for the timeout.
-- `${NAME}` as `redis-password` is read from the environment. It isn't replaced
-  anywhere else.
+- `${NAME}` is read from the environment where a value can be secret:
+  `redis-password`, `reset-token`, `key-seed` and the `servers` of an SNI proxy.
+  It has to be the whole value, and isn't replaced anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty
@@ -399,6 +463,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `deploy/test/run.py IMAGE` | every push | The image behind HAProxy and with Valkey, on x86-64 and ARM64 |
 | `tests/examples.py` | every push | All examples are valid, and the complete ones do what they say |
 | `tests/interop.py` | pull requests | kdig, curl, dnsproxy and RouteDNS with our server, and our client with theirs |
+| `tests/proxies.py` | pull requests | The SNI, HTTP and SOCKS5 proxies with curl, through to sites. Needs root |
 | `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
 | `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |
 | `tests/load.py` | every night | Speed compared with RouteDNS, lost queries, memory. Needs a release build: `ROUTEDNS_RS=target/release/routedns-rs` |

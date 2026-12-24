@@ -180,8 +180,8 @@ def clients(lab, at, servers_at, host="127.0.0.1"):
     return config
 
 
-def make_query(name, number=7, payload=1232):
-    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!2H", A, 1)
+def make_query(name, number=7, payload=1232, kind=A):
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!2H", kind, 1)
     opt = b"\0" + struct.pack("!2HIH", 41, payload, 0, 0)
     return struct.pack("!6H", number, 0x0100, 1, 0, 0, 1) + question + opt
 
@@ -193,9 +193,9 @@ def parse(response, number=7):
     return (flags & 15, None if flags & 0x200 else answers)
 
 
-def ask_tcp(port, name, host="127.0.0.1", timeout=10):
+def ask_tcp(port, name, host="127.0.0.1", timeout=10, kind=A):
     with socket.create_connection((host, port), timeout) as stream:
-        query = make_query(name)
+        query = make_query(name, kind=kind)
         stream.sendall(struct.pack("!H", len(query)) + query)
         file = stream.makefile("rb")
         return parse(file.read(struct.unpack("!H", file.read(2))[0]))

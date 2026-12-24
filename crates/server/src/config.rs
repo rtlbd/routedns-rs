@@ -242,6 +242,22 @@ pub enum Listener {
         /// The only targets that the proxy forwards to.
         odoh_targets: Option<Vec<String>>,
     },
+    /// Forwards TLS connections by server name, without decrypting them.
+    SniProxy {
+        address: ListenAddress,
+        /// More ports that are served in the same way.
+        #[serde(default)]
+        additional_ports: Vec<u16>,
+        /// Clients that may connect. Empty means everyone.
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        /// The first one that matches is used.
+        routes: Vec<SniRoute>,
+    },
+    /// For clients that are set to use an HTTP proxy.
+    HttpProxy(ForwardProxy),
+    /// For clients that are set to use a SOCKS5 proxy.
+    Socks5(ForwardProxy),
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
@@ -250,6 +266,47 @@ pub enum Listener {
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ForwardProxy {
+    pub address: ListenAddress,
+    /// Finds the addresses of the sites.
+    pub resolver: String,
+    /// Clients that may connect. Without it, there have to be `users`.
+    pub allowed_net: Option<Vec<IpNet>>,
+    /// `name:password` of those who may log in.
+    pub users: Option<Vec<String>>,
+    /// The only sites that clients may use, as in the routes of `sni-proxy`.
+    pub names: Option<Vec<String>>,
+    /// The only ports that clients may use.
+    pub ports: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SniRoute {
+    /// As in lists of domains: `.example.com` is the domain and everything
+    /// below it. Without any, the route is for all names.
+    pub names: Option<Vec<String>>,
+    /// Connect to the site itself, at the address that this resolver finds.
+    pub resolver: Option<String>,
+    /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
+    /// or `http://user:password@ip:port` for an HTTP proxy.
+    pub servers: Option<Vec<String>>,
+    pub balance: Option<Balance>,
+    /// Tell the servers the address of the client with the PROXY protocol.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Balance {
+    /// The first server that works. This is the default.
+    FailBack,
+    RoundRobin,
 }
 
 /// Such as `192.0.2.1:53`, `[2001:db8::1]:53`, or `:53` for every address of

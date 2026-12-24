@@ -6,6 +6,7 @@ the server that was asked, and the client networks are parts of 127.0.0.0/8.
 """
 
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -199,7 +200,16 @@ def office(lab, check):
     check("blocks malware", lambda: it.ask("ads.test"), NXDOMAIN)
     check("blocks internal addresses from outside", lambda: it.ask("inside.test"), NXDOMAIN)
     log = lab.path / "office-5430.log"
-    check("logs queries", lambda: "wiki.corp.example" in log.read_text(), True)
+
+    def is_logged():
+        # It is written in the background.
+        for _ in range(50):
+            if "wiki.corp.example" in log.read_text():
+                return True
+            time.sleep(0.1)
+        return False
+
+    check("logs queries", is_logged, True)
 
 
 def public_server(lab, check):
@@ -238,6 +248,49 @@ def nextdns(lab, check):
     check("answers", lambda: it.ask("a.test"), "nextdns-doq")
     it.upstream.down.add("nextdns-doq")
     check("has another way", lambda: [it.ask("b.test"), it.ask("c.test")][1], "nextdns-doh")
+
+
+def sni_proxy(lab, check):
+    """DNS over HTTPS comes through the proxy, next to the other names."""
+    config = tomllib.loads((ROOT / "examples/sni-proxy.toml").read_text())
+    upstream = Upstream(["cloudflare"])
+    config["resolvers"]["cloudflare"] = {"protocol": "udp", "address": f"127.0.0.1:{upstream.ports['cloudflare']}"}
+    site = socket.create_server(("127.0.0.1", 0))
+    listeners = config["listeners"]
+    for number, listener in enumerate(listeners.values()):
+        listener["address"] = f"127.0.0.1:{5480 + number}"
+        listener.pop("additional-ports", None)
+        if "server-crt" in listener:
+            listener |= {"server-crt": f"{lab.path}/cert.pem", "server-key": f"{lab.path}/key.pem"}
+    _, shop, _, doh = listeners["https"]["routes"]
+    shop["servers"] = [f"127.0.0.1:{site.getsockname()[1]}"]
+    doh["servers"] = [listeners["doh"]["address"]]
+    lab.resolver("sni-proxy", dump(config))
+    client = Example.__new__(Example)
+    client.port, client.upstream = 5485, upstream
+    lab.resolver(
+        "client-sni-proxy",
+        f'[listeners.l]\nprotocol = "udp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+        f'[listeners.ready]\nprotocol = "tcp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+        f'[resolvers.r]\nprotocol = "doh"\naddress = "https://localhost:5480/dns-query"\n'
+        f'ca = "{lab.ca}"\nbootstrap-address = "127.0.0.1"\n',
+    )
+    lab.wait_for(5480, client.port)
+    check("others have their own address", lambda: client.ask("a.test"), "cloudflare")
+    for name in ("bank.example", "www.shop.example", "WWW.news.example"):
+        check(f"{name} is this server", lambda: client.ask(name), "198.51.100.1")
+    check("not similar names", lambda: client.ask("mybank.example"), "cloudflare")
+    check("has no IPv6 address", lambda: ask_tcp(client.port, "bank.example", kind=28), (NOERROR, 0))
+    hello = ssl.MemoryBIO()
+    tls = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), hello, server_hostname="www.shop.example")
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        hello = hello.read()
+    with socket.create_connection(("127.0.0.1", 5480)) as connection:
+        connection.send(hello)
+        site.settimeout(5)
+        check("forwards connections as they are", lambda: site.accept()[0].recv(len(hello), socket.MSG_WAITALL), hello)
 
 
 def protocols(lab, check):
@@ -288,12 +341,12 @@ def behind_tcp(at):
 
 def main():
     report = Report()
-    environment = {"VALKEY_PASSWORD": "unused", "ODOH_KEY_SEED": SEED}
+    environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, protocols):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

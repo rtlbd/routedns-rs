@@ -1,0 +1,101 @@
+# Carries the traffic for some names itself. For these names, clients get the
+# address of this server. When they connect to it, it looks for the name in the
+# first message of TLS, and forwards the connection to the real site, or to
+# another proxy. Nothing is decrypted, so clients see the certificate of the
+# real site.
+#
+# Change: 198.51.100.1 (the public address of this server), the names, which are
+# in two places, the addresses of the proxies, and the certificate, which is
+# only for DNS. The ports have to be reachable.
+
+[connection-limits]
+total = 10000
+address = { open = 100, new = 300, window = 30 }
+
+
+# --- Traffic ---
+
+[listeners.https]
+address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
+protocol = "sni-proxy"
+routes = [
+  # The site itself, which sees the address of this server. The resolver finds
+  # the address of the site, so it must not be "names", which gives our own.
+  # ".bank.example" is the domain and everything below it.
+  { names = [".bank.example"], resolver = "cache" },
+  # Another proxy that finds the site by its name. The second one is used while
+  # the first one fails. To use them in turns, add: balance = "round-robin"
+  # Without a port, it is the one that the client uses.
+  { names = [".shop.example"], servers = ["192.0.2.10", "192.0.2.11:443"] },
+  # An HTTP proxy, which is asked with CONNECT. With a login, it is
+  # "http://user:password@192.0.2.20:3128". "${NAME}" is replaced with that
+  # environment variable, to keep the password out of this file.
+  { names = [".news.example"], servers = ["http://192.0.2.20:3128", "http://192.0.2.21:3128"] },
+  # All others get DNS over HTTPS from the listener below.
+  { servers = ["127.0.0.1:8443"], proxy-protocol = true },
+]
+
+
+# --- DNS ---
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh]
+address = "127.0.0.1:8443"
+protocol = "doh"
+proxy-protocol = true
+resolver = "rate-limit"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.rate-limit]
+type = "rate-limiter"
+resolvers = ["names"]
+limit-resolver = "refused"
+requests = 1000
+window = 60
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+
+[routers.names]
+routes = [
+  { name = '(^|\.)(bank|shop|news)\.example\.$', type = "A", resolver = "this-server" },
+  # No IPv6 addresses or HTTPS records, or clients would go around the proxy.
+  { name = '(^|\.)(bank|shop|news)\.example\.$', resolver = "no-records" },
+  { resolver = "cache" },
+]
+
+[groups.this-server]
+type = "static-responder"
+answer = ["IN 60 A 198.51.100.1"]
+
+[groups.no-records]
+type = "static-responder"
+rcode = 0
+
+[groups.cache]
+type = "cache"
+resolvers = ["cloudflare"]
+backend = { type = "memory", size = 100000 }
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3

@@ -1,0 +1,430 @@
+//! Forwards TLS connections to other servers, which depend on the server name
+//! that the client asks for. It doesn't decrypt anything, so clients see the
+//! certificate of the real server.
+
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use rdns_core::Resolver;
+use rdns_proxy_protocol::encode_v2;
+use rustls::server::Acceptor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+use crate::proxy::{
+    Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, dial, relay,
+};
+
+/// Far more than clients send, also with post-quantum keys.
+const MAX_HELLO: usize = 16 * 1024;
+const MAX_CONNECT_RESPONSE: usize = 8 * 1024;
+/// Where the random number of the client is in its first message.
+const RANDOM: std::ops::Range<usize> = 11..43;
+
+pub struct SniProxy {
+    pub listener: ProxyListener,
+    /// The first one that matches is used.
+    pub routes: Vec<Route>,
+    passing: Arc<Passing>,
+}
+
+impl SniProxy {
+    pub fn new(listener: ProxyListener, routes: Vec<Route>) -> Self {
+        Self {
+            listener,
+            routes,
+            passing: Arc::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Balance {
+    /// The first server that works.
+    FailBack,
+    RoundRobin,
+}
+
+pub struct Route {
+    /// Empty means every name, and clients that don't send one.
+    pub names: Vec<NamePattern>,
+    pub target: Target,
+}
+
+pub enum Target {
+    /// The site itself, whose address this resolver knows.
+    Site(Arc<dyn Resolver>),
+    Servers(Servers),
+}
+
+impl Route {
+    fn matches(&self, name: Option<&str>) -> bool {
+        self.names.is_empty()
+            || name.is_some_and(|name| self.names.iter().any(|pattern| pattern.matches(name)))
+    }
+}
+
+pub struct Servers {
+    pub servers: Vec<Server>,
+    pub balance: Balance,
+    /// Tell the servers the address of the client.
+    pub proxy_protocol: bool,
+    next: AtomicUsize,
+}
+
+impl Servers {
+    pub fn new(servers: Vec<Server>, balance: Balance, proxy_protocol: bool) -> Self {
+        Self {
+            servers,
+            balance,
+            proxy_protocol,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// The servers in the order in which to try them. Those that failed a
+    /// short time ago are last.
+    fn order(&self, retry: Duration) -> Vec<&Server> {
+        let first = match self.balance {
+            Balance::FailBack => 0,
+            Balance::RoundRobin => self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len(),
+        };
+        let (last, start) = self.servers.split_at(first);
+        let servers = start.iter().chain(last);
+        let (mut order, failed): (Vec<_>, Vec<_>) = servers.partition(|s| s.is_usable(retry));
+        order.extend(failed);
+        order
+    }
+}
+
+pub struct Server {
+    ip: IpAddr,
+    /// `None` is the one that the client has connected to.
+    port: Option<u16>,
+    /// `None` if it takes TLS connections as they are.
+    http: Option<HttpProxy>,
+    /// After a failure, when to use it again.
+    failed_until: Mutex<Option<Instant>>,
+}
+
+/// It has to be asked for a tunnel first.
+struct HttpProxy {
+    authorization: Option<String>,
+}
+
+impl Server {
+    /// `ip:port`, `ip` for the port that the client uses, or `http://ip:port`
+    /// for an HTTP proxy, which can have `user:password@` before the address.
+    /// The errors don't repeat the text, since it may contain a password.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let (http, address) = match text.strip_prefix("http://") {
+            None => (None, text),
+            Some(rest) => {
+                let rest = rest.strip_suffix('/').unwrap_or(rest);
+                let (login, address) = match rest.rsplit_once('@') {
+                    Some((login, address)) => (Some(login), address),
+                    None => (None, rest),
+                };
+                let authorization = login.map(|l| format!("Basic {}", BASE64_STANDARD.encode(l)));
+                (Some(HttpProxy { authorization }), address)
+            }
+        };
+        let (ip, port) = match address.parse::<SocketAddr>() {
+            Ok(address) => (Some(address.ip()), Some(address.port())),
+            // The port of an HTTP proxy can't be that of the site.
+            Err(_) if http.is_some() => (None, None),
+            Err(_) => (address.parse().ok(), None),
+        };
+        let ip = ip.filter(|_| port != Some(0));
+        Ok(Self {
+            ip: ip.context(
+                "must be \"ip:port\", \"ip\", or \"http://ip:port\" for an HTTP proxy, not a name",
+            )?,
+            port,
+            http,
+            failed_until: Mutex::new(None),
+        })
+    }
+
+    pub fn is_http_proxy(&self) -> bool {
+        self.http.is_some()
+    }
+
+    fn address(&self, port: u16) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port.unwrap_or(port))
+    }
+
+    /// After a failure, only one client at a time finds out whether the server
+    /// works again, so that not all of them have to wait for it.
+    fn is_usable(&self, retry: Duration) -> bool {
+        let mut failed_until = self.failed_until.lock().unwrap();
+        let now = Instant::now();
+        match *failed_until {
+            None => true,
+            Some(until) if now < until => false,
+            Some(_) => {
+                *failed_until = Some(now + retry);
+                true
+            }
+        }
+    }
+
+    /// Connects, and returns what the server has already sent to the client.
+    async fn connect(
+        &self,
+        name: Option<&str>,
+        port: u16,
+        timeouts: &Timeouts,
+    ) -> Result<(TcpStream, Vec<u8>), Failure> {
+        let result = async {
+            let mut stream = dial(self.address(port), timeouts).await?;
+            let Some(proxy) = &self.http else {
+                return Ok((stream, Vec::new()));
+            };
+            let name = name.ok_or_else(|| io::Error::other("there is no name to ask for"))?;
+            let rest = timeout(timeouts.tunnel, proxy.open(&mut stream, name, port)).await??;
+            Ok((stream, rest))
+        };
+        let result = result.await;
+        let failed_until = match &result {
+            // It works, but not for this name.
+            Ok(_) | Err(Failure::Refused(_)) => None,
+            Err(_) => Some(Instant::now() + timeouts.retry),
+        };
+        *self.failed_until.lock().unwrap() = failed_until;
+        result
+    }
+}
+
+impl HttpProxy {
+    /// Asks for a tunnel to the name, which rustls has checked, so it can't
+    /// contain anything else.
+    async fn open(
+        &self,
+        stream: &mut TcpStream,
+        name: &str,
+        port: u16,
+    ) -> Result<Vec<u8>, Failure> {
+        let mut request = format!("CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n");
+        if let Some(authorization) = &self.authorization {
+            request += &format!("Proxy-Authorization: {authorization}\r\n");
+        }
+        request += "\r\n";
+        stream.write_all(request.as_bytes()).await?;
+
+        let mut response = Vec::new();
+        let end = loop {
+            if stream.read_buf(&mut response).await? == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            if response.len() > MAX_CONNECT_RESPONSE {
+                return Err(io::Error::other("the response of the HTTP proxy is too long").into());
+            }
+        };
+        match status(&response) {
+            Some(200..=299) => Ok(response.split_off(end)),
+            Some(407) => Err(Failure::Login),
+            Some(status) => Err(Failure::Refused(status)),
+            None => Err(io::Error::other("this isn't an HTTP proxy").into()),
+        }
+    }
+}
+
+/// The status in a response like `HTTP/1.1 200 OK`.
+fn status(response: &[u8]) -> Option<u16> {
+    let rest = response.strip_prefix(b"HTTP/1.")?;
+    let [b'0' | b'1', b' ', status @ ..] = rest else {
+        return None;
+    };
+    std::str::from_utf8(status.first_chunk::<3>()?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
+impl SniProxy {
+    pub async fn bind(self) -> anyhow::Result<Bound<Self>> {
+        Bound::new(self).await
+    }
+}
+
+impl Protocol for SniProxy {
+    const NAME: &str = "sni-proxy";
+
+    fn listener(&self) -> &ProxyListener {
+        &self.listener
+    }
+
+    /// Open connections go on after a shutdown, since nobody could tell the
+    /// client about it.
+    async fn connection(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        _shutdown: CancellationToken,
+    ) -> Result<(), Closed> {
+        let listener = &self.listener;
+        client.set_nodelay(true)?;
+        let hello = timeout(listener.timeouts.hello, client_hello(&mut client));
+        let (hello, name) = hello.await.map_err(io::Error::from)??;
+        let _passing = self.passing.enter(&hello).ok_or(Closed::Loop)?;
+        let name = name.as_deref();
+        let route = self.routes.iter().find(|route| route.matches(name));
+        let route = route.ok_or_else(|| Closed::NoRoute(name.map(Into::into)))?;
+        let local = client.local_addr()?;
+        let mut first = Vec::new();
+        let (mut stream, rest, label) = match &route.target {
+            Target::Site(resolver) => {
+                let name = name.ok_or(Closed::NoRoute(None))?;
+                let stream = listener.site(resolver, name, local.port(), peer.ip());
+                let stream = stream.await?;
+                (stream, Vec::new(), DIRECT.to_owned())
+            }
+            Target::Servers(servers) => {
+                if servers.proxy_protocol {
+                    let canonical =
+                        |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+                    let header = encode_v2(canonical(peer), canonical(local), &[]);
+                    first = header.map_err(io::Error::other)?;
+                }
+                self.server(servers, name, local.port()).await?
+            }
+        };
+        listener.metrics.forwarded.inc(&label);
+        first.extend(hello);
+        let start = async {
+            client.write_all(&rest).await?;
+            stream.write_all(&first).await
+        };
+        timeout(listener.timeouts.connect, start)
+            .await
+            .map_err(io::Error::from)??;
+        drop((first, rest));
+        let (sent, received) = relay(client, stream, listener.timeouts.idle).await?;
+        debug!(listener = %listener.id, %peer, name, server = label, sent, received, "done");
+        Ok(())
+    }
+}
+
+impl SniProxy {
+    /// Connects to one of the servers. Also returns what it has already sent,
+    /// and its address.
+    async fn server(
+        &self,
+        servers: &Servers,
+        name: Option<&str>,
+        port: u16,
+    ) -> Result<(TcpStream, Vec<u8>, String), Closed> {
+        for server in servers.order(self.listener.timeouts.retry) {
+            let label = server.address(port).to_string();
+            match server.connect(name, port, &self.listener.timeouts).await {
+                Ok((stream, rest)) => return Ok((stream, rest, label)),
+                Err(error) => self.listener.failed(&label, name, &error),
+            }
+        }
+        Err(Closed::Unavailable)
+    }
+}
+
+/// The connections that are being forwarded, by the random number that each
+/// client has sent. If one arrives a second time, the name of the site leads
+/// back to this server, and forwarding it again would never end.
+#[derive(Default)]
+struct Passing(Mutex<HashSet<Vec<u8>>>);
+
+struct Pass(Arc<Passing>, Vec<u8>);
+
+impl Passing {
+    fn enter(self: &Arc<Self>, hello: &[u8]) -> Option<Pass> {
+        let random = hello.get(RANDOM).unwrap_or(hello).to_vec();
+        let is_new = self.0.lock().unwrap().insert(random.clone());
+        is_new.then(|| Pass(self.clone(), random))
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Reads the first message of the client. Returns everything that was read,
+/// and the server name in lower case.
+async fn client_hello(client: &mut TcpStream) -> Result<(Vec<u8>, Option<String>), Closed> {
+    let mut hello = Vec::with_capacity(2048);
+    let mut acceptor = Acceptor::default();
+    while hello.len() < MAX_HELLO {
+        let start = hello.len();
+        if client.read_buf(&mut hello).await? == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        let mut new = &hello[start..];
+        while !new.is_empty() {
+            acceptor.read_tls(&mut new)?;
+            if let Some(accepted) = acceptor.accept().map_err(|(error, _)| error)? {
+                let name = accepted.client_hello().server_name().map(str::to_lowercase);
+                return Ok((hello, name));
+            }
+        }
+    }
+    Err(io::Error::other("the first message is too long").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn servers() {
+        let plain = Server::parse("192.0.2.1:443").unwrap();
+        assert!(!plain.is_http_proxy());
+        assert_eq!(plain.address(20002).port(), 443);
+        let any_port = Server::parse("192.0.2.1").unwrap();
+        assert_eq!(any_port.address(20002).port(), 20002);
+        let server = Server::parse("http://192.0.2.1:3128/").unwrap();
+        assert!(server.http.unwrap().authorization.is_none());
+        let server = Server::parse("http://me:p@ss@[2001:db8::1]:3128").unwrap();
+        assert_eq!(server.address(443).to_string(), "[2001:db8::1]:3128");
+        let authorization = server.http.unwrap().authorization.unwrap();
+        assert_eq!(authorization, "Basic bWU6cEBzcw==");
+        for invalid in [
+            "",
+            "http://192.0.2.1",
+            "192.0.2.1:0",
+            "proxy.example:443",
+            "https://192.0.2.1:1",
+            "http://me:secret@proxy.example:1",
+        ] {
+            let error = Server::parse(invalid).err().expect(invalid);
+            assert!(!format!("{error:#}").contains("secret"));
+        }
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(status(b"HTTP/1.1 200 OK\r\n\r\n"), Some(200));
+        assert_eq!(status(b"HTTP/1.0 407\r\n\r\n"), Some(407));
+        for invalid in [
+            "",
+            "HTTP/1.1",
+            "HTTP/2 200\r\n",
+            "SSH-2.0-x\r\n\r\n",
+            "HTTP/1.1 2x0",
+        ] {
+            assert_eq!(status(invalid.as_bytes()), None, "{invalid}");
+        }
+    }
+}
