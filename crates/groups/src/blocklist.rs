@@ -70,13 +70,13 @@ impl Resolver for Blocklist {
             return self.next.resolve(query, client).await;
         };
         if let Some(allowlist) = &self.options.allowlist
-            && allowlist.find_query(question).is_some()
+            && allowlist.find_query(query).is_some()
         {
             self.allowed.inc();
             let resolver = self.options.on_allowed.as_ref().unwrap_or(&self.next);
             return resolver.resolve(query, client).await;
         }
-        let Some((list, (found, rule))) = self.blocklist.find_query(question) else {
+        let Some((list, (found, rule))) = self.blocklist.find_query(query) else {
             self.allowed.inc();
             return self.next.resolve(query, client).await;
         };
@@ -185,8 +185,7 @@ impl ResponseLists {
         let (list, rule) = match self {
             Self::Networks(lists) => {
                 let address = data.ip_addr()?;
-                let found = lists.find(|list| list.find(address));
-                found.map(|(list, network)| (list, network.to_string()))
+                lists.find(|list| list.find(address))
             }
             Self::Names(lists) => {
                 let name = name_in(data)?;

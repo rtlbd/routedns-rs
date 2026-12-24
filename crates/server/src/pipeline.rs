@@ -46,6 +46,8 @@ use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
 /// Like RouteDNS.
+const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
+const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
@@ -629,8 +631,14 @@ impl Builder {
                 let sources =
                     name_sources(id, blocklist, blocklist_format, blocklist_source, false)
                         .context("blocklist")?;
-                let allowed = name_sources(id, allowlist, allowlist_format, allowlist_source, true)
-                    .context("allowlist")?;
+                let allowed = name_sources(
+                    id,
+                    allowlist,
+                    allowlist_format.or(blocklist_format),
+                    allowlist_source,
+                    true,
+                )
+                .context("allowlist")?;
                 ensure!(
                     !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
                     "there is no allowlist"
@@ -654,13 +662,14 @@ impl Builder {
                 format,
                 refresh,
             } => {
-                let format = format.context("format is needed")?;
+                let format = format.unwrap_or_default();
                 let source = source.map(|source| config::List {
                     name: Some(id.to_owned()),
                     format,
                     source,
                     allow_failure: false,
                     include_subdomains: false,
+                    cache_dir: None,
                 });
                 let source = source.into_iter().collect();
                 let sources = name_sources(id, blocklist, Some(format), source, false)?;
@@ -674,11 +683,18 @@ impl Builder {
                 blocklist_source,
                 blocklist,
                 blocklist_format,
+                location_db,
                 filter,
                 inverted,
                 edns0_ede,
             } => {
-                let sources = network_sources(id, blocklist, blocklist_format, blocklist_source);
+                let sources = network_sources(
+                    id,
+                    blocklist,
+                    blocklist_format,
+                    blocklist_source,
+                    location_db,
+                )?;
                 let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh)?;
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
@@ -705,6 +721,10 @@ impl Builder {
             } => {
                 let sources =
                     name_sources(id, blocklist, blocklist_format, blocklist_source, false)?;
+                ensure!(
+                    sources.iter().all(|source| source.format != Format::Mac),
+                    "answers have no hardware addresses to look for"
+                );
                 let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
@@ -726,9 +746,16 @@ impl Builder {
                 blocklist_source,
                 blocklist,
                 blocklist_format,
+                location_db,
                 use_ecs,
             } => {
-                let sources = network_sources(id, blocklist, blocklist_format, blocklist_source);
+                let sources = network_sources(
+                    id,
+                    blocklist,
+                    blocklist_format,
+                    blocklist_source,
+                    location_db,
+                )?;
                 Arc::new(ClientBlocklist::new(
                     id,
                     self.resolver(&resolvers.0)?,
@@ -1145,15 +1172,16 @@ fn extended_error(error: Option<config::ExtendedError>) -> anyhow::Result<Option
     error.map(build).transpose()
 }
 
-fn location(source: &str) -> Location {
+fn location(source: &str, cache_dir: Option<PathBuf>) -> anyhow::Result<Location> {
     let is_url = ["http://", "https://"]
         .iter()
         .any(|scheme| source.starts_with(scheme));
     if is_url {
-        Location::Http(source.to_owned())
-    } else {
-        Location::File(source.into())
+        let url = source.to_owned();
+        return Ok(Location::Http { url, cache_dir });
     }
+    ensure!(cache_dir.is_none(), "cache-dir only works with a URL");
+    Ok(Location::File(source.into()))
 }
 
 /// Rules in the configuration are a source as well.
@@ -1174,6 +1202,8 @@ fn name_sources(
     allow: bool,
 ) -> anyhow::Result<Vec<Source<Format>>> {
     let format_of = |format| match format {
+        ListFormat::Regexp => Format::Regexp,
+        ListFormat::Mac => Format::Mac,
         ListFormat::Domain => Format::Domain,
         ListFormat::Adblock if allow => Format::AdblockAllow,
         ListFormat::Adblock => Format::Adblock,
@@ -1181,9 +1211,7 @@ fn name_sources(
     };
     let mut sources = Vec::new();
     if !rules.is_empty() {
-        // In RouteDNS it would be the one that isn't supported yet.
-        let format = format.context("the format of the rules is needed")?;
-        sources.push(inline(id, rules, format_of(format)));
+        sources.push(inline(id, rules, format_of(format.unwrap_or_default())));
     }
     for list in lists {
         let format = match (list.format, list.include_subdomains) {
@@ -1192,7 +1220,7 @@ fn name_sources(
             (_, true) => bail!("include-subdomains only works with the format \"domain\""),
         };
         sources.push(Source {
-            location: location(&list.source),
+            location: location(&list.source, list.cache_dir)?,
             name: list.name.unwrap_or(list.source),
             format,
             allow_failure: list.allow_failure,
@@ -1206,21 +1234,31 @@ fn network_sources(
     rules: Vec<String>,
     format: config::NetworkFormat,
     lists: Vec<config::NetworkList>,
-) -> Vec<Source<NetworkFormat>> {
+    database: Option<PathBuf>,
+) -> anyhow::Result<Vec<Source<NetworkFormat>>> {
+    let database_or = |default: &str| database.clone().unwrap_or_else(|| default.into());
     let format_of = |format| match format {
         config::NetworkFormat::Cidr => NetworkFormat::Cidr,
+        config::NetworkFormat::Location => NetworkFormat::Location(database_or(LOCATION_DATABASE)),
+        config::NetworkFormat::Asn => NetworkFormat::Asn(database_or(ASN_DATABASE)),
     };
     let mut sources = Vec::new();
     if !rules.is_empty() {
         sources.push(inline(id, rules, format_of(format)));
     }
-    sources.extend(lists.into_iter().map(|list| Source {
-        location: location(&list.source),
-        name: list.name.unwrap_or(list.source),
-        format: format_of(list.format),
-        allow_failure: list.allow_failure,
-    }));
-    sources
+    for list in lists {
+        sources.push(Source {
+            location: location(&list.source, list.cache_dir)?,
+            name: list.name.unwrap_or(list.source),
+            format: format_of(list.format),
+            allow_failure: list.allow_failure,
+        });
+    }
+    ensure!(
+        database.is_none() || sources.iter().any(|s| s.format != NetworkFormat::Cidr),
+        "location-db only works with the formats \"location\" and \"asn\""
+    );
+    Ok(sources)
 }
 
 fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
@@ -1392,15 +1430,60 @@ mod tests {
             "blocklist-source = [{ format = 'adblock', source = 'f' }]\n\
              allowlist-source = [{ format = 'adblock', source = 'f' }]",
             "blocklist-source = [{ format = 'domain', source = 'f', include-subdomains = true }]",
+            "blocklist = ['^ads']\nblocklist-source = [{ source = 'https://a', cache-dir = 'd' }]",
+            "blocklist-format = 'mac'\nblocklist = ['01:23:45:ab:cd:ef']",
         ] {
             build(Config::parse(&config(options)).unwrap()).unwrap();
         }
+        // As in RouteDNS
+        let formats = |rules: Option<ListFormat>, list: &str| {
+            let list = toml::from_str(list).unwrap();
+            let sources = name_sources("b", vec!["a".into()], rules, vec![list], false).unwrap();
+            sources
+                .iter()
+                .map(|source| source.format)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(formats(None, "source = 'f'"), [Format::Regexp; 2]);
+        let domain = formats(Some(ListFormat::Domain), "source = 'f'\nformat = 'hosts'");
+        assert_eq!(domain, [Format::Domain, Format::Hosts]);
+        let old = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                   [groups.b]\ntype = 'blocklist'\nresolvers = ['c']\nsource = 'f'\n\
+                   [groups.c]\ntype = 'drop'";
+        build(Config::parse(old).unwrap()).unwrap();
         for format in ["hosts", "adblock"] {
             let error = error(&config(&format!(
                 "blocklist-source = [{{ format = '{format}', source = 'f', include-subdomains = true }}]"
             )));
             assert!(error.contains("include-subdomains only"), "{error}");
         }
+        let error_of = |text: &str| error(&config(text));
+        let error = error_of("blocklist-source = [{ source = 'f', cache-dir = 'd' }]");
+        assert!(error.contains("cache-dir only"), "{error}");
+    }
+
+    #[test]
+    fn formats_of_networks() {
+        let config = |group: &str, options: &str| {
+            format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                 [groups.b]\ntype = '{group}'\nresolvers = ['c']\n{options}\n\
+                 [groups.c]\ntype = 'drop'"
+            )
+        };
+        for group in ["client-blocklist", "response-blocklist-ip"] {
+            for options in [
+                "blocklist-format = 'location'\nblocklist = ['1210997']",
+                "location-db = 'f'\nblocklist-source = [{ format = 'asn', source = 'f' }]",
+            ] {
+                build(Config::parse(&config(group, options)).unwrap()).unwrap();
+            }
+            let error = error(&config(group, "location-db = 'f'\nblocklist = ['::1']"));
+            assert!(error.contains("location-db only"), "{error}");
+        }
+        let mac = "blocklist-format = 'mac'\nblocklist = ['01:23:45:ab:cd:ef']";
+        let error = error(&config("response-blocklist-name", mac));
+        assert!(error.contains("no hardware addresses"), "{error}");
     }
 
     #[test]
@@ -1590,14 +1673,6 @@ mod tests {
             ),
             ("type = 'fail-back'\nresolvers = ['c', 'd']", "b -> d -> b"),
             ("type = 'random'\nresolvers = []", "no resolvers"),
-            (
-                "type = 'blocklist-v2'\nresolvers = ['c']\nblocklist = ['a']",
-                "format",
-            ),
-            (
-                "type = 'blocklist'\nresolvers = ['c']\nsource = 'a'",
-                "format",
-            ),
             (
                 "type = 'blocklist-v2'\nresolvers = ['c']\nblocklist = ['a']\n\
                  blocklist-format = 'domain'\nallowlist-resolver = 'c'",

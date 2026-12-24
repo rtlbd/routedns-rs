@@ -1,13 +1,15 @@
 //! Lists that are loaded from the configuration, files or the web, and kept up
 //! to date.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
-use hickory_proto::op::Query;
+use aws_lc_rs::digest::{SHA256, digest};
+use hickory_proto::op::Message;
 use rdns_core::Service;
 use tracing::{info, warn};
 
@@ -30,11 +32,14 @@ pub(crate) fn without_comments<'a>(
 
 /// The contents of a list. Without any, it is empty.
 pub trait List: Default + Send + Sync + 'static {
-    type Format: Copy + Send + Sync;
+    type Format: Clone + Send + Sync + 'static;
 
     /// Also returns how many lines make no sense. They are left out, since one
     /// typo shouldn't disable all the others.
-    fn parse<'a>(format: Self::Format, lines: impl Iterator<Item = &'a str>) -> (Self, usize);
+    fn parse<'a>(
+        format: &Self::Format,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> anyhow::Result<(Self, usize)>;
 
     fn len(&self) -> usize;
 
@@ -59,7 +64,23 @@ pub struct Source<F> {
 pub enum Location {
     Inline(Vec<String>),
     File(PathBuf),
-    Http(String),
+    Http {
+        url: String,
+        /// Where to keep a copy, so that a restart needn't wait for the server.
+        cache_dir: Option<PathBuf>,
+    },
+}
+
+impl Location {
+    /// The file with the copy, for which RouteDNS has the same name.
+    fn copy(&self) -> Option<PathBuf> {
+        let Self::Http { url, cache_dir } = self else {
+            return None;
+        };
+        let hash = digest(&SHA256, url.as_bytes());
+        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Some(cache_dir.as_ref()?.join(name))
+    }
 }
 
 /// What made a query match.
@@ -102,30 +123,91 @@ impl<T: List> Lists<T> {
         lists.find_map(|(source, list)| Some((source.name.as_str(), find(list)?)))
     }
 
-    async fn load(&self, index: usize) -> anyhow::Result<()> {
+    /// Whether it is up to date, and not a copy from an earlier time.
+    async fn load_first(&self, index: usize) -> anyhow::Result<bool> {
         let source = &self.sources[index];
-        let text = match &source.location {
+        if let Some(path) = source.location.copy() {
+            let copy = match tokio::fs::read(&path).await {
+                Ok(copy) => self.parse(index, text(copy), None).await,
+                Err(error) => Err(error.into()),
+            };
+            match copy {
+                Ok(()) => return Ok(false),
+                Err(error) => {
+                    let path = path.display();
+                    info!(group = %self.group, list = %source.name, "no copy in {path}: {error:#}");
+                }
+            }
+        }
+        self.load(index).await?;
+        Ok(true)
+    }
+
+    async fn load(&self, index: usize) -> anyhow::Result<()> {
+        let location = &self.sources[index].location;
+        let text = match location {
             Location::Inline(lines) => lines.join("\n"),
-            Location::File(path) => tokio::fs::read_to_string(path)
+            Location::File(path) => tokio::fs::read(path)
                 .await
+                .map(text)
                 .with_context(|| format!("reading {}", path.display()))?,
-            Location::Http(url) => download(url)
+            Location::Http { url, .. } => download(url)
                 .await
+                .map(text)
                 .with_context(|| format!("downloading {url}"))?,
         };
-        let (list, invalid) = T::parse(source.format, text.lines());
-        if list.is_empty() && !matches!(source.location, Location::Inline(_)) {
-            // More likely an error page or a broken upload than intended.
-            bail!("no rules found, {invalid} invalid lines");
-        }
+        self.parse(index, text, location.copy()).await
+    }
+
+    /// Uses this text from now on if it is a list, and saves it as `copy`.
+    async fn parse(&self, index: usize, text: String, copy: Option<PathBuf>) -> anyhow::Result<()> {
+        let source = &self.sources[index];
+        let format = source.format.clone();
+        let is_inline = matches!(source.location, Location::Inline(_));
+        // Large lists and databases take long enough to delay queries.
+        let parse = tokio::task::spawn_blocking(move || {
+            let (list, invalid) = T::parse(&format, text.lines())?;
+            if is_inline {
+                ensure!(invalid == 0, "{invalid} of the rules are invalid");
+            } else if list.is_empty() {
+                // More likely an error page or a broken upload than intended.
+                bail!("no rules found, {invalid} invalid lines");
+            }
+            if let Some(copy) = copy
+                && let Err(error) = replace(&copy, &text)
+            {
+                warn!("can't write {}: {error}", copy.display());
+            }
+            Ok((list, invalid))
+        });
+        let (list, invalid) = parse.await??;
         info!(group = %self.group, list = %source.name, rules = list.len(), invalid, "list loaded");
         self.loaded.write().unwrap()[index] = Arc::new(list);
         Ok(())
     }
 }
 
+/// A list can have comments in any encoding.
+fn text(data: Vec<u8>) -> String {
+    String::from_utf8(data)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+/// There is always a complete file, also if this is interrupted.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    // Several groups can have the same list.
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{number}", std::process::id()));
+    let result = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 impl Lists<Rules> {
-    pub(crate) fn find_query(&self, query: &Query) -> Option<(&str, (Match, String))> {
+    pub(crate) fn find_query(&self, query: &Message) -> Option<(&str, (Match, String))> {
         self.decide(|rules| rules.judge(query))
     }
 
@@ -165,14 +247,18 @@ impl<T: List> Service for Lists<T> {
     /// that is needed can't be loaded.
     async fn start(self: Arc<Self>) -> anyhow::Result<()> {
         let mut complete = true;
+        let mut current = true;
         for (index, source) in self.sources.iter().enumerate() {
-            if let Err(error) = self.load(index).await {
-                let context = format!("list {:?} of {:?}", source.name, self.group);
-                if !source.allow_failure {
-                    return Err(error.context(context));
+            match self.load_first(index).await {
+                Ok(is_current) => current &= is_current,
+                Err(error) => {
+                    let context = format!("list {:?} of {:?}", source.name, self.group);
+                    if !source.allow_failure {
+                        return Err(error.context(context));
+                    }
+                    warn!("{context}: {error:#}; starting without it");
+                    complete = false;
                 }
-                warn!("{context}: {error:#}; starting without it");
-                complete = false;
             }
         }
         let refresh = self.refresh;
@@ -180,6 +266,8 @@ impl<T: List> Service for Lists<T> {
         tokio::spawn(async move {
             loop {
                 let pause = match refresh {
+                    // The copy can be old.
+                    _ if !current => Duration::ZERO,
                     Some(refresh) if complete => refresh,
                     Some(refresh) => refresh.min(RETRY),
                     None if complete => return,
@@ -188,6 +276,7 @@ impl<T: List> Service for Lists<T> {
                 tokio::time::sleep(pause).await;
                 let Some(lists) = lists.upgrade() else { return };
                 complete = true;
+                current = true;
                 for (index, source) in lists.sources.iter().enumerate() {
                     if let Err(error) = lists.load(index).await {
                         warn!(group = %lists.group, list = %source.name, "keeping the previous list: {error:#}");
@@ -200,7 +289,7 @@ impl<T: List> Service for Lists<T> {
     }
 }
 
-async fn download(url: &str) -> anyhow::Result<String> {
+async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
     let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
     let mut response = client.get(url).send().await?.error_for_status()?;
     let mut body = Vec::new();
@@ -208,7 +297,7 @@ async fn download(url: &str) -> anyhow::Result<String> {
         body.extend_from_slice(&chunk);
         ensure!(body.len() <= MAX_LIST_SIZE, "the list is too large");
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -223,14 +312,12 @@ pub(crate) fn inline<F>(name: &str, format: F, lines: &[&str]) -> Source<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use hickory_proto::rr::{Name, RecordType};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::rules::Format;
+    use crate::testing::a;
 
     /// Serves these bodies one after the other, then repeats the last. `None`
     /// is an error response.
@@ -263,7 +350,10 @@ mod tests {
     fn lists(url: String, allow_failure: bool, refresh: Option<Duration>) -> Arc<NameLists> {
         let source = Source {
             name: "web".into(),
-            location: Location::Http(url),
+            location: Location::Http {
+                url,
+                cache_dir: None,
+            },
             format: Format::Domain,
             allow_failure,
         };
@@ -329,8 +419,11 @@ mod tests {
         ] {
             let found = lists.find_name(name).map(|(_, rule)| rule);
             assert_eq!(found.as_deref(), rule, "{name}");
-            let query = Query::query(Name::from_ascii(name).unwrap(), RecordType::A);
-            assert_eq!(lists.find_query(&query).is_some(), rule.is_some(), "{name}");
+            assert_eq!(
+                lists.find_query(&a(name)).is_some(),
+                rule.is_some(),
+                "{name}"
+            );
         }
     }
 
@@ -342,6 +435,71 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn starts_with_the_copy() {
+        let dir = std::env::temp_dir().join(format!("rdns-copies-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = async |url: &str| {
+            let location = Location::Http {
+                url: url.to_owned(),
+                cache_dir: Some(dir.clone()),
+            };
+            let source = Source {
+                name: "web".into(),
+                location,
+                format: Format::Domain,
+                allow_failure: false,
+            };
+            let lists = Arc::new(NameLists::new("b", vec![source], None));
+            lists.clone().start().await.map(|()| lists)
+        };
+        let has = |lists: &NameLists, name| lists.find_name(name).is_some();
+        let copies = || std::fs::read_dir(&dir).unwrap().count();
+
+        // Whatever isn't a list is not kept.
+        let url = web(&[Some(""), Some("one.example"), None]).await;
+        assert!(start(&url).await.is_err());
+        assert_eq!(copies(), 0);
+        assert!(has(&start(&url).await.unwrap(), "one.example."));
+        assert_eq!(copies(), 1);
+        // The server has a problem now.
+        assert!(has(&start(&url).await.unwrap(), "one.example."));
+
+        let url = web(&[Some("one.example"), Some("two.example")]).await;
+        start(&url).await.unwrap();
+        let lists = start(&url).await.unwrap();
+        // Although there is no time after which to refresh it
+        let started = std::time::Instant::now();
+        while !has(&lists, "two.example.") {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A broken copy is as good as none.
+        for file in std::fs::read_dir(&dir).unwrap() {
+            std::fs::write(file.unwrap().path(), "\0").unwrap();
+        }
+        assert!(has(&start(&url).await.unwrap(), "two.example."));
+        assert_eq!(copies(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_have_the_name_of_routedns() {
+        let location = Location::Http {
+            url: "abc".into(),
+            cache_dir: Some("/tmp".into()),
+        };
+        let name = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(location.copy().unwrap(), Path::new("/tmp").join(name));
+    }
+
+    #[tokio::test]
+    async fn rejects_mistakes_in_the_configuration() {
+        let source = inline("own", Format::Domain, &["good.example", "bad name"]);
+        let lists = Arc::new(NameLists::new("b", vec![source], None));
+        assert!(lists.start().await.is_err());
     }
 
     #[tokio::test]

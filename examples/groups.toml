@@ -39,6 +39,9 @@ type = "client-blocklist"
 resolvers = ["router"]
 blocklist-resolver = "drop"
 blocklist = ["192.0.2.0/24", "2001:db8::/32"]
+# Or by location, with IDs from https://www.geonames.org/:
+# location-db = "/usr/share/GeoIP/GeoLite2-City.mmdb"
+# blocklist-source = [{ format = "location", source = "/etc/routedns-rs/locations.txt" }]
 
 # Never answers
 [groups.drop]
@@ -92,7 +95,7 @@ blocklist = ["ads.example", ".tracker.example"]
 # blocklist-source = [
 #   { name = "adguard", format = "adblock", source = "https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/main/assets/filter_1.txt", allow-failure = true },
 #   { name = "stevenblack", format = "hosts", source = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", allow-failure = true },
-#   { name = "hagezi", format = "domain", include-subdomains = true, source = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", allow-failure = true },
+#   { name = "hagezi", format = "domain", include-subdomains = true, source = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", cache-dir = "/var/cache/routedns-rs" },
 # ]
 allowlist-format = "domain"
 allowlist = ["good.tracker.example"]

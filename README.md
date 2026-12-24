@@ -20,8 +20,8 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 4 | Other groups and modifiers, conditions of routes, cache options | done |
 | | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
 | | Bans, connection limits and device lock without HAProxy | done |
-| 5 | Other blocklist formats | `adblock` done, others next |
-| 6 | ODoH, DTLS, Lua | |
+| 5 | Blocklists: all formats of RouteDNS, `adblock`, copies on disk, locations | done |
+| 6 | ODoH, DTLS, Lua | next |
 
 ## Usage
 
@@ -195,8 +195,23 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 
 ### Lists
 
-- The formats `regexp`, `mac`, `location` and `asn` aren't supported yet, nor
-  are `cache-dir` and `location-db`.
+- All formats of RouteDNS work: `regexp`, `domain`, `hosts` and `mac` for
+  names, `cidr`, `location` and `asn` for addresses.
+- Regular expressions don't depend on upper and lower case. `\Q...\E` isn't
+  supported. A list with hundreds of them takes noticeable time for each query;
+  `domain` and `adblock` lists don't, whatever their size.
+- With `cache-dir`, the server starts with the copy of a list, and then gets the
+  current one at once. RouteDNS keeps the copy until `blocklist-refresh`, or
+  forever without it. The directory has to exist and be writable. Copies of
+  RouteDNS can be used.
+- `location` and `asn` need a database in the format of MaxMind, which isn't
+  included. It is loaded again with the lists if the file has changed, so it is
+  best replaced with `mv`. A database without the needed data is an error.
+  Numbers of autonomous systems can start with `AS`.
+- `mac` looks for the address in EDNS option 65001, as sent by dnsmasq with
+  `add-mac`. Clients can put any address there.
+- A rule in the configuration itself that makes no sense is an error when the
+  server starts. In lists it is left out and counted as `invalid` in the log.
 - In the format `domain`, `name` only matches that name and `.name` also all
   below it. With `include-subdomains = true` in an entry of `blocklist-source`
   or `allowlist-source`, `name` does too, unless it has no dot. Many lists on
@@ -210,9 +225,8 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   `$important` rules. Rules in `blocklist` itself come before those of lists,
   and `allowlist` before everything. In an `allowlist-source`, `@@||name^` and
   `||name^` mean the same.
-- `blocklist` and `allowlist` need a format. In RouteDNS they are regular
-  expressions without one. `allowlist-format` is respected; RouteDNS uses
-  `blocklist-format` for both.
+- `allowlist-format` is respected. RouteDNS uses `blocklist-format` for both,
+  which is only the default here.
 - `response-blocklist-name` also checks the target of SVCB and HTTPS records.
 - With `filter`, `response-blocklist-ip` leaves an answer alone that had no
   records in the first place. RouteDNS turns it into NXDOMAIN.

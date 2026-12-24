@@ -425,6 +425,8 @@ pub enum Group {
         blocklist: Vec<String>,
         #[serde(default)]
         blocklist_format: NetworkFormat,
+        /// Database for the formats "location" and "asn".
+        location_db: Option<PathBuf>,
         /// Remove the records instead of blocking the answer.
         #[serde(default)]
         filter: bool,
@@ -459,6 +461,8 @@ pub enum Group {
         blocklist: Vec<String>,
         #[serde(default)]
         blocklist_format: NetworkFormat,
+        /// Database for the formats "location" and "asn".
+        location_db: Option<PathBuf>,
         /// Look at the address in the query, if there is one.
         #[serde(default)]
         use_ecs: bool,
@@ -678,20 +682,27 @@ fn default_reset_after() -> u64 {
 pub struct List {
     /// For messages. Without it, the source is the name.
     pub name: Option<String>,
+    #[serde(default)]
     pub format: ListFormat,
     /// Names in the format "domain" also match all names below them.
     #[serde(default)]
     pub include_subdomains: bool,
     /// URL or path of a file.
     pub source: String,
+    /// Directory for copies of lists from the web, to start with them.
+    pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_failure: bool,
 }
 
 /// Which formats a list of names can have.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ListFormat {
+    #[default]
+    Regexp,
+    /// Hardware addresses of clients, instead of names.
+    Mac,
     Domain,
     /// The syntax of ad blockers such as AdGuard.
     Adblock,
@@ -705,6 +716,7 @@ pub struct NetworkList {
     #[serde(default)]
     pub format: NetworkFormat,
     pub source: String,
+    pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_failure: bool,
 }
@@ -714,6 +726,10 @@ pub struct NetworkList {
 pub enum NetworkFormat {
     #[default]
     Cidr,
+    /// GeoName IDs.
+    Location,
+    /// Numbers of autonomous systems.
+    Asn,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

@@ -1,16 +1,22 @@
 //! Lists of names, in the formats that blocklists are published in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use hickory_proto::op::Query;
+use hickory_proto::op::Message;
+use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{Name, RecordType};
 
 use crate::adblock::Adblock;
 use crate::lists::{List, without_comments};
+use crate::patterns::Patterns;
 
 /// How many addresses or names one entry of a hosts file can give.
 const MAX_HOSTS_RESPONSES: usize = 10;
+
+/// The EDNS option in which dnsmasq (`add-mac`) and other forwarders send the
+/// hardware address of a client.
+const MAC_OPTION: EdnsCode = EdnsCode::Unknown(65001);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -24,15 +30,23 @@ pub enum Format {
     /// The same for a list of names to allow, where exceptions count like all
     /// others.
     AdblockAllow,
+    /// Regular expressions for parts of a name, which has a dot at the end.
+    Regexp,
+    /// Hardware addresses of clients, such as `01:23:45:ab:cd:ef`.
+    Mac,
     /// The format of `/etc/hosts`. An unspecified address such as `0.0.0.0`
     /// blocks the name.
     Hosts,
 }
 
+type Mac = [u8; 6];
+
 #[derive(Debug)]
 pub enum Rules {
     Domains(HashMap<Box<str>, Scope>),
     Adblock(Box<Adblock>),
+    Patterns(Patterns),
+    Macs(HashSet<Mac>),
     Hosts {
         /// Empty for a blocked name.
         names: HashMap<Box<str>, Vec<IpAddr>>,
@@ -92,26 +106,48 @@ impl Default for Rules {
 impl List for Rules {
     type Format = Format;
 
-    fn parse<'a>(format: Format, lines: impl Iterator<Item = &'a str>) -> (Self, usize) {
+    fn parse<'a>(
+        format: &Format,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> anyhow::Result<(Self, usize)> {
         let mut invalid = 0;
         let rules = match format {
             Format::Domain | Format::Subdomains => {
-                let below = format == Format::Subdomains;
+                let below = *format == Format::Subdomains;
                 Self::Domains(domains(without_comments(lines), below, &mut invalid))
             }
             Format::Hosts => hosts(without_comments(lines), &mut invalid),
+            Format::Regexp => {
+                // They can have a "#" themselves.
+                let lines = lines.map(str::trim);
+                let lines = lines.filter(|line| !line.is_empty() && !line.starts_with('#'));
+                let patterns = lines.map(str::to_owned).collect();
+                Self::Patterns(Patterns::new(patterns, &mut invalid))
+            }
+            Format::Mac => {
+                let macs = without_comments(lines).map(parse_mac);
+                Self::Macs(
+                    macs.filter_map(|mac| {
+                        invalid += usize::from(mac.is_none());
+                        mac
+                    })
+                    .collect(),
+                )
+            }
             Format::Adblock | Format::AdblockAllow => {
-                let allow = format == Format::AdblockAllow;
+                let allow = *format == Format::AdblockAllow;
                 Self::Adblock(Adblock::parse(allow, lines, &mut invalid).into())
             }
         };
-        (rules, invalid)
+        Ok((rules, invalid))
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Domains(names) => names.len(),
             Self::Adblock(list) => list.len(),
+            Self::Patterns(patterns) => patterns.len(),
+            Self::Macs(macs) => macs.len(),
             Self::Hosts { names, .. } => names.len(),
         }
     }
@@ -119,8 +155,15 @@ impl List for Rules {
 
 impl Rules {
     /// What to do with a query, and the rule that says so.
-    pub fn judge(&self, query: &Query) -> Option<Verdict<(Match, String)>> {
-        let name = lookup_form(&query.name().to_ascii());
+    pub fn judge(&self, query: &Message) -> Option<Verdict<(Match, String)>> {
+        if let Self::Macs(macs) = self {
+            let mac = client_mac(query).filter(|mac| macs.contains(mac))?;
+            let rule = mac.map(|byte| format!("{byte:02x}")).concat();
+            return Some(Verdict::Listed((Match::Blocked, rule)));
+        }
+        let query = query.queries.first()?;
+        let original = query.name().to_ascii();
+        let name = lookup_form(&original);
         if let Self::Hosts { names, pointers } = self {
             if query.query_type() == RecordType::PTR {
                 let names = pointers.get(name.as_str())?;
@@ -135,12 +178,16 @@ impl Rules {
                 )));
             }
         }
-        let verdict = self.judge_name(&name)?;
+        let verdict = self.judge_name(&original)?;
         Some(verdict.map(|rule| (Match::Blocked, rule)))
     }
 
     /// The rule for this name.
     pub fn judge_name(&self, name: &str) -> Option<Verdict<String>> {
+        if let Self::Patterns(patterns) = self {
+            let rule = patterns.find(name)?;
+            return Some(Verdict::Listed(rule.to_owned()));
+        }
         let name = lookup_form(name);
         match self {
             Self::Domains(names) => {
@@ -157,6 +204,7 @@ impl Rules {
                 is_listed.then_some(Verdict::Listed(name))
             }
             Self::Adblock(list) => list.judge(&name),
+            Self::Patterns(_) | Self::Macs(_) => None,
         }
     }
 }
@@ -183,6 +231,27 @@ pub(crate) fn add(names: &mut HashMap<Box<str>, Scope>, name: Box<str>, scope: S
     let entry = names.entry(name).or_default();
     entry.name |= scope.name;
     entry.below |= scope.below;
+}
+
+fn client_mac(query: &Message) -> Option<Mac> {
+    match query.edns.as_ref()?.option(MAC_OPTION)? {
+        EdnsOption::Unknown(_, mac) => mac.as_slice().try_into().ok(),
+        _ => None,
+    }
+}
+
+fn parse_mac(text: &str) -> Option<Mac> {
+    let mut mac = Mac::default();
+    let mut parts = text.split(':');
+    for byte in &mut mac {
+        let part = parts.next().filter(|part| part.len() == 2)?;
+        // Otherwise a sign would be fine.
+        if !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
 }
 
 fn lookup_form(name: &str) -> String {
@@ -264,17 +333,19 @@ fn hosts<'a>(lines: impl Iterator<Item = &'a str>, invalid: &mut usize) -> Rules
 
 #[cfg(test)]
 mod tests {
+    use hickory_proto::op::Edns;
+
     use super::*;
+    use crate::testing::{a, query};
 
     fn find(rules: &Rules, name: &str, record_type: RecordType) -> Option<Match> {
-        let query = Query::query(Name::from_ascii(name).unwrap(), record_type);
-        Some(rules.judge(&query)?.rule()?.0)
+        Some(rules.judge(&query(name, record_type))?.rule()?.0)
     }
 
     #[test]
     fn domain_scopes() {
         let list = "exact.com\n.Both.com.\n*.below.com\nsub.exact.com\nbad name\n..\n*.*.com";
-        let (rules, invalid) = Rules::parse(Format::Domain, list.lines());
+        let (rules, invalid) = Rules::parse(&Format::Domain, list.lines()).unwrap();
         assert_eq!((rules.len(), invalid), (4, 3));
         for (name, expected) in [
             ("exact.com.", Some("exact.com")),
@@ -299,7 +370,7 @@ mod tests {
     #[test]
     fn domains_with_all_below() {
         let list = "ads.example # comment\ncom\n*.below.org";
-        let (rules, invalid) = Rules::parse(Format::Subdomains, list.lines());
+        let (rules, invalid) = Rules::parse(&Format::Subdomains, list.lines()).unwrap();
         assert_eq!((rules.len(), invalid), (3, 0));
         for (name, expected) in [
             ("ads.example.", true),
@@ -314,10 +385,56 @@ mod tests {
     }
 
     #[test]
+    fn regular_expressions() {
+        let list = "# comment\n(^|\\.)ads[0-9]+\\.\n^exact\\.example\\.$ \n(\na#b";
+        let (rules, invalid) = Rules::parse(&Format::Regexp, list.lines()).unwrap();
+        assert_eq!((rules.len(), invalid), (3, 1));
+        for (name, expected) in [
+            ("ADS1.example.", Some("(^|\\.)ads[0-9]+\\.")),
+            ("x.ads22.example.", Some("(^|\\.)ads[0-9]+\\.")),
+            ("xads1.example.", None),
+            ("exact.example.", Some("^exact\\.example\\.$")),
+            ("an.exact.example.", None),
+        ] {
+            let found = rules.judge(&a(name)).and_then(Verdict::rule);
+            assert_eq!(found.map(|(_, rule)| rule).as_deref(), expected, "{name}");
+        }
+        // Texts in answers can be anything.
+        assert!(rules.judge_name("v=1 a#b \u{e9}").is_some());
+    }
+
+    #[test]
+    fn hardware_addresses() {
+        let list = "01:23:45:AB:cd:ef # tv\n01:23:45:ab:cd\n01:23:45:ab:cd:ef:00\n\
+                    012345abcdef\n+1:23:45:ab:cd:ef\n01-23-45-ab-cd-ef";
+        let (rules, invalid) = Rules::parse(&Format::Mac, list.lines()).unwrap();
+        assert_eq!((rules.len(), invalid), (1, 5));
+        let find = |mac: Option<&[u8]>| {
+            let mut query = a("example.");
+            let mut edns = Edns::new();
+            if let Some(mac) = mac {
+                let option = EdnsOption::Unknown(65001, mac.to_vec());
+                edns.options_mut().insert(option);
+            }
+            query.edns = Some(edns);
+            // As it arrives
+            let query = Message::from_vec(&query.to_vec().unwrap()).unwrap();
+            rules.judge(&query).and_then(Verdict::rule)
+        };
+        let listed = [0x01, 0x23, 0x45, 0xab, 0xcd, 0xef];
+        let found = (Match::Blocked, "012345abcdef".to_owned());
+        assert_eq!(find(Some(&listed)), Some(found));
+        assert_eq!(find(Some(&[1; 6])), None);
+        assert_eq!(find(Some(&listed[..5])), None);
+        assert_eq!(find(None), None);
+        assert_eq!(rules.judge(&a("example.")), None);
+    }
+
+    #[test]
     fn hosts_file() {
         let list = "0.0.0.0 0.0.0.0\n0.0.0.0 Ads.example\n\
                     127.0.0.1 localhost\n::1 localhost\nfe80::1%lo0 localhost\n192.0.2.1 a.example b.example";
-        let (rules, invalid) = Rules::parse(Format::Hosts, list.lines());
+        let (rules, invalid) = Rules::parse(&Format::Hosts, list.lines()).unwrap();
         assert_eq!(invalid, 1);
         let a = |name| find(&rules, name, RecordType::A);
         assert_eq!(a("ads.example."), Some(Match::Blocked));

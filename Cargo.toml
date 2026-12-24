@@ -21,6 +21,7 @@ rdns-groups = { path = "crates/groups" }
 rdns-upstream = { path = "crates/upstream" }
 anyhow = "1"
 async-trait = "0.1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -33,6 +34,7 @@ jiff = "0.2"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
+maxminddb = "0.34"
 moka = { version = "0.12", features = ["sync"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

@@ -239,7 +239,7 @@ async fn combines_groups() {
         clients = {{ type = "client-blocklist", resolvers = ["router"], blocklist = ["203.0.113.66"] }}
         static = {{ type = "static-template", answer = ["{{{{ .Question }}}} IN A 192.0.2.99"] }}
         rotate = {{ type = "round-robin", resolvers = ["a", "b"] }}
-        names = {{ type = "blocklist-v2", resolvers = ["rename"], blocklist-format = "domain", blocklist = [".bad.example"], allowlist-format = "domain", allowlist = ["good.bad.example"] }}
+        names = {{ type = "blocklist-v2", resolvers = ["rename"], blocklist-format = "domain", blocklist = [".bad.example"], allowlist = ["good.bad.example"] }}
         rename = {{ type = "replace", resolvers = ["cache"], replace = [{{ from = "old", to = "new" }}] }}
         cache = {{ type = "cache", resolvers = ["addresses"], backend = {{ type = "memory", filename = '{}' }} }}
         addresses = {{ type = "response-blocklist-ip", resolvers = ["fail-rotate"], blocklist = ["192.0.2.2"], filter = true }}

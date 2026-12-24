@@ -5,12 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use aho_corasick::AhoCorasick;
-use regex::{Regex, RegexSet, RegexSetBuilder};
 
+use crate::patterns::{self, Patterns};
 use crate::rules::{Scope, Verdict, add, lookup, normalize};
-
-/// For all regular expressions of a list together.
-const MAX_PATTERNS_SIZE: usize = 64 << 20;
 
 #[derive(Debug, Default)]
 pub struct Adblock {
@@ -28,9 +25,7 @@ struct Rules {
     /// Finds the longest part of each glob. Trying all of them would take much
     /// longer than anything else that happens to a query.
     parts: Option<AhoCorasick>,
-    patterns: RegexSet,
-    /// The rules of these patterns.
-    texts: Vec<Box<str>>,
+    patterns: Patterns,
 }
 
 /// A part of a name, or several with anything in between.
@@ -148,7 +143,7 @@ impl Adblock {
 
 impl Rules {
     fn len(&self) -> usize {
-        self.names.len() + self.globs.len() + self.texts.len()
+        self.names.len() + self.globs.len() + self.patterns.len()
     }
 
     fn find(&self, name: &str) -> Option<String> {
@@ -163,11 +158,9 @@ impl Rules {
                 return Some(text.to_string());
             }
         }
-        if self.texts.is_empty() {
-            return None;
-        }
-        let index = self.patterns.matches(name).iter().next()?;
-        Some(self.texts[index].to_string())
+        self.patterns
+            .find(name)
+            .map(|pattern| format!("/{pattern}/"))
     }
 }
 
@@ -213,7 +206,6 @@ struct Builder {
     names: HashMap<Box<str>, Scope>,
     globs: Vec<(Glob, Box<str>)>,
     patterns: Vec<String>,
-    texts: Vec<Box<str>>,
 }
 
 impl Builder {
@@ -221,23 +213,11 @@ impl Builder {
         match target {
             Target::Name(name, scope) => add(&mut self.names, name, scope),
             Target::Glob(glob) => self.globs.push((glob, text.into())),
-            Target::Pattern(pattern) => {
-                self.patterns.push(pattern);
-                self.texts.push(text.into());
-            }
+            Target::Pattern(pattern) => self.patterns.push(pattern),
         }
     }
 
     fn build(mut self, invalid: &mut usize) -> Rules {
-        let patterns = RegexSetBuilder::new(&self.patterns)
-            .size_limit(MAX_PATTERNS_SIZE)
-            .build()
-            .unwrap_or_else(|_| {
-                // Each of them is fine, so there are far too many.
-                *invalid += self.texts.len();
-                self.texts.clear();
-                RegexSet::empty()
-            });
         let longest = |(glob, _): &(Glob, _)| {
             let parts = glob.parts.iter();
             parts.max_by_key(|part| part.len()).cloned()
@@ -252,8 +232,7 @@ impl Builder {
             names: self.names,
             parts: parts.filter(|_| !self.globs.is_empty()),
             globs: self.globs,
-            patterns,
-            texts: self.texts,
+            patterns: Patterns::new(self.patterns, invalid),
         }
     }
 }
@@ -306,9 +285,9 @@ impl<'a> Rule<'a> {
 impl Target {
     fn parse(text: &str) -> Option<Self> {
         if let Some(pattern) = text.strip_prefix('/').and_then(|t| t.strip_suffix('/')) {
-            let pattern = format!("(?i:{pattern})");
             // One that matches nothing would match everything.
-            return (!Regex::new(&pattern).ok()?.is_match("")).then_some(Self::Pattern(pattern));
+            let is_empty = patterns::compile(pattern)?.is_match(b"");
+            return (!is_empty).then(|| Self::Pattern(pattern.to_owned()));
         }
         let text = text.to_ascii_lowercase();
         let (rest, start) = if let Some(rest) = text.strip_prefix("||") {
