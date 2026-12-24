@@ -200,7 +200,16 @@ def office(lab, check):
     check("blocks malware", lambda: it.ask("ads.test"), NXDOMAIN)
     check("blocks internal addresses from outside", lambda: it.ask("inside.test"), NXDOMAIN)
     log = lab.path / "office-5430.log"
-    check("logs queries", lambda: "wiki.corp.example" in log.read_text(), True)
+
+    def is_logged():
+        # It is written in the background.
+        for _ in range(50):
+            if "wiki.corp.example" in log.read_text():
+                return True
+            time.sleep(0.1)
+        return False
+
+    check("logs queries", is_logged, True)
 
 
 def public_server(lab, check):
@@ -332,7 +341,7 @@ def behind_tcp(at):
 
 def main():
     report = Report()
-    environment = {"VALKEY_PASSWORD": "unused", "ODOH_KEY_SEED": SEED}
+    environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
