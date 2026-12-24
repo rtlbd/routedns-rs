@@ -592,6 +592,8 @@ pub enum Group {
         #[serde(default)]
         allowlist: Vec<String>,
         allowlist_format: Option<ListFormat>,
+        /// Where to keep the lists that the admin API adds to these.
+        lists_file: Option<PathBuf>,
         edns0_ede: Option<ExtendedError>,
     },
     /// An older form of it, with a single list.

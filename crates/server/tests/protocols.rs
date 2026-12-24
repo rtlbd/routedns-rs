@@ -999,6 +999,7 @@ async fn the_admin_api_closes_connections() {
                 read_key: None,
                 tenants: listener.tenants.as_ref().map(|t| t.tenants.clone()),
                 bans: Some(bans),
+                lists: None,
                 device_lock: Some(lock),
                 sessions,
                 metrics: Arc::default(),

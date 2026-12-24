@@ -672,6 +672,101 @@ def admin_api(lab, check):
     check("doesn't log the keys", lambda: any(key in log for key in keys.values()), False)
 
 
+class Pages:
+    """A site with lists. Those that are missing are an error."""
+
+    def __init__(self, **pages):
+        self.pages = pages
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                page = site.pages.get(self.path[1:])
+                self.send_response(200 if page else 404)
+                self.end_headers()
+                self.wfile.write((page or "").encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def admin_lists(lab, check):
+    """Not an example: lists that the admin panel adds, while others ask."""
+    site = Pages(ads="||ads.test^\n||shop.test^\n", hosts="0.0.0.0 bad.test\n", good="shop.test\nfixed.test\n", page="<!DOCTYPE html>\n<p>\nads.test\n")
+    key = "k" * 32
+    config = (
+        '[listeners.udp]\nprotocol = "udp"\naddress = "127.0.0.1:5565"\nresolver = "lists"\n'
+        f'[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5566"\napi = {{ key = "{key}", read-key = "{"r" * 32}" }}\n'
+        f'[groups.lists]\ntype = "blocklist-v2"\nresolvers = ["cache"]\nlists-file = "{lab.path}/panel-lists.json"\n'
+        'blocklist-format = "domain"\nblocklist = ["fixed.test"]\n'
+        '[groups.cache]\ntype = "cache"\nresolvers = ["answer"]\nbackend = { type = "memory", size = 100 }\n'
+        '[groups.answer]\ntype = "static-responder"\nanswer = ["IN A 192.0.2.1"]\n'
+    )
+    lab.resolver("admin-lists", config)
+    lab.wait_for(5566)
+
+    def call(method, path="lists", key=key, **body):
+        data = json.dumps(body).encode() if body else None
+        request = urllib.request.Request(f"http://127.0.0.1:5566/api/v1/{path}", data, {"X-API-Key": key}, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    def blocked(*names):
+        """Which of these are blocked."""
+        return [name for name in names if ask_udp(5565, f"{name}.test")[0] == NXDOMAIN]
+
+    def add(kind, page, format):
+        return call("POST", kind=kind, source=f"{site.url}/{page}", name=page, format=format)
+
+    names = ("ads", "bad", "shop", "fixed", "other")
+    check("only the configuration", lambda: (blocked(*names), [(s["id"], s["name"], s["rules"]) for s in call("GET")[1]["lists"]]), (["fixed"], [(None, "lists", 1)]))
+    check("wrong requests", lambda: [
+        call("POST")[0], call("POST", kind="block", source="http://a.test/x")[0], call("POST", kind="x", source=f"{site.url}/ads")[0],
+        add("block", "missing", "adblock")[0], add("block", "page", "adblock")[0], add("block", "ads", "hosts")[0],
+        call("PATCH", "lists/0", enabled=False)[0], call("DELETE", "lists/0")[0], call("POST", "lists/0/refresh")[0], call("PUT")[0],
+        call("POST", key="r" * 32, kind="block", source=f"{site.url}/ads")[0], call("GET", key="r" * 32)[0],
+    ], [400, 400, 400, 502, 502, 502, 404, 404, 404, 405, 403, 200])
+    check("the reason", lambda: ("404" in add("block", "missing", "adblock")[1]["error"], "web page" in add("block", "page", "adblock")[1]["error"]), (True, True))
+    check("nothing was added", lambda: (blocked(*names), (lab.path / "panel-lists.json").exists()), (["fixed"], False))
+
+    status, ads = add("block", "ads", "adblock")
+    check("add a list", lambda: (status, ads["rules"], ads["enabled"], ads["error"]), (200, 2, True, None))
+    # The answers were in the cache.
+    check("applies at once", lambda: blocked(*names), ["ads", "shop", "fixed"])
+    check("not twice", lambda: add("block", "ads", "adblock")[0], 409)
+    hosts = add("block", "hosts", "hosts")[1]
+    good = add("allow", "good", "domain")[1]
+    check("with an allowlist", lambda: blocked(*names), ["ads", "bad"])
+    check("disable and enable", lambda: (
+        call("PATCH", f"lists/{good['id']}", enabled=False)[1]["enabled"], blocked(*names),
+        call("PATCH", f"lists/{good['id']}", enabled=True)[1]["enabled"], blocked(*names),
+    ), (False, ["ads", "bad", "shop", "fixed"], True, ["ads", "bad"]))
+    check("rename", lambda: call("PATCH", f"lists/{ads['id']}", name="বিজ্ঞাপন")[1]["name"], "বিজ্ঞাপন")
+
+    site.pages["ads"] = "||other.test^\n"
+    check("refresh", lambda: (call("POST", f"lists/{ads['id']}/refresh")[1]["rules"], blocked(*names)), (1, ["bad", "other"]))
+    site.pages.clear()
+    check("refresh without the site", lambda: (call("POST", f"lists/{ads['id']}/refresh")[0], blocked(*names)), (502, ["bad", "other"]))
+    check("shows the problem", lambda: [(s["name"], bool(s["error"])) for s in call("GET")[1]["lists"]][1:], [("বিজ্ঞাপন", True), ("hosts", False), ("good", False)])
+    call("PATCH", f"lists/{hosts['id']}", enabled=False)
+
+    server = lab.processes.pop("admin-lists")
+    server.terminate()
+    server.wait(10)
+    lab.resolver("admin-lists", config)
+    lab.wait_for(5566)
+    check("the same after a restart without the site", lambda: (blocked(*names), [s["enabled"] for s in call("GET")[1]["lists"]]), (["other"], [True, True, False, True]))
+    check("remove", lambda: ([call("DELETE", f"lists/{s['id']}")[0] for s in (ads, hosts, good)], blocked(*names)), ([200] * 3, ["fixed"]))
+    check("leaves no copies", lambda: list((lab.path / "panel-lists.copies").iterdir()), [])
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -726,7 +821,7 @@ def main():
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

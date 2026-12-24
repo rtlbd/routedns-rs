@@ -11,6 +11,7 @@ mod dtls;
 pub mod forward_proxy;
 pub mod http;
 pub mod listener;
+pub mod managed_lists;
 pub mod odoh;
 pub mod pipeline;
 pub mod proxy;

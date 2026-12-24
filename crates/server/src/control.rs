@@ -11,6 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use rdns_core::TenantId;
 use rdns_core::metrics::{Counter, Metrics};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -18,6 +19,7 @@ use tracing::{info, warn};
 use crate::admin::is_same;
 use crate::bans::Bans;
 use crate::device_lock::DeviceLock;
+use crate::managed_lists::{ListError, ManagedLists};
 use crate::sessions::Sessions;
 use crate::tenants::{Status, Tenants};
 
@@ -37,6 +39,7 @@ pub struct Control {
     pub read_key: Option<String>,
     pub tenants: Option<Arc<Tenants>>,
     pub bans: Option<Arc<Bans>>,
+    pub lists: Option<Arc<ManagedLists>>,
     pub device_lock: Option<Arc<DeviceLock>>,
     pub sessions: Arc<Sessions>,
     pub metrics: Arc<Metrics>,
@@ -63,6 +66,24 @@ fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
 fn failure(error: &anyhow::Error) -> (StatusCode, String) {
     warn!("the admin API can't make a change: {error:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+}
+
+/// Finishes what concerns the lists also if the client doesn't wait for it.
+async fn finish<T: Send + 'static>(
+    change: impl Future<Output = Result<T, ListError>> + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    let result = tokio::spawn(change).await;
+    let result = result.unwrap_or_else(|error| Err(ListError::Failed(error.into())));
+    result.map_err(|error| {
+        let status = match &error {
+            ListError::Missing => StatusCode::NOT_FOUND,
+            ListError::Exists => StatusCode::CONFLICT,
+            ListError::Invalid(_) => StatusCode::BAD_REQUEST,
+            ListError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+            ListError::Failed(error) => return failure(error),
+        };
+        (status, error.to_string())
+    })
 }
 
 impl Control {
@@ -145,10 +166,43 @@ impl Control {
                 change(&format!("unban {address}"));
                 Ok(json!({ "ip": address, "banned": false }))
             }
+            ("GET", ["lists"]) => {
+                let lists = self.lists()?.clone();
+                let lists = finish(async move { lists.list() }).await?;
+                Ok(json!({ "lists": lists }))
+            }
+            ("POST", ["lists"]) => {
+                let lists = self.lists()?.clone();
+                let new = read(body).await?;
+                let list = finish(async move { lists.add(new).await }).await?;
+                change(&format!("add list {:?}", list.name));
+                Ok(json!(list))
+            }
+            ("PATCH", ["lists", id]) => {
+                let (lists, id) = (self.lists()?.clone(), (*id).to_owned());
+                let new = read(body).await?;
+                let list = finish(async move { lists.change(&id, new).await }).await?;
+                let state = if list.enabled { "enabled" } else { "disabled" };
+                change(&format!("change list {:?}, now {state}", list.name));
+                Ok(json!(list))
+            }
+            ("DELETE", ["lists", id]) => {
+                let (lists, owned) = (self.lists()?.clone(), (*id).to_owned());
+                finish(async move { lists.remove(&owned).await }).await?;
+                change(&format!("remove list {id}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("POST", ["lists", id, "refresh"]) => {
+                let (lists, id) = (self.lists()?.clone(), (*id).to_owned());
+                let list = finish(async move { lists.update(&id).await }).await?;
+                change(&format!("refresh list {:?}", list.name));
+                Ok(json!(list))
+            }
             (
                 _,
-                ["status" | "metrics" | "tenants" | "bans"]
-                | ["tenants" | "bans", _]
+                ["status" | "metrics" | "tenants" | "bans" | "lists"]
+                | ["tenants" | "bans" | "lists", _]
+                | ["lists", _, "refresh"]
                 | ["tenants", _, "suspend" | "unsuspend" | "devices"]
                 | ["tenants", _, "devices", _],
             ) => Err(error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
@@ -183,6 +237,11 @@ impl Control {
     fn bans(&self) -> Result<&Arc<Bans>, (StatusCode, String)> {
         let missing = || error(StatusCode::NOT_FOUND, "[bans] isn't configured");
         self.bans.as_ref().ok_or_else(missing)
+    }
+
+    fn lists(&self) -> Result<&Arc<ManagedLists>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "no group has a lists-file");
+        self.lists.as_ref().ok_or_else(missing)
     }
 
     fn devices(&self) -> Result<&Arc<DeviceLock>, (StatusCode, String)> {
@@ -307,18 +366,29 @@ fn ip(text: &str) -> Result<IpAddr, (StatusCode, String)> {
     Ok(address.to_canonical())
 }
 
-async fn read_ban(body: Incoming) -> Result<NewBan, (StatusCode, String)> {
-    let invalid = |text: &str| error(StatusCode::BAD_REQUEST, text);
+async fn read_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
     let body = timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
     let body = body.map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "the body is missing"))?;
-    let body: Bytes = body
-        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "can't read the body"))?
-        .to_bytes();
+    let too_large = |_| error(StatusCode::PAYLOAD_TOO_LARGE, "can't read the body");
+    Ok(body.map_err(too_large)?.to_bytes())
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, (StatusCode, String)> {
+    let invalid = |error| (StatusCode::BAD_REQUEST, format!("invalid body: {error}"));
+    serde_json::from_slice(body).map_err(invalid)
+}
+
+async fn read<T: DeserializeOwned>(body: Incoming) -> Result<T, (StatusCode, String)> {
+    parse(&read_body(body).await?)
+}
+
+async fn read_ban(body: Incoming) -> Result<NewBan, (StatusCode, String)> {
+    let invalid = |text: &str| error(StatusCode::BAD_REQUEST, text);
+    let body = read_body(body).await?;
     if body.is_empty() {
         return Ok(NewBan::default());
     }
-    let ban: NewBan = serde_json::from_slice(&body)
-        .map_err(|error| invalid(&format!("invalid body: {error}")))?;
+    let ban: NewBan = parse(&body)?;
     if ban.seconds == Some(0) {
         return Err(invalid("seconds must not be 0"));
     }

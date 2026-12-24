@@ -48,6 +48,7 @@ use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sessions::Sessions;
@@ -61,6 +62,8 @@ const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
 /// Listeners, connections to upstream servers, and logs.
 const OTHER_FILES: u64 = 500;
+/// How often lists of the admin API are loaded, if the group doesn't say it.
+const LISTS_REFRESH: u64 = 24 * 60 * 60;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
@@ -91,6 +94,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         certificates: HashMap::new(),
         tenants: None,
         bans: None,
+        managed_lists: None,
         connections: None,
         device_lock: None,
         sessions: Arc::default(),
@@ -287,6 +291,7 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         read_key,
         tenants: builder.tenants.clone(),
         bans: builder.bans.clone(),
+        lists: builder.managed_lists.clone(),
         device_lock: builder.device_lock.clone(),
         sessions: builder.sessions.clone(),
         metrics: builder.metrics.clone(),
@@ -712,6 +717,7 @@ struct Builder {
     services: Vec<Arc<dyn Service>>,
     tenants: Option<Arc<Tenants>>,
     bans: Option<Arc<Bans>>,
+    managed_lists: Option<Arc<ManagedLists>>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
     sessions: Arc<Sessions>,
@@ -1044,6 +1050,7 @@ impl Builder {
                 allowlist_source,
                 allowlist,
                 allowlist_format,
+                lists_file,
                 edns0_ede,
             } => {
                 let sources =
@@ -1057,13 +1064,28 @@ impl Builder {
                     true,
                 )
                 .context("allowlist")?;
+                let is_managed = lists_file.is_some();
+                ensure!(is_managed || !sources.is_empty(), "there is no blocklist");
+                let has_allowlist = is_managed || !allowed.is_empty();
                 ensure!(
-                    !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
+                    has_allowlist || allowlist_resolver.is_none() && allowlist_refresh == 0,
                     "there is no allowlist"
                 );
-                let mut allowlist = None;
-                if !allowed.is_empty() {
-                    allowlist = Some(self.lists(id, allowed, allowlist_refresh)?);
+                let blocklist = self.lists(id, sources, blocklist_refresh);
+                let allowlist = has_allowlist.then(|| self.lists(id, allowed, allowlist_refresh));
+                if let (Some(file), Some(allowlist)) = (lists_file, &allowlist) {
+                    let refresh = match blocklist_refresh {
+                        0 => LISTS_REFRESH,
+                        refresh => refresh,
+                    };
+                    let refresh = Duration::from_secs(refresh);
+                    let (block, allow) = (blocklist.clone(), allowlist.clone());
+                    let lists = Arc::new(ManagedLists::new(file, refresh, block, allow));
+                    self.services.push(lists.clone());
+                    ensure!(
+                        self.managed_lists.replace(lists).is_none(),
+                        "only one group can have a lists-file"
+                    );
                 }
                 let options = BlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
@@ -1071,7 +1093,7 @@ impl Builder {
                     on_allowed: self.optional(allowlist_resolver)?,
                     error: extended_error(edns0_ede)?,
                 };
-                self.blocklist(id, &resolvers, sources, blocklist_refresh, options)?
+                self.blocklist(id, &resolvers, blocklist, options)?
             }
             Group::OldBlocklist {
                 resolvers,
@@ -1092,7 +1114,9 @@ impl Builder {
                 let source = source.into_iter().collect();
                 let sources = name_sources(id, blocklist, Some(format), source, false)?;
                 let options = BlocklistOptions::default();
-                self.blocklist(id, &resolvers, sources, refresh, options)?
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists = self.lists(id, sources, refresh);
+                self.blocklist(id, &resolvers, lists, options)?
             }
             Group::ResponseBlocklistIp {
                 resolvers,
@@ -1113,7 +1137,8 @@ impl Builder {
                     blocklist_source,
                     location_db,
                 )?;
-                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh)?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh);
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
                     filter,
@@ -1143,7 +1168,8 @@ impl Builder {
                     sources.iter().all(|source| source.format != Format::Mac),
                     "answers have no hardware addresses to look for"
                 );
-                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh);
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
                     filter: false,
@@ -1174,11 +1200,12 @@ impl Builder {
                     blocklist_source,
                     location_db,
                 )?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
                 Arc::new(ClientBlocklist::new(
                     id,
                     self.resolver(&resolvers.0)?,
                     self.optional(blocklist_resolver)?,
-                    self.lists(id, sources, blocklist_refresh)?,
+                    self.lists(id, sources, blocklist_refresh),
                     use_ecs,
                     &self.metrics,
                 ))
@@ -1501,23 +1528,20 @@ impl Builder {
         id: &str,
         sources: Vec<Source<T::Format>>,
         refresh: u64,
-    ) -> anyhow::Result<Arc<Lists<T>>> {
-        ensure!(!sources.is_empty(), "there is no blocklist");
+    ) -> Arc<Lists<T>> {
         let refresh = (refresh > 0).then(|| Duration::from_secs(refresh));
         let lists = Arc::new(Lists::new(id, sources, refresh));
         self.services.push(lists.clone());
-        Ok(lists)
+        lists
     }
 
     fn blocklist(
         &mut self,
         id: &str,
         next: &Next,
-        sources: Vec<Source<Format>>,
-        refresh: u64,
+        lists: Arc<NameLists>,
         options: BlocklistOptions,
     ) -> anyhow::Result<Arc<dyn Resolver>> {
-        let lists = self.lists(id, sources, refresh)?;
         let next = self.resolver(&next.0)?;
         Ok(Arc::new(Blocklist::new(
             id,
@@ -2344,6 +2368,10 @@ mod tests {
             let error = error(&text);
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let lists = "type = 'blocklist-v2'\nresolvers = ['c']\nlists-file = '/data/lists.json'";
+        let both = format!("[groups.b]\n{lists}\n[groups.d]\n{lists}");
+        let end = "[groups.c]\ntype = 'static-responder'";
+        assert!(error(&format!("{LISTENER}\n{both}\n{end}")).contains("only one group"));
         let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";
         assert!(error(&format!("{LISTENER}\n{twice}")).contains("more than once"));
     }

@@ -99,9 +99,18 @@ server-key = "/certs/privkey.pem"
 
 [groups.active]
 type = "tenant-rate-limiter"
-resolvers = ["cache"]
+resolvers = ["lists"]
 requests = 1000
 window = 60
+
+# For everyone. The API above can add blocklists and allowlists from the web, and
+# switch them on and off. They are kept in this file. Without any, nothing is
+# blocked. This has to be before the cache, so that changes apply at once.
+[groups.lists]
+type = "blocklist-v2"
+resolvers = ["cache"]
+lists-file = "/data/lists.json"
+blocklist-refresh = 86400
 
 # Those who haven't paid stay online, but without Bangladeshi names.
 [groups.expired]

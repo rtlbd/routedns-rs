@@ -107,7 +107,6 @@ impl Resolver for Blocklist {
         if let Some(resolver) = on_match {
             return resolver.resolve(query, client).await;
         }
-        let list = list.to_owned();
         let error = self.options.error.as_ref();
         let found = Found { list, rule };
         Ok(blocked(query, ResponseCode::NXDomain, error, Some(&found)))
@@ -193,10 +192,7 @@ impl ResponseLists {
             }
         }
         .unzip();
-        Some(list.zip(rule).map(|(list, rule)| Found {
-            list: list.to_owned(),
-            rule,
-        }))
+        Some(list.zip(rule).map(|(list, rule)| Found { list, rule }))
     }
 }
 

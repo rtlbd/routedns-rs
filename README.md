@@ -285,6 +285,11 @@ metrics.
 | `GET bans` | Banned addresses |
 | `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
 | `DELETE bans/<ip>` | Ends a ban |
+| `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
+| `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
+| `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
+| `POST lists/<id>/refresh` | Loads the list now |
+| `DELETE lists/<id>` | Removes the list |
 
 ```sh
 curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
@@ -297,6 +302,16 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
   make at the same time could get lost.
 - `expires_in` of a device are the seconds until its place is free. It is `null`
   while the device is connected.
+- Lists are for the group of type `blocklist-v2` with a `lists-file`, such as
+  `/data/lists.json`, where they are kept. Copies are in `/data/lists.copies`, so
+  a restart doesn't need the web. Only one group can have it, and it has to be
+  before the cache for changes to apply at once.
+- A list is only added if it can be loaded, with status 502 and the reason if
+  not. It is loaded again after `blocklist-refresh` seconds, or after a day
+  without it. If that fails, the previous one stays, and it is tried again after
+  5 minutes. The source has to be `https://`, except on the same machine.
+- With the format `domain`, a name also stands for all below it. Lists in the
+  configuration are shown with the `id` `null` and can't be changed.
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.
