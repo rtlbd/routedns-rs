@@ -7,9 +7,10 @@ Proprietary: see [LICENSE](LICENSE).
 
 ## Status
 
-Phase 4. It has everything that the production pipeline needs, the other common
-listeners, and the groups of RouteDNS except Lua. The image is tested behind HAProxy and with Valkey, but it
-hasn't run with the real upstream servers yet. Try it on staging first.
+Phase 6. It has everything that the production pipeline needs, and the other
+listeners and groups of RouteDNS. The image is tested behind HAProxy and with
+Valkey, but it hasn't run with the real upstream servers yet. Try it on staging
+first.
 
 | Phase | Content | State |
 |---|---|---|
@@ -21,7 +22,7 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
 | | Bans, connection limits and device lock without HAProxy | done |
 | 5 | Blocklists: all formats of RouteDNS, `adblock`, copies on disk, locations | done |
-| 6 | ODoH, DTLS, Lua | next |
+| 6 | ODoH, DTLS, Lua | done |
 
 ## Usage
 
@@ -33,9 +34,9 @@ cargo run --bin routedns-rs -- examples/static.toml           # refuses everythi
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
 needs the environment variable `VALKEY_PASSWORD`.
 [examples/listeners.toml](examples/listeners.toml) has every other kind of
-listener and client except
-[ODoH](examples/odoh.toml), and [examples/groups.toml](examples/groups.toml) every
-other group. `RUST_LOG=debug` shows why connections are closed.
+listener and client except [ODoH](examples/odoh.toml), and
+[examples/groups.toml](examples/groups.toml) every other group except
+[Lua](examples/lua.toml). `RUST_LOG=debug` shows why connections are closed.
 
 A listener on the internet needs `[connection-limits]`, or a proxy in front:
 without either, the number of connections isn't limited. See
@@ -234,6 +235,25 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 - `edns0-ede` also works in `response-blocklist-name`. A client only gets it if
   its query had EDNS.
 
+### DTLS
+
+DTLS works in both directions with RouteDNS, also with client certificates. See
+[examples/listeners.toml](examples/listeners.toml). The differences:
+
+- The key of a certificate has to be one for ECDSA with P-256, or for Ed25519.
+  RSA doesn't work, and is an error at the start.
+- An answer is as long as the client allows, up to 8000 bytes. A longer one is
+  sent without records and marked as truncated. A client asks for 8000 bytes,
+  unless `edns0-udp-size` says otherwise. It has no other way to get the rest of
+  a truncated answer.
+- Answers above about 1400 bytes need several IP packets. If a firewall on the
+  way drops those, set `edns0-udp-size = 1232`.
+- If the server was restarted, a client notices after one lost query.
+- There are no tenants: the server name isn't known, so `tenant-from-sni`
+  doesn't exist, and HAProxy doesn't forward DTLS.
+- On a machine with several addresses, listen on the one that clients use
+  instead of `0.0.0.0`. Otherwise answers may come from another address.
+
 ### Oblivious DNS
 
 ODoH works in both directions with RouteDNS, and the same `key-seed` results in
@@ -310,7 +330,8 @@ the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
 | `crates/groups` | Rate limits, lists, router, choice of resolvers, modifiers, static answers, logs |
 | `crates/lua` | The `lua` group: runs scripts, DNS messages in Lua |
 | `crates/cache` | Memory and Valkey cache, cache file, shared queries, prefetch |
-| `crates/upstream` | Clients for DNS over UDP, TCP, TLS, HTTPS and QUIC |
+| `crates/dtls` | DNS messages over DTLS, for the server and the client |
+| `crates/upstream` | Clients for DNS over UDP, TCP, TLS, DTLS, HTTPS and QUIC, and for ODoH |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `deploy` | Compose file for routedns-core, image test |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |

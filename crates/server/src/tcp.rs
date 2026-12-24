@@ -41,10 +41,7 @@ pub(crate) async fn connection(
     };
     stream.set_nodelay(true)?;
     let (read, write) = stream.into_split();
-    let mut input = Input {
-        read,
-        buf: Vec::new(),
-    };
+    let mut input = Input::new(read);
     let mut client = listener.client(peer.ip());
     let handshake = listener.limits.handshake;
     if *proxy_protocol {
@@ -89,17 +86,14 @@ pub(crate) async fn connection(
                 return Http::connection(listener, stream, client, shutdown).await;
             }
             let (read, write) = split(stream);
-            let input = Input {
-                read,
-                buf: Vec::new(),
-            };
+            let input = Input::new(read);
             queries(listener, input, write, client, Channel::Encrypted, shutdown).await
         }
     }
 }
 
 /// Answers length-prefixed queries, concurrently and as they finish.
-async fn queries(
+pub(crate) async fn queries(
     listener: &Arc<Listener>,
     mut input: Input<impl AsyncRead + Unpin>,
     mut write: impl AsyncWrite + Unpin,
@@ -108,10 +102,14 @@ async fn queries(
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let limits = &listener.limits;
+    let idle = match channel {
+        Channel::Dtls => limits.session_idle,
+        _ => limits.idle,
+    };
     let client = Arc::new(client);
     let mut queries = JoinSet::new();
     let (responses, mut outbox) = mpsc::channel::<Vec<u8>>(limits.concurrent_queries);
-    let mut deadline = Instant::now() + limits.idle;
+    let mut deadline = Instant::now() + idle;
     // `None` once no more queries are read; the rest is still answered.
     let mut responses = Some(responses);
     loop {
@@ -132,13 +130,13 @@ async fn queries(
                     Err(error) => error!(listener = %listener.id, %error, "query task failed"),
                 }
                 if queries.is_empty() {
-                    deadline = Instant::now() + limits.idle;
+                    deadline = Instant::now() + idle;
                 }
             }
             query = timeout_at(deadline, input.message()), if responses.is_some() && reading => {
                 match query {
                     Ok(Ok(Some(query))) => {
-                        deadline = Instant::now() + limits.idle;
+                        deadline = Instant::now() + idle;
                         let listener = listener.clone();
                         let client = client.clone();
                         let responses = responses.clone().expect("checked above");
@@ -162,7 +160,7 @@ async fn queries(
                     Ok(Err(error)) => return Err(error),
                     // Not idle while the client waits for us.
                     Err(_) if !queries.is_empty() => {
-                        deadline = Instant::now() + limits.idle;
+                        deadline = Instant::now() + idle;
                     }
                     Err(_) => responses = None,
                 }
@@ -189,12 +187,17 @@ fn tenant(header: &proxy::Header) -> io::Result<Option<TenantId>> {
 }
 
 /// Buffered input. Its methods can be cancelled without losing data.
-struct Input<R> {
+pub(crate) struct Input<R> {
     read: R,
     buf: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> Input<R> {
+    pub(crate) fn new(read: R) -> Self {
+        let buf = Vec::new();
+        Self { read, buf }
+    }
+
     async fn proxy_header(&mut self) -> io::Result<proxy::Header> {
         loop {
             if let Some((header, len)) = proxy::parse(&self.buf).map_err(io::Error::other)? {

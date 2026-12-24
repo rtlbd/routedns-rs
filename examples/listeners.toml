@@ -22,6 +22,14 @@ resolver = "upstream"
 server-crt = "/etc/routedns-rs/server.crt"
 server-key = "/etc/routedns-rs/server.key"
 
+# The key has to be one for ECDSA with P-256, or for Ed25519.
+[listeners.dtls]
+address = "127.0.0.1:8854"
+protocol = "dtls"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+
 [listeners.doq]
 address = "127.0.0.1:8853"
 protocol = "doq"
@@ -59,7 +67,7 @@ resolver = "upstream"
 
 [groups.upstream]
 type = "fail-back"
-resolvers = ["google-doh", "google-doh3", "google-udp"]
+resolvers = ["google-doh", "google-doh3", "google-udp", "own-dtls"]
 
 [resolvers.google-doh]
 address = "https://dns.google/dns-query{?dns}"
@@ -78,3 +86,9 @@ bootstrap-address = "8.8.4.4"
 address = "8.8.8.8:53"
 protocol = "udp"
 edns0-udp-size = 1232
+
+# Another RouteDNS, since public servers don't offer DTLS
+[resolvers.own-dtls]
+address = "dns.example:853"
+protocol = "dtls"
+bootstrap-address = "192.0.2.53"

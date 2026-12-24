@@ -25,6 +25,7 @@ bytes.workspace = true
 hickory-proto.workspace = true
 http.workspace = true
 rdns-core.workspace = true
+rdns-dtls.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio.workspace = true

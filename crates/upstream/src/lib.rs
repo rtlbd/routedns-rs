@@ -1,4 +1,4 @@
-//! Clients for upstream servers: DNS over UDP, TCP, TLS, HTTPS and QUIC, and
+//! Clients for upstream servers: DNS over UDP, TCP, TLS, DTLS, HTTPS and QUIC, and
 //! oblivious DNS over HTTPS.
 //!
 //! Except with UDP, queries to a server share a connection, which is opened when
@@ -18,11 +18,14 @@ use std::time::Duration;
 use anyhow::Context;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, BytesMut};
-use hickory_proto::op::{Message, MessageType};
+use hickory_proto::op::{Edns, Message, MessageType};
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{
     Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad, rcode_name, strip_padding,
 };
+pub use rdns_dtls::MAX_MESSAGE;
+use rdns_dtls::{Session, Settings};
+use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -49,8 +52,18 @@ pub struct Options {
     pub host: String,
     pub port: u16,
     pub timeout: Duration,
-    /// Use DNS over TLS.
-    pub tls: Option<Tls>,
+    pub transport: Transport,
+}
+
+pub enum Transport {
+    Tcp,
+    Tls(Tls),
+    Dtls {
+        settings: Settings,
+        /// The longest response to ask for, up to [`MAX_MESSAGE`]. A longer
+        /// one is truncated, and there is no other way to get it.
+        payload: u16,
+    },
 }
 
 pub struct Tls {
@@ -65,7 +78,33 @@ pub fn tls_config(
     ca: Option<&Path>,
     client: Option<(&Path, &Path)>,
 ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    let mut roots = rustls::RootCertStore::empty();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(trusted(ca)?);
+    let config = match client {
+        None => config.with_no_client_auth(),
+        Some(files) => {
+            let (certificates, key) = identity(files)?;
+            config.with_client_auth_cert(certificates, key)?
+        }
+    };
+    Ok(Arc::new(config))
+}
+
+/// The same for DTLS, for a server with this name.
+pub fn dtls_settings(
+    server_name: String,
+    ca: Option<&Path>,
+    client: Option<(&Path, &Path)>,
+) -> anyhow::Result<Settings> {
+    let identity = client.map(identity).transpose()?;
+    let identity = identity.as_ref().map(|(chain, key)| (chain.clone(), key));
+    Settings::client(server_name, trusted(ca)?, identity)
+}
+
+fn trusted(ca: Option<&Path>) -> anyhow::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
     if let Some(path) = ca {
         let read = || format!("reading certificates from {}", path.display());
         for cert in CertificateDer::pem_file_iter(path).with_context(read)? {
@@ -79,22 +118,18 @@ pub fn tls_config(
         roots.add_parsable_certificates(native.certs);
     }
     anyhow::ensure!(!roots.is_empty(), "no trusted certificates were found");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots);
-    let config = match client {
-        None => config.with_no_client_auth(),
-        Some((certificate, key)) => {
-            let read = |path: &Path| format!("reading {}", path.display());
-            let certificates = CertificateDer::pem_file_iter(certificate)
-                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                .with_context(|| read(certificate))?;
-            let key = PrivateKeyDer::from_pem_file(key).with_context(|| read(key))?;
-            config.with_client_auth_cert(certificates, key)?
-        }
-    };
-    Ok(Arc::new(config))
+    Ok(roots)
+}
+
+type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+fn identity((certificate, key): (&Path, &Path)) -> anyhow::Result<Identity> {
+    let read = |path: &Path| format!("reading {}", path.display());
+    let certificates = CertificateDer::pem_file_iter(certificate)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .with_context(|| read(certificate))?;
+    let key = PrivateKeyDer::from_pem_file(key).with_context(|| read(key))?;
+    Ok((certificates, key))
 }
 
 /// A resolver that forwards queries to one server.
@@ -210,10 +245,14 @@ impl Resolver for StreamClient {
     async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
         let fail = |error: String| ResolveError(format!("{}: {error}", self.id));
         let mut outgoing = query.clone();
-        if self.shared.options.tls.is_some() {
-            pad(&mut outgoing, PADDING_BLOCK);
-        } else {
-            strip_padding(&mut outgoing);
+        match self.shared.options.transport {
+            Transport::Tcp => strip_padding(&mut outgoing),
+            Transport::Tls(_) => pad(&mut outgoing, PADDING_BLOCK),
+            Transport::Dtls { payload, .. } => {
+                let edns = outgoing.edns.get_or_insert_with(Edns::new);
+                edns.set_max_payload(payload);
+                pad(&mut outgoing, PADDING_BLOCK);
+            }
         }
         let wire = outgoing.to_vec().map_err(|e| fail(e.to_string()))?;
 
@@ -235,9 +274,14 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 impl Shared {
     async fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let options = &self.options;
-        let stream = TcpStream::connect((options.host.as_str(), options.port)).await?;
+        let server = (options.host.as_str(), options.port);
+        if let Transport::Dtls { settings, .. } = &options.transport {
+            let session = Session::connect(udp::connect(server).await?, settings.clone()).await?;
+            return Ok(Box::new(session.into_stream().0));
+        }
+        let stream = TcpStream::connect(server).await?;
         stream.set_nodelay(true)?;
-        let Some(tls) = &options.tls else {
+        let Transport::Tls(tls) = &options.transport else {
             return Ok(Box::new(stream));
         };
         let stream = TlsConnector::from(tls.config.clone())
@@ -285,6 +329,12 @@ impl Shared {
         let mut input = BytesMut::new();
         let mut output = BytesMut::new();
         let mut unsent = false;
+        // Nothing tells that a server without a connection is gone, or has
+        // forgotten the connection.
+        let patience = match self.options.transport {
+            Transport::Dtls { .. } => self.options.timeout,
+            _ => IDLE_TIMEOUT,
+        };
         let mut deadline = Instant::now() + IDLE_TIMEOUT;
         loop {
             tokio::select! {
@@ -292,7 +342,7 @@ impl Shared {
                     // `None` when the client itself is gone.
                     let Some(request) = request else { return Ok(()) };
                     if pending.replies.is_empty() {
-                        deadline = Instant::now() + IDLE_TIMEOUT;
+                        deadline = Instant::now() + patience;
                     }
                     let mut wire = request.wire;
                     let id = pending.add(request.reply);
@@ -312,7 +362,6 @@ impl Shared {
                     if result? == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
-                    deadline = Instant::now() + IDLE_TIMEOUT;
                     while let Some(len) = input.first_chunk::<2>() {
                         let len = usize::from(u16::from_be_bytes(*len));
                         if input.len() < 2 + len {
@@ -331,6 +380,12 @@ impl Shared {
                             None => self.stats.errors.inc("unexpected_a"),
                         }
                     }
+                    deadline = Instant::now()
+                        + if pending.replies.is_empty() {
+                            IDLE_TIMEOUT
+                        } else {
+                            patience
+                        };
                 }
                 () = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
             }

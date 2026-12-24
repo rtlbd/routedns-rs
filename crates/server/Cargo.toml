@@ -30,6 +30,7 @@ quinn.workspace = true
 quinn-udp.workspace = true
 rdns-cache.workspace = true
 rdns-core.workspace = true
+rdns-dtls.workspace = true
 rdns-groups.workspace = true
 rdns-lua.workspace = true
 rdns-proxy-protocol.workspace = true

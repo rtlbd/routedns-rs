@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
+use rdns_dtls::Settings;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
@@ -46,6 +47,22 @@ impl TlsFiles {
         let mut config = config.with_single_cert(certificates, key)?;
         config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
         Ok(config)
+    }
+}
+
+impl TlsFiles {
+    pub(crate) fn load_dtls(&self) -> anyhow::Result<Settings> {
+        // Finds a key that doesn't belong to the certificate.
+        self.load(&[])?;
+        let key = PrivateKeyDer::from_pem_file(&self.key)?;
+        let roots = self.client_ca.as_ref().map(|path| {
+            let mut roots = RootCertStore::empty();
+            for certificate in certificates(path)? {
+                roots.add(certificate)?;
+            }
+            anyhow::Ok(roots)
+        });
+        Settings::server(certificates(&self.certificate)?, &key, roots.transpose()?)
     }
 }
 

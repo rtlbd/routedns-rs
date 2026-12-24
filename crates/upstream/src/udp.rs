@@ -40,7 +40,7 @@ impl UdpClient {
             host: options.host.clone(),
             port: options.port,
             timeout: options.timeout,
-            tls: None,
+            transport: crate::Transport::Tcp,
         };
         Self {
             stats: Stats::new(&id, metrics),
@@ -48,25 +48,6 @@ impl UdpClient {
             id,
             options,
         }
-    }
-
-    /// A socket of its own for each query: with its random port, a response is
-    /// hard to forge.
-    async fn connect(&self) -> io::Result<UdpSocket> {
-        let mut last_error = io::ErrorKind::NotFound.into();
-        let server = (self.options.host.as_str(), self.options.port);
-        for address in tokio::net::lookup_host(server).await? {
-            let local: SocketAddr = match address {
-                SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-                SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
-            let socket = UdpSocket::bind(local).await?;
-            match socket.connect(address).await {
-                Ok(()) => return Ok(socket),
-                Err(error) => last_error = error,
-            }
-        }
-        Err(last_error)
     }
 
     /// Receives until there is a response to `query`.
@@ -90,7 +71,9 @@ impl UdpClient {
         let id = rand::random();
         outgoing.metadata.id = id;
         let wire = outgoing.to_vec().map_err(io::Error::other)?;
-        let socket = self.connect().await?;
+        // With the random port of its own socket, a response is hard to forge.
+        let server = (self.options.host.as_str(), self.options.port);
+        let socket = connect(server).await?;
         for _ in 0..ATTEMPTS {
             socket.send(&wire).await?;
             self.stats.queries.inc();
@@ -101,6 +84,23 @@ impl UdpClient {
         }
         Err(io::ErrorKind::TimedOut.into())
     }
+}
+
+/// A new socket that only receives from this server.
+pub(crate) async fn connect(server: (&str, u16)) -> io::Result<UdpSocket> {
+    let mut last_error = io::ErrorKind::NotFound.into();
+    for address in tokio::net::lookup_host(server).await? {
+        let local: SocketAddr = match address {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let socket = UdpSocket::bind(local).await?;
+        match socket.connect(address).await {
+            Ok(()) => return Ok(socket),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 #[async_trait]

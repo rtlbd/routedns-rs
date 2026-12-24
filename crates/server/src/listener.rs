@@ -11,6 +11,7 @@ use hickory_proto::op::{Edns, Message, ResponseCode};
 use ipnet::IpNet;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{ClientInfo, Resolver, pad, rcode_name, reply, strip_padding};
+use rdns_dtls::MAX_MESSAGE;
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
@@ -21,6 +22,7 @@ use tracing::{debug, error, info, warn};
 use crate::bans::Bans;
 use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::device_lock::{DeviceLock, Held};
+use crate::dtls::DtlsServer;
 use crate::http::Http;
 use crate::quic::QuicServer;
 use crate::tenants::{Status, TenantAccess};
@@ -68,6 +70,7 @@ pub enum Transport {
         tls: TlsFiles,
         http: Option<Http>,
     },
+    Dtls(TlsFiles),
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +79,7 @@ pub struct Limits {
     pub handshake: Duration,
     /// Time allowed for the next complete query while none is being resolved.
     pub idle: Duration,
-    /// The same for HTTP and QUIC, where connections are costlier to open.
+    /// The same for HTTP, QUIC and DTLS, where connections are costlier to open.
     pub session_idle: Duration,
     /// Time allowed for writing one response.
     pub write: Duration,
@@ -130,6 +133,8 @@ pub(crate) enum Channel {
     Udp,
     Tcp,
     Encrypted,
+    /// Encrypted, but limited by the size of a packet.
+    Dtls,
 }
 
 /// A connection that counts for its tenant until this is dropped.
@@ -149,6 +154,7 @@ enum Socket {
     Udp(UdpServer),
     Tcp(TcpListener, Option<Arc<ServerConfig>>),
     Quic(QuicServer),
+    Dtls(DtlsServer),
 }
 
 impl Listener {
@@ -166,6 +172,10 @@ impl Listener {
             Transport::Quic { tls, http } => {
                 let server = QuicServer::bind(self.address, tls, http.is_some(), &self.limits);
                 Socket::Quic(server.context("QUIC")?)
+            }
+            Transport::Dtls(tls) => {
+                let settings = tls.load_dtls().context("DTLS")?;
+                Socket::Dtls(DtlsServer::bind(self.address, settings).await?)
             }
         };
         Ok(Bound {
@@ -346,7 +356,7 @@ fn finish(response: &mut Message, query: &Message, channel: Channel) {
         response.edns = None;
         return;
     };
-    if channel == Channel::Encrypted {
+    if matches!(channel, Channel::Encrypted | Channel::Dtls) {
         response.edns.get_or_insert_with(|| {
             let mut edns = Edns::new();
             edns.set_max_payload(MAX_UDP_RESPONSE);
@@ -354,7 +364,25 @@ fn finish(response: &mut Message, query: &Message, channel: Channel) {
             edns
         });
         pad(response, PADDING_BLOCK);
+        let limit = limit(query, channel);
+        if response.to_vec().is_ok_and(|wire| wire.len() > limit) {
+            pad(response, limit);
+        }
     }
+}
+
+/// How long a response may be.
+fn limit(query: &Message, channel: Channel) -> usize {
+    let largest = match channel {
+        Channel::Udp => MAX_UDP_RESPONSE,
+        Channel::Dtls => MAX_MESSAGE,
+        Channel::Tcp | Channel::Encrypted => return u16::MAX.into(),
+    };
+    let edns = query.edns.as_ref();
+    let limit = edns.map_or(MIN_UDP_RESPONSE, |edns| {
+        edns.max_payload().clamp(MIN_UDP_RESPONSE, largest)
+    });
+    limit.into()
 }
 
 fn encode(message: &Message, query: &Message, channel: Channel) -> Option<Vec<u8>> {
@@ -363,15 +391,10 @@ fn encode(message: &Message, query: &Message, channel: Channel) -> Option<Vec<u8
         wire.inspect_err(|error| error!(%error, "can't encode response"))
             .ok()
     };
-    let limit = match channel {
-        Channel::Udp => query.edns.as_ref().map_or(MIN_UDP_RESPONSE, |edns| {
-            edns.max_payload().clamp(MIN_UDP_RESPONSE, MAX_UDP_RESPONSE)
-        }),
-        Channel::Tcp | Channel::Encrypted => u16::MAX,
-    };
-    let fits = |wire: &Vec<u8>| wire.len() <= limit.into();
+    let limit = limit(query, channel);
+    let fits = |wire: &Vec<u8>| wire.len() <= limit;
     let wire = encode(message)?;
-    if fits(&wire) || channel != Channel::Udp {
+    if fits(&wire) || !matches!(channel, Channel::Udp | Channel::Dtls) {
         return Some(wire).filter(fits);
     }
     // The client has to ask again over TCP. Part of an answer is no use.
@@ -380,6 +403,9 @@ fn encode(message: &Message, query: &Message, channel: Channel) -> Option<Vec<u8
     short.authorities.clear();
     short.additionals.clear();
     short.metadata.truncation = true;
+    if channel == Channel::Dtls {
+        pad(&mut short, PADDING_BLOCK);
+    }
     encode(&short).filter(fits)
 }
 
@@ -389,6 +415,7 @@ impl Bound {
             Socket::Udp(server) => server.local_addr(),
             Socket::Tcp(socket, _) => socket.local_addr(),
             Socket::Quic(server) => server.local_addr(),
+            Socket::Dtls(server) => server.local_addr(),
         }
     }
 
@@ -402,6 +429,7 @@ impl Bound {
             Socket::Udp(server) => server.serve(listener, shutdown).await,
             Socket::Tcp(socket, tls) => accept_streams(listener, socket, tls, shutdown).await,
             Socket::Quic(server) => server.serve(listener, shutdown).await,
+            Socket::Dtls(server) => server.serve(listener, shutdown).await,
         }
     }
 }
@@ -409,7 +437,7 @@ impl Bound {
 impl Transport {
     pub(crate) fn http(&self) -> Option<&Http> {
         match self {
-            Self::Udp => None,
+            Self::Udp | Self::Dtls(_) => None,
             Self::Tcp { http, .. } | Self::Quic { http, .. } => http.as_ref(),
         }
     }
@@ -435,6 +463,7 @@ impl Transport {
             Self::Tcp { .. } => "tcp",
             Self::Quic { http: Some(_), .. } => "doh over quic",
             Self::Quic { .. } => "doq",
+            Self::Dtls(_) => "dtls",
         }
     }
 }
@@ -573,6 +602,27 @@ mod tests {
         }
         let (_, message) = respond(&query(None), 1000, Channel::Tcp);
         assert_eq!(message.answers.len(), 1000);
+    }
+
+    #[test]
+    fn dtls_responses_are_limited_and_padded() {
+        for (payload, records, expected) in [
+            (None, 1, 43),
+            (Some(512), 20, 468),
+            (Some(512), 28, 512),
+            (Some(1000), 40, 936),
+            (Some(1000), 58, 1000),
+            (Some(9000), 300, 6552),
+            (Some(9000), 352, 7956),
+        ] {
+            let (len, message) = respond(&query(payload), records, Channel::Dtls);
+            assert_eq!((len, message.answers.len()), (expected, records));
+        }
+        for (payload, records) in [(None, 31), (Some(1000), 62), (Some(9000), 500)] {
+            let (len, message) = respond(&query(payload), records, Channel::Dtls);
+            assert!(message.metadata.truncation && message.answers.is_empty());
+            assert_eq!(len, if payload.is_some() { 468 } else { 27 });
+        }
     }
 
     #[test]

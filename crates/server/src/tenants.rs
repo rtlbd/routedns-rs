@@ -177,7 +177,10 @@ mod tests {
             ("old", Status::Inactive),
             ("bad", Status::Suspended),
         ];
-        assert_eq!(known, expected.map(|(k, v)| (k.to_owned(), v)).into());
+        assert_eq!(
+            known,
+            HashMap::from(expected.map(|(k, v)| (k.to_owned(), v)))
+        );
     }
 
     #[tokio::test]

@@ -27,8 +27,8 @@ use rdns_groups::{
 };
 use rdns_lua::{Script, ScriptOptions};
 use rdns_upstream::{
-    HttpMethod, HttpsClient, HttpsOptions, OdohClient, OdohForwarder, OdohOptions, QuicClient,
-    QuicOptions, StreamClient, Tls, UdpClient, UdpOptions,
+    HttpMethod, HttpsClient, HttpsOptions, MAX_MESSAGE, OdohClient, OdohForwarder, OdohOptions,
+    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, dtls_settings,
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
@@ -156,7 +156,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     let connects_directly = |transport: &Transport| match transport {
         Transport::Udp => false,
         Transport::Tcp { proxy_protocol, .. } => !proxy_protocol,
-        Transport::Quic { .. } => true,
+        Transport::Quic { .. } | Transport::Dtls(_) => true,
     };
     ensure!(
         builder.connections.is_none()
@@ -223,6 +223,18 @@ fn add_listener(
                 tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: None,
             };
+            (address.with_default(853), resolver, allowed_net, transport)
+        }
+        config::Listener::Dtls {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+        } => {
+            let transport = Transport::Dtls(tls_files(server_crt, server_key, mutual_tls, ca)?);
             (address.with_default(853), resolver, allowed_net, transport)
         }
         config::Listener::Doq {
@@ -503,32 +515,36 @@ impl Builder {
     }
 
     fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
-        use UpstreamProtocol::{Doh, Doq, Dot, Odoh, Tcp, Udp};
+        use UpstreamProtocol::{Doh, Doq, Dot, Dtls, Odoh, Tcp, Udp};
         let protocol = upstream.protocol;
         // Options that would be ignored are most likely mistakes.
         for (option, is_set, protocols) in [
             (
                 "server-name",
                 upstream.server_name.is_some(),
-                &[Dot, Doq][..],
+                &[Dot, Dtls, Doq][..],
             ),
-            ("ca", upstream.ca.is_some(), &[Dot, Doh, Odoh, Doq]),
+            ("ca", upstream.ca.is_some(), &[Dot, Dtls, Doh, Odoh, Doq]),
             (
                 "client-crt",
                 upstream.client_crt.is_some(),
-                &[Dot, Doh, Odoh, Doq],
+                &[Dot, Dtls, Doh, Odoh, Doq],
             ),
             (
                 "client-key",
                 upstream.client_key.is_some(),
-                &[Dot, Doh, Odoh, Doq],
+                &[Dot, Dtls, Doh, Odoh, Doq],
             ),
             ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
             ("transport", upstream.transport.is_some(), &[Doh, Odoh]),
             ("doh", upstream.doh.is_some(), &[Doh, Odoh]),
             ("target", upstream.target.is_some(), &[Odoh]),
             ("target-config", upstream.target_config.is_some(), &[Odoh]),
-            ("edns0-udp-size", upstream.edns0_udp_size.is_some(), &[Udp]),
+            (
+                "edns0-udp-size",
+                upstream.edns0_udp_size.is_some(),
+                &[Udp, Dtls],
+            ),
         ] {
             ensure!(
                 !is_set || protocols.contains(&protocol),
@@ -544,14 +560,14 @@ impl Builder {
             Some(seconds) => Duration::from_secs(seconds),
             None => DEFAULT_QUERY_TIMEOUT,
         };
-        let tls = if matches!(protocol, Udp | Tcp) {
+        let client = match (&upstream.client_crt, &upstream.client_key) {
+            (Some(certificate), Some(key)) => Some((certificate.as_path(), key.as_path())),
+            (None, None) => None,
+            _ => bail!("client-crt and client-key only work together"),
+        };
+        let tls = if matches!(protocol, Udp | Tcp | Dtls) {
             None
         } else {
-            let client = match (&upstream.client_crt, &upstream.client_key) {
-                (Some(certificate), Some(key)) => Some((certificate.as_path(), key.as_path())),
-                (None, None) => None,
-                _ => bail!("client-crt and client-key only work together"),
-            };
             Some(self.tls(upstream.ca.as_deref(), client)?)
         };
         let bootstrap = upstream.bootstrap_address;
@@ -597,7 +613,11 @@ impl Builder {
             return Ok(Arc::new(OdohClient::new(id, options, &self.metrics)?));
         }
 
-        let default_port = if tls.is_some() { 853 } else { 53 };
+        let default_port = if matches!(protocol, Udp | Tcp) {
+            53
+        } else {
+            853
+        };
         let (name, port) = split_address(&upstream.address, default_port)?;
         let host = bootstrap.map_or_else(|| name.clone(), |ip| ip.to_string());
         let Some(config) = tls else {
@@ -610,11 +630,23 @@ impl Builder {
                 };
                 return Ok(Arc::new(UdpClient::new(id, options, &self.metrics)));
             }
+            let transport = if protocol == Dtls {
+                let name = upstream.server_name.unwrap_or(name);
+                let settings = dtls_settings(name, upstream.ca.as_deref(), client)?;
+                let payload = upstream.edns0_udp_size.unwrap_or(MAX_MESSAGE);
+                ensure!(
+                    payload <= MAX_MESSAGE,
+                    "edns0-udp-size must not be above {MAX_MESSAGE} with DTLS"
+                );
+                rdns_upstream::Transport::Dtls { settings, payload }
+            } else {
+                rdns_upstream::Transport::Tcp
+            };
             let options = rdns_upstream::Options {
                 host,
                 port,
                 timeout,
-                tls: None,
+                transport,
             };
             return Ok(Arc::new(StreamClient::new(id, options, &self.metrics)));
         };
@@ -636,7 +668,7 @@ impl Builder {
             host,
             port,
             timeout,
-            tls: Some(Tls {
+            transport: rdns_upstream::Transport::Tls(Tls {
                 server_name,
                 config,
             }),
@@ -1513,7 +1545,7 @@ mod tests {
     fn listeners_example_is_valid() {
         let text = include_str!("../../../examples/listeners.toml");
         let pipeline = build(Config::parse(text).unwrap()).unwrap();
-        assert_eq!(pipeline.listeners.len(), 7);
+        assert_eq!(pipeline.listeners.len(), 8);
     }
 
     #[test]
@@ -1712,7 +1744,8 @@ mod tests {
             ("2001:db8::1", "[2001:db8::1]:53"),
         ] {
             let address = parse(text).unwrap().with_default(53);
-            assert_eq!(address, expected.parse().unwrap(), "{text}");
+            let expected: std::net::SocketAddr = expected.parse().unwrap();
+            assert_eq!(address, expected, "{text}");
         }
         let every = parse(":54").unwrap().with_default(53);
         assert!(every.ip().is_unspecified());
@@ -1741,6 +1774,7 @@ mod tests {
                 "mutual-tls",
             ),
             (format!("protocol = 'doq'\nca = 'ca'\n{TLS}"), "mutual-tls"),
+            (format!("protocol = 'dtls'\nca = 'ca'\n{TLS}"), "mutual-tls"),
             (
                 format!("protocol = 'odoh'\nkey-seed = 'xy'\n{TLS}"),
                 "hexadecimal",
@@ -1770,6 +1804,9 @@ mod tests {
             ("protocol = 'tcp'\nedns0-udp-size = 1", "edns0-udp-size"),
             ("protocol = 'dot'\ndoh = {}", "doh"),
             ("protocol = 'dot'\nclient-crt = 'c'", "client-key"),
+            ("protocol = 'dtls'\nca = '/missing'", "/missing"),
+            ("protocol = 'dtls'\nedns0-udp-size = 9000", "8000"),
+            ("protocol = 'dtls'\nenable-0rtt = true", "enable-0rtt"),
             ("protocol = 'doh'\nenable-0rtt = true", "enable-0rtt"),
             ("protocol = 'doh'", "invalid URL"),
             ("protocol = 'doh'\ntarget = 'a'", "target"),

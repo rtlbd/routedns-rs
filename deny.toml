@@ -10,6 +10,13 @@ unused-allowed-license = "allow"
 [licenses.private]
 ignore = true
 
+[advisories]
+ignore = [
+  # dtls needs this version through x25519-dalek. It is only affected when built
+  # with a nightly compiler, and even then not in what X25519 uses.
+  { id = "RUSTSEC-2026-0620", reason = "built with stable Rust, only for X25519" },
+]
+
 [bans]
 wildcards = "deny"
 allow-wildcard-paths = true

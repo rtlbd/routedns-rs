@@ -192,6 +192,17 @@ pub enum Listener {
         #[serde(default)]
         frontend: Frontend,
     },
+    Dtls {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+    },
     Doq {
         address: ListenAddress,
         resolver: String,
@@ -366,6 +377,7 @@ pub enum UpstreamProtocol {
     Udp,
     Tcp,
     Dot,
+    Dtls,
     Doh,
     Odoh,
     Doq,

@@ -16,7 +16,7 @@ use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, Service, reply};
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use rdns_upstream::{
     HttpMethod, HttpsClient, HttpsOptions, ODOH_MEDIA_TYPE, OdohClient, OdohForwarder, OdohOptions,
-    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, tls_config,
+    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, dtls_settings, tls_config,
 };
 use reqwest::StatusCode;
 use routedns_rs::admin::{AdminListener, DeviceReset};
@@ -65,7 +65,8 @@ impl Files {
             if name == "dns.test" {
                 names.push("localhost".into());
             }
-            let key = KeyPair::generate().unwrap();
+            // DTLS can't use every kind.
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let leaf = CertificateParams::new(names).unwrap();
             let leaf = leaf.signed_by(&key, &issuer).unwrap();
             std::fs::write(files.path(&format!("{name}.pem")), leaf.pem()).unwrap();
@@ -165,19 +166,7 @@ async fn start_with(
 ) -> Server {
     let probe = Arc::new(Probe::default());
     let metrics = Metrics::default();
-    let mut listener = Listener {
-        id: "test".into(),
-        address: address.parse().unwrap(),
-        resolver: probe.clone(),
-        allowed_net: vec![],
-        tenants: None,
-        bans: None,
-        connections: None,
-        device_lock: None,
-        limits: Limits::default(),
-        metrics: ListenerMetrics::new("test", &metrics),
-        transport: transport(&metrics),
-    };
+    let mut listener = listener(address, probe.clone(), &metrics, transport(&metrics));
     edit(&mut listener);
     let listener = listener.bind().await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -188,6 +177,27 @@ async fn start_with(
         metrics,
         task: tokio::spawn(listener.serve(shutdown.clone())),
         shutdown,
+    }
+}
+
+fn listener(
+    address: &str,
+    resolver: Arc<dyn Resolver>,
+    metrics: &Metrics,
+    transport: Transport,
+) -> Listener {
+    Listener {
+        id: "test".into(),
+        address: address.parse().unwrap(),
+        resolver,
+        allowed_net: vec![],
+        tenants: None,
+        bans: None,
+        connections: None,
+        device_lock: None,
+        limits: Limits::default(),
+        metrics: ListenerMetrics::new("test", metrics),
+        transport,
     }
 }
 
@@ -260,7 +270,7 @@ impl Protocol {
                 Box::new(UdpClient::new("up", options, &metrics))
             }
             Self::Dot => {
-                let tls = Some(Tls {
+                let transport = rdns_upstream::Transport::Tls(Tls {
                     server_name: ServerName::try_from(name.to_owned()).unwrap(),
                     config: tls,
                 });
@@ -268,7 +278,7 @@ impl Protocol {
                     host,
                     port,
                     timeout,
-                    tls,
+                    transport,
                 };
                 Box::new(StreamClient::new("up", options, &metrics))
             }
@@ -1165,4 +1175,145 @@ async fn odoh_rejects_other_requests() {
     let errors = proxy.metrics.map("listener.test.error");
     assert_eq!(errors.get("target404"), 1);
     assert_eq!(errors.get("target"), 1);
+}
+
+// DTLS isn't one of the protocols above, since it doesn't use rustls. It has
+// no server name either.
+
+async fn dtls_server(files: &Files, client_ca: bool, edit: impl FnOnce(&mut Listener)) -> Server {
+    let transport = |_: &Metrics| Transport::Dtls(files.server(client_ca));
+    start_with(ANY, transport, edit).await
+}
+
+fn dtls_client(files: &Files, server: &Server, name: &str, identity: bool) -> Box<dyn Resolver> {
+    let identity = identity.then(|| (files.path("client.test.pem"), files.path("client.test.key")));
+    let identity = identity.as_ref().map(|(a, b)| (a.as_path(), b.as_path()));
+    let settings = dtls_settings(name.into(), Some(&files.path("ca.pem")), identity).unwrap();
+    let options = rdns_upstream::Options {
+        host: server.address.ip().to_string(),
+        port: server.address.port(),
+        timeout: TIMEOUT,
+        transport: rdns_upstream::Transport::Dtls {
+            settings,
+            payload: rdns_upstream::MAX_MESSAGE,
+        },
+    };
+    Box::new(StreamClient::new("up", options, &Metrics::default()))
+}
+
+#[tokio::test]
+async fn dtls_answers() {
+    let files = Files::new();
+    let server = dtls_server(&files, false, |_| {}).await;
+    let client = dtls_client(&files, &server, "dns.test", false);
+    // Something else that arrives doesn't matter.
+    let other = UdpSocket::bind(ANY).await.unwrap();
+    for packet in [&b""[..], b"\x16", &[22; 60], &[0; 9000]] {
+        other.send_to(packet, server.address).await.unwrap();
+    }
+    let (a, b) = tokio::join!(ask(&*client, "a."), ask(&*client, "b."));
+    assert_eq!((a.unwrap().answers.len(), b.unwrap().answers.len()), (1, 1));
+    let long = ask(&*client, "long.").await.unwrap();
+    assert_eq!(long.answers.len(), 200);
+    let started = Instant::now();
+    assert!(ask(&*client, "drop.").await.is_err());
+    assert!(started.elapsed() < TIMEOUT / 2, "has to wait");
+    ask(&*client, "a.").await.unwrap();
+    {
+        let clients = server.probe.clients.lock().unwrap();
+        assert_eq!(clients[0].source_ip, server.address.ip());
+        assert_eq!(clients[0].server_name, None);
+    }
+    let wrong = dtls_client(&files, &server, "other.test", false);
+    assert!(ask(&*wrong, "a.").await.is_err());
+
+    let (answer, ()) = tokio::join!(ask(&*client, "slow."), async {
+        sleep(Duration::from_millis(100)).await;
+        server.shutdown.cancel();
+    });
+    assert_eq!(answer.unwrap().answers.len(), 1);
+    let stopped = timeout(Duration::from_secs(1), server.task).await;
+    stopped.expect("still runs").unwrap();
+}
+
+#[tokio::test]
+async fn dtls_can_require_client_certificates() {
+    let files = Files::new();
+    let server = dtls_server(&files, true, |_| {}).await;
+    let with = dtls_client(&files, &server, "dns.test", true);
+    ask(&*with, "a.").await.unwrap();
+    let without = dtls_client(&files, &server, "dns.test", false);
+    assert!(ask(&*without, "a.").await.is_err());
+    // One that another authority has signed
+    let others = Files::new();
+    std::fs::copy(files.path("ca.pem"), others.path("ca.pem")).unwrap();
+    let stranger = dtls_client(&others, &server, "dns.test", true);
+    assert!(ask(&*stranger, "a.").await.is_err());
+    assert_eq!(server.probe.clients.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dtls_has_limits_and_bans() {
+    let files = Files::new();
+    for (limits, reason) in [
+        (connection_limits(100, 4, 100), "address-connections"),
+        (connection_limits(4, 100, 100), "connections"),
+    ] {
+        let server = dtls_server(&files, false, |l| l.connections = Some(limits)).await;
+        let client = || dtls_client(&files, &server, "dns.test", false);
+        expect_limit(&server, client, 4, reason, "DTLS").await;
+    }
+    let net = vec!["192.0.2.0/24".parse().unwrap()];
+    let server = dtls_server(&files, false, |l| l.allowed_net = net).await;
+    let client = dtls_client(&files, &server, "dns.test", false);
+    assert!(ask(&*client, "a.").await.is_err());
+    assert_eq!(server.metrics.counter("listener.test.drop").get(), 1);
+
+    let file = files.path("bans.json");
+    std::fs::write(&file, r#"{"version": 1, "bans": []}"#).unwrap();
+    let bans = Arc::new(Bans::new(file.clone(), Duration::from_millis(20)));
+    bans.clone().start().await.unwrap();
+    let server = dtls_server(&files, false, |l| l.bans = Some(bans)).await;
+    let connected = dtls_client(&files, &server, "dns.test", false);
+    ask(&*connected, "a.").await.unwrap();
+    std::fs::write(&file, r#"{"version": 1, "bans": [{"ip": "127.0.0.1"}]}"#).unwrap();
+    let started = Instant::now();
+    while ask(&*connected, "a.").await.is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(5)).await;
+    }
+    server.probe.clients.lock().unwrap().clear();
+    let client = dtls_client(&files, &server, "dns.test", false);
+    assert!(ask(&*client, "a.").await.is_err());
+    assert!(server.probe.clients.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dtls_says_which_keys_it_can_use() {
+    use rcgen::{CertificateParams, KeyPair};
+    for (algorithm, works) in [
+        (&rcgen::PKCS_ECDSA_P256_SHA256, true),
+        (&rcgen::PKCS_ED25519, true),
+        (&rcgen::PKCS_ECDSA_P384_SHA384, false),
+        (&rcgen::PKCS_RSA_SHA256, false),
+    ] {
+        let files = Files::new();
+        let key = KeyPair::generate_for(algorithm).unwrap();
+        let certificate = CertificateParams::new(vec!["dns.test".into()]).unwrap();
+        let certificate = certificate.self_signed(&key).unwrap().pem();
+        std::fs::write(files.path("dns.test.pem"), &certificate).unwrap();
+        std::fs::write(files.path("ca.pem"), &certificate).unwrap();
+        std::fs::write(files.path("dns.test.key"), key.serialize_pem()).unwrap();
+        let transport = Transport::Dtls(files.server(false));
+        let (probe, metrics) = (Arc::new(Probe::default()), Metrics::default());
+        match listener(ANY, probe, &metrics, transport).bind().await {
+            Ok(_) => assert!(works, "{algorithm:?}"),
+            Err(error) => {
+                assert!(
+                    !works && format!("{error:#}").contains("RSA doesn't work"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
 }

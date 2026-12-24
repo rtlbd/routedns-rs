@@ -80,7 +80,7 @@ async fn start(tls: Option<(TlsAcceptor, Tls)>) -> Server {
         host: "127.0.0.1".into(),
         port,
         timeout: Duration::from_millis(300),
-        tls,
+        transport: tls.map_or(Transport::Tcp, Transport::Tls),
     };
     Server {
         client: Arc::new(StreamClient::new("up", options, &metrics)),
@@ -164,7 +164,7 @@ async fn reports_failures() {
         host: "127.0.0.1".into(),
         port,
         timeout: Duration::from_secs(5),
-        tls: None,
+        transport: Transport::Tcp,
     };
     let client = StreamClient::new("down", options, &server.metrics);
     let error = ask(&client, 1, "a.").await.unwrap_err();

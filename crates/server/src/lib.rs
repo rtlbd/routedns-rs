@@ -3,6 +3,7 @@ pub mod bans;
 pub mod config;
 pub mod connections;
 pub mod device_lock;
+mod dtls;
 pub mod http;
 pub mod listener;
 pub mod odoh;
