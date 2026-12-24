@@ -334,7 +334,19 @@ pub enum Listener {
         allowed_net: Vec<IpNet>,
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
+        /// Lets the admin panel see and change things.
+        api: Option<AdminApi>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AdminApi {
+    /// Clients send it as `X-API-Key`. It can be `${NAME}`, for a variable in
+    /// the environment.
+    pub key: String,
+    /// Another key, with which nothing can be changed.
+    pub read_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

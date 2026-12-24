@@ -4,6 +4,7 @@ pub mod bans;
 pub mod certificate;
 pub mod config;
 pub mod connections;
+pub mod control;
 pub mod device_lock;
 pub mod device_report;
 mod dtls;
@@ -15,9 +16,16 @@ pub mod pipeline;
 pub mod proxy;
 mod quic;
 mod reload;
+pub mod sessions;
 pub mod sni_proxy;
 pub mod tcp;
 pub mod tenant_source;
 pub mod tenants;
 pub mod tls;
 mod udp;
+
+/// Set by the image build.
+pub const VERSION: &str = match option_env!("ROUTEDNS_RS_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};

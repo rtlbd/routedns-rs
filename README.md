@@ -107,7 +107,7 @@ without either, the number of connections isn't limited. See
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
-are.
+are. It can also have an [API](#admin-api).
 
 ## Tenants
 
@@ -150,7 +150,8 @@ routedns-core, and asks the same API. See
   addresses of expired tenants from RouteProxy. This server does neither.
 
 The files are read every 5 seconds (`refresh`). Changes also apply to open
-connections. If a file can't be read, the previous tenants stay, and at the
+connections, and those of suspended and removed tenants are closed. If a file
+can't be read, the previous tenants stay, and at the
 start there are none. A change that is only made in the memory of HAProxy, as
 `/api/v1/maps/tenants` does, isn't seen here.
 
@@ -179,8 +180,8 @@ this for certbot.
 ## Bans and limits
 
 `[bans]` names the file in which `routedns-api` keeps banned addresses,
-`bans.json`. They get no answers from any listener, also on connections that
-are already open, and behind HAProxy as well. The file is read every 5 seconds
+`bans.json`. They get no answers from any listener, also behind HAProxy, and
+their open connections are closed. The file is read every 5 seconds
 (`refresh`). If it can't be read, the previous bans stay. As in HAProxy, a ban
 is for one address, also with IPv6, where clients can easily take another one.
 The volume with this file also has other data of the API, so mount it
@@ -235,7 +236,8 @@ X-Internal-Token: <token>
 ```
 
 This also closes the connections of the tenant. The API only knows one address
-for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
+for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet. The
+[admin API](#admin-api) can do that.
 
 `[device-lock.report]` tells the API which devices have a place, so that it can
 list them. This replaces the `device-binder` of routedns-core and `bind.lua`:
@@ -249,6 +251,55 @@ list them. This replaces the `device-binder` of routedns-core and `bind.lua`:
 - Clients never wait for the API, and its answer doesn't change who may connect.
   `routedns.device-lock.report.sent`, `.denied`, `.failure` and `.lost` count
   what happened. `lost` means that too many were waiting.
+
+## Admin API
+
+An admin panel can see and change things while the server runs, with `api` in an
+`admin` listener:
+
+```toml
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+allowed-net = ["203.0.113.7/32"]
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+api = { key = "${ADMIN_KEY}", read-key = "${READ_KEY}" }
+```
+
+Requests need a key as `X-API-Key`. `read-key` is optional and can't change
+anything. Keys have at least 32 characters, such as from `openssl rand -hex 32`.
+Whoever has the key can lock out all customers, so the panel should ask the API
+from its server, not from the browser. Set `allowed-net`, which is also for the
+metrics.
+
+| Request to `/api/v1/` | |
+|---|---|
+| `GET status` | Version, start, connections, number of tenants and bans, days until certificates expire |
+| `GET metrics` | The same as `/routedns/vars` |
+| `GET tenants` | All tenants with status, connections and devices |
+| `GET tenants/<code>` | One, with the address of each connection and device |
+| `POST tenants/<code>/suspend`, `.../unsuspend` | Changes `suspended-map` |
+| `POST tenants/refresh` | Asks `[tenants.source]` for the list now |
+| `DELETE tenants/<code>/devices`, `.../devices/<id>` | Frees the places of all devices, or of one |
+| `GET bans` | Banned addresses |
+| `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
+| `DELETE bans/<ip>` | Ends a ban |
+
+```sh
+curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
+```
+
+- Changes apply at once, close the connections in question, and stay after a
+  restart. For that, the server has to be able to write to the directories of
+  `suspended-map` and the file of `[bans]`. The image has `/data` for it.
+- Don't change files here that `routedns-api` writes as well. Changes that both
+  make at the same time could get lost.
+- `expires_in` of a device are the seconds until its place is free. It is `null`
+  while the device is connected.
+- Errors are `{"error": "..."}`, with status 404 also for parts that aren't
+  configured. Changes are in the log with the address of the panel.
+  `routedns.listener.<id>.denied` counts requests with a wrong key.
 
 ## SNI proxy
 
@@ -282,8 +333,8 @@ The first of the `routes` that matches is used:
 `additional-ports` are served in the same way as that of `address`. Sites, HTTP
 proxies and an `ip` without a port are asked on the port that the client uses.
 
-`[bans]`, `[connection-limits]` and `allowed-net` work as for DNS, but bans don't
-close open connections. Those are closed after 5 minutes without data. HTTP/3
+`[bans]`, `[connection-limits]` and `allowed-net` work as for DNS. Connections are
+closed after 5 minutes without data. HTTP/3
 isn't forwarded, browsers use HTTP/2 instead. The metrics are
 `routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
 `direct`, and `.error`.

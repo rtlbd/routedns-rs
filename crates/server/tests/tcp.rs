@@ -68,6 +68,7 @@ async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
         bans: None,
         connections: None,
         device_lock: None,
+        sessions: Arc::default(),
         transport: tcp(true),
         limits: Limits {
             handshake: Duration::from_millis(200),

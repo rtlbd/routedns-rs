@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Name;
-use jiff::SignedDuration;
 use jiff::civil::{Time, Weekday};
+use jiff::{SignedDuration, Timestamp};
 use rdns_cache::{
     Backend, Cache, CacheFile, Prefetch, PrefetchOptions, RequestDedup, Shuffle, ValkeyOptions,
     ValkeyServer,
@@ -42,6 +42,7 @@ use crate::config::{
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
+use crate::control::{self, Control};
 use crate::device_lock::DeviceLock;
 use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
@@ -49,6 +50,7 @@ use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
+use crate::sessions::Sessions;
 use crate::sni_proxy::{self, SniProxy};
 use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
@@ -91,11 +93,14 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         bans: None,
         connections: None,
         device_lock: None,
+        sessions: Arc::default(),
         reset: None,
     };
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
-        let bans = Arc::new(Bans::new(bans.file, Duration::from_secs(bans.refresh)));
+        let refresh = Duration::from_secs(bans.refresh);
+        let sessions = builder.sessions.clone();
+        let bans = Arc::new(Bans::new(bans.file, refresh, sessions));
         builder.services.push(bans.clone());
         builder.bans = Some(bans);
     }
@@ -159,7 +164,15 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         });
         let source = source.transpose().context("tenants.source")?;
         let zone = &tenants.zone;
-        let tenants = Tenants::new(zone, map, suspended, refresh, source, &metrics);
+        let tenants = Tenants::new(
+            zone,
+            map,
+            suspended,
+            refresh,
+            source,
+            &metrics,
+            builder.sessions.clone(),
+        );
         let tenants = Arc::new(tenants);
         builder.services.push(tenants.clone());
         builder.tenants = Some(tenants);
@@ -250,6 +263,35 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         http_proxies,
         socks_proxies,
         services: builder.services,
+    })
+}
+
+fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result<Control> {
+    let key = |key: String| {
+        let key = from_environment(key, |name| std::env::var(name).ok())?;
+        ensure!(
+            key.len() >= control::MIN_KEY,
+            "a key needs at least {} characters, such as those from: openssl rand -hex 32",
+            control::MIN_KEY
+        );
+        Ok(key)
+    };
+    let read_key = api.read_key.map(key).transpose().context("read-key")?;
+    let key = key(api.key).context("key")?;
+    ensure!(
+        read_key.as_ref() != Some(&key),
+        "key and read-key must be different"
+    );
+    Ok(Control {
+        key,
+        read_key,
+        tenants: builder.tenants.clone(),
+        bans: builder.bans.clone(),
+        device_lock: builder.device_lock.clone(),
+        sessions: builder.sessions.clone(),
+        metrics: builder.metrics.clone(),
+        started: Timestamp::now(),
+        denied: builder.metrics.counter(&format!("listener.{id}.denied")),
     })
 }
 
@@ -430,19 +472,27 @@ fn add_listener(
             allowed_net,
             server_crt,
             server_key,
+            api,
         } => {
             let tls = match (server_crt, server_key) {
                 (Some(cert), Some(key)) => Some(builder.tls_files(cert, key, false, None)?),
                 (None, None) => None,
                 _ => bail!("both server-crt and server-key are needed, or neither"),
             };
+            let address = address.with_default(443);
+            let control = api.map(|api| control(&id, api, builder)).transpose();
+            let control = control.context("api")?;
+            if control.is_some() && tls.is_none() && !address.ip().is_loopback() {
+                warn!(listener = %id, "others may see the key of the API: there is no server-crt");
+            }
             admin.push(AdminListener {
                 id,
-                address: address.with_default(443),
+                address,
                 allowed_net,
                 tls,
                 metrics,
                 reset: builder.reset.clone(),
+                control,
             });
             return Ok(());
         }
@@ -467,6 +517,7 @@ fn add_listener(
         bans: builder.bans.clone(),
         connections: builder.connections.clone(),
         device_lock: builder.device_lock.clone(),
+        sessions: builder.sessions.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
         id: id.into(),
@@ -663,6 +714,7 @@ struct Builder {
     bans: Option<Arc<Bans>>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
+    sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
@@ -714,6 +766,7 @@ impl Builder {
             allowed_net,
             bans: self.bans.clone(),
             connections: self.connections.clone(),
+            sessions: self.sessions.clone(),
             timeouts: Timeouts::default(),
             allow_private: false,
             any_site: false,
@@ -2033,6 +2086,32 @@ mod tests {
             ("[bans]\nfile = 'f'", "protocol = 'udp'"),
         ] {
             build(Config::parse(&config(tables, listener)).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_weak_keys_of_the_admin_api() {
+        let build = |api: &str| {
+            let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
+            let group = "[groups.b]\ntype = 'drop'\n";
+            let admin = "[listeners.c]\naddress = '127.0.0.1:0'\nprotocol = 'admin'\napi = ";
+            Config::parse(&format!("{listener}{group}{admin}{{ {api} }}")).and_then(super::build)
+        };
+        let (first, second) = ("a".repeat(32), "b".repeat(32));
+        assert!(build(&format!("key = '{first}', read-key = '{second}'")).is_ok());
+        for (api, expected) in [
+            ("key = ''".to_owned(), "at least 32"),
+            (format!("key = '{}'", "a".repeat(31)), "at least 32"),
+            (format!("key = '{first}', read-key = 'b'"), "read-key"),
+            (
+                format!("key = '{first}', read-key = '{first}'"),
+                "different",
+            ),
+            ("key = '${RDNS_NOT_SET}'".to_owned(), "RDNS_NOT_SET"),
+            (format!("read-key = '{first}'"), "key"),
+        ] {
+            let error = format!("{:#}", build(&api).err().unwrap());
+            assert!(error.contains(expected), "{api}: {error}");
         }
     }
 

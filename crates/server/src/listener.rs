@@ -25,6 +25,7 @@ use crate::device_lock::{DeviceLock, Held};
 use crate::dtls::DtlsServer;
 use crate::http::Http;
 use crate::quic::QuicServer;
+use crate::sessions::{Sessions, Tracked};
 use crate::tenants::{Status, TenantAccess};
 use crate::tls::{Fingerprint, TlsFiles};
 use crate::udp::UdpServer;
@@ -51,6 +52,7 @@ pub struct Listener {
     pub connections: Option<Arc<ConnectionLimits>>,
     /// Shared by the listeners that find tenants by the server name.
     pub device_lock: Option<Arc<DeviceLock>>,
+    pub sessions: Arc<Sessions>,
     pub limits: Limits,
     pub metrics: ListenerMetrics,
     pub transport: Transport,
@@ -232,6 +234,15 @@ impl Listener {
         client.tenant = name.and_then(|name| access.tenants.by_name(name));
         self.resolver_for(client)?;
         Ok(())
+    }
+
+    /// Lists the connection of a client as long as the result exists. `close`
+    /// closes it.
+    pub(crate) fn track(&self, client: &ClientInfo, close: &CancellationToken) -> Tracked {
+        // Those of others aren't in our list.
+        let tenant = client.tenant.clone().filter(|_| self.tenants.is_some());
+        self.sessions
+            .track(client.source_ip, tenant, self.id.clone(), close.clone())
     }
 
     /// Whether clients can use up something of their tenant by connecting.

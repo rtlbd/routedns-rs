@@ -186,6 +186,7 @@ async fn connection(
         Ok(counted) => counted,
         Err(reason) => return Err(reject(connection, reason)),
     };
+    let _tracked = listener.track(&client, &shutdown);
     if is_http {
         return http3(listener, connection, client, shutdown).await;
     }

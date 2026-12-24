@@ -1,9 +1,12 @@
-//! Files that other programs change while the server runs.
+//! Files that change while the server runs.
 
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
 #[async_trait]
@@ -13,6 +16,15 @@ pub(crate) trait Reload: Send + Sync + 'static {
 
     /// Reads the files, or changes nothing.
     async fn load(&self) -> anyhow::Result<()>;
+}
+
+/// Writes a file so that others see all of it, or none.
+pub(crate) async fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = tokio::fs::File::create(&temporary).await?;
+    file.write_all(text.as_bytes()).await?;
+    file.sync_all().await?;
+    tokio::fs::rename(&temporary, path).await
 }
 
 /// Loads the files, and again after each `refresh` as long as `this` is used.
