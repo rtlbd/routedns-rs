@@ -1,9 +1,11 @@
-//! Clients for upstream servers: DNS over TCP, over TLS and over QUIC.
+//! Clients for upstream servers: DNS over UDP, TCP, TLS, HTTPS and QUIC.
 //!
-//! All queries to a server share one connection, which is opened when needed
-//! and closed after a while without responses.
+//! Except with UDP, queries to a server share a connection, which is opened when
+//! needed and closed after a while without responses.
 
+mod https;
 mod quic;
+mod udp;
 
 use std::collections::HashMap;
 use std::io;
@@ -20,7 +22,7 @@ use rdns_core::{
     Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad, rcode_name, strip_padding,
 };
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -28,7 +30,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
+pub use https::{HttpMethod, HttpsClient, HttpsOptions};
 pub use quic::{QuicClient, QuicOptions};
+pub use udp::{UdpClient, UdpOptions};
 
 /// A connection is closed when nothing was received for this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,8 +53,12 @@ pub struct Tls {
 }
 
 /// A TLS configuration that trusts the certificates in the file `ca`, or else
-/// those of the operating system.
-pub fn tls_config(ca: Option<&Path>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+/// those of the operating system. `client` are the files with the certificate
+/// and key to show to servers.
+pub fn tls_config(
+    ca: Option<&Path>,
+    client: Option<(&Path, &Path)>,
+) -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     if let Some(path) = ca {
         let read = || format!("reading certificates from {}", path.display());
@@ -68,8 +76,18 @@ pub fn tls_config(ca: Option<&Path>) -> anyhow::Result<Arc<rustls::ClientConfig>
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = match client {
+        None => config.with_no_client_auth(),
+        Some((certificate, key)) => {
+            let read = |path: &Path| format!("reading {}", path.display());
+            let certificates = CertificateDer::pem_file_iter(certificate)
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .with_context(|| read(certificate))?;
+            let key = PrivateKeyDer::from_pem_file(key).with_context(|| read(key))?;
+            config.with_client_auth_cert(certificates, key)?
+        }
+    };
     Ok(Arc::new(config))
 }
 

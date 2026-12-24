@@ -186,7 +186,7 @@ async fn tls_verifies_the_server_and_pads() {
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let ca = std::env::temp_dir().join(format!("rdns-test-ca-{}.pem", std::process::id()));
     std::fs::write(&ca, key.cert.pem()).unwrap();
-    let trusted = tls_config(Some(&ca)).unwrap();
+    let trusted = tls_config(Some(&ca), None).unwrap();
     std::fs::remove_file(&ca).unwrap();
 
     for (name, works) in [("dns.test", true), ("other.test", false)] {

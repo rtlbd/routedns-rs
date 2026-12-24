@@ -1,0 +1,436 @@
+//! What all DNS listeners have in common: which queries they accept, and how
+//! those are answered.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use hickory_proto::op::{Edns, Message, ResponseCode};
+use ipnet::IpNet;
+use rdns_core::metrics::{Counter, CounterMap, Metrics};
+use rdns_core::{ClientInfo, Resolver, pad, rcode_name, reply, strip_padding};
+use rustls::ServerConfig;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::sleep;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::{debug, error, info, warn};
+
+use crate::http::Http;
+use crate::quic::QuicServer;
+use crate::tls::TlsFiles;
+use crate::udp::UdpServer;
+
+const DNS_HEADER_LEN: usize = 12;
+/// Responses over encrypted connections are padded to a multiple of this
+/// (RFC 8467).
+const PADDING_BLOCK: usize = 468;
+/// Longer UDP packets may get lost on the way, whatever the client says.
+const MAX_UDP_RESPONSE: u16 = 1232;
+const MIN_UDP_RESPONSE: u16 = 512;
+
+pub struct Listener {
+    pub id: Arc<str>,
+    pub address: SocketAddr,
+    pub resolver: Arc<dyn Resolver>,
+    /// Clients that may send queries. Empty means everyone.
+    pub allowed_net: Vec<IpNet>,
+    pub limits: Limits,
+    pub metrics: ListenerMetrics,
+    pub transport: Transport,
+}
+
+pub enum Transport {
+    Udp,
+    /// DNS over TCP or TLS, or DNS over HTTPS with HTTP/1.1 and HTTP/2.
+    Tcp {
+        /// Require a PROXY protocol header on every connection.
+        proxy_protocol: bool,
+        tls: Option<TlsFiles>,
+        http: Option<Http>,
+    },
+    /// DNS over QUIC, or DNS over HTTPS with HTTP/3.
+    Quic {
+        tls: TlsFiles,
+        http: Option<Http>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Time allowed for the complete PROXY header, and for the TLS handshake.
+    pub handshake: Duration,
+    /// Time allowed for the next complete query while none is being resolved.
+    pub idle: Duration,
+    /// The same for HTTP and QUIC, where connections are costlier to open.
+    pub session_idle: Duration,
+    /// Time allowed for writing one response.
+    pub write: Duration,
+    /// Queries resolved at the same time per connection. Beyond that, the
+    /// connection isn't read, so TCP slows the client down.
+    pub concurrent_queries: usize,
+    /// Queries over UDP that are resolved at the same time. More are ignored.
+    pub concurrent_packets: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(5),
+            idle: Duration::from_secs(8),
+            session_idle: Duration::from_secs(60),
+            write: Duration::from_secs(5),
+            concurrent_queries: 64,
+            concurrent_packets: 10_000,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ListenerMetrics {
+    pub(crate) queries: Counter,
+    responses: CounterMap,
+    pub(crate) dropped: Counter,
+    pub(crate) errors: CounterMap,
+    /// Only for DNS over QUIC, and zero for all others.
+    pub(crate) sessions: Counter,
+    pub(crate) streams: Counter,
+}
+
+impl ListenerMetrics {
+    pub fn new(id: &str, metrics: &Metrics) -> Self {
+        Self {
+            queries: metrics.counter(&format!("listener.{id}.query")),
+            responses: metrics.map(&format!("listener.{id}.response")),
+            dropped: metrics.counter(&format!("listener.{id}.drop")),
+            errors: metrics.map(&format!("listener.{id}.error")),
+            sessions: metrics.counter(&format!("listener.{id}.session")),
+            streams: metrics.counter(&format!("listener.{id}.stream")),
+        }
+    }
+}
+
+/// How a response travels, which decides about its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    Udp,
+    Tcp,
+    Encrypted,
+}
+
+/// A listener that has its address and is ready to serve.
+pub struct Bound {
+    listener: Arc<Listener>,
+    socket: Socket,
+}
+
+enum Socket {
+    Udp(UdpServer),
+    Tcp(TcpListener, Option<TlsAcceptor>),
+    Quic(QuicServer),
+}
+
+impl Listener {
+    pub async fn bind(self) -> anyhow::Result<Bound> {
+        let socket = match &self.transport {
+            Transport::Udp => Socket::Udp(UdpServer::bind(self.address).await?),
+            Transport::Tcp { tls, http, .. } => {
+                let protocols: &[&[u8]] = match http {
+                    Some(_) => &[b"h2", b"http/1.1"],
+                    None => &[],
+                };
+                let config = tls.as_ref().map(|t| t.load(protocols)).transpose()?;
+                let acceptor = config.map(|c: ServerConfig| TlsAcceptor::from(Arc::new(c)));
+                Socket::Tcp(TcpListener::bind(self.address).await?, acceptor)
+            }
+            Transport::Quic { tls, http } => {
+                let server = QuicServer::bind(self.address, tls, http.is_some(), &self.limits);
+                Socket::Quic(server.context("QUIC")?)
+            }
+        };
+        Ok(Bound {
+            listener: Arc::new(self),
+            socket,
+        })
+    }
+
+    pub(crate) fn client(&self, address: IpAddr) -> ClientInfo {
+        ClientInfo {
+            source_ip: address.to_canonical(),
+            tenant: None,
+            listener: self.id.clone(),
+        }
+    }
+
+    pub(crate) fn is_allowed(&self, ip: IpAddr) -> bool {
+        self.allowed_net.is_empty() || self.allowed_net.iter().any(|net| net.contains(&ip))
+    }
+
+    /// The response to send, or `None` to drop the client.
+    pub(crate) async fn respond(
+        &self,
+        query: &Message,
+        client: &ClientInfo,
+        channel: Channel,
+    ) -> Option<Vec<u8>> {
+        let metrics = &self.metrics;
+        metrics.queries.inc();
+        let mut response = if self.is_allowed(client.source_ip) {
+            match self.resolver.resolve(query, client).await {
+                Ok(answer) => {
+                    let message = answer.into_message();
+                    if message.is_none() {
+                        metrics.dropped.inc();
+                    }
+                    message?
+                }
+                Err(error) => {
+                    metrics.errors.inc("resolve");
+                    warn!(resolver = self.resolver.id(), listener = %self.id, %error, "failed to resolve");
+                    reply(query, ResponseCode::ServFail)
+                }
+            }
+        } else {
+            metrics.errors.inc("acl");
+            reply(query, ResponseCode::Refused)
+        };
+        response.metadata.id = query.metadata.id;
+        metrics
+            .responses
+            .inc(rcode_name(response.metadata.response_code));
+        finish(&mut response, query, channel);
+        encode(&response, query, channel)
+            .or_else(|| encode(&reply(query, ResponseCode::ServFail), query, channel))
+    }
+}
+
+/// Makes the EDNS part fit the query and the channel.
+fn finish(response: &mut Message, query: &Message, channel: Channel) {
+    strip_padding(response);
+    let Some(asked) = &query.edns else {
+        // The answer may come from a cache that another client filled.
+        response.edns = None;
+        return;
+    };
+    if channel == Channel::Encrypted {
+        response.edns.get_or_insert_with(|| {
+            let mut edns = Edns::new();
+            edns.set_max_payload(MAX_UDP_RESPONSE);
+            edns.set_dnssec_ok(asked.flags().dnssec_ok);
+            edns
+        });
+        pad(response, PADDING_BLOCK);
+    }
+}
+
+fn encode(message: &Message, query: &Message, channel: Channel) -> Option<Vec<u8>> {
+    let encode = |message: &Message| {
+        let wire = message.to_vec();
+        wire.inspect_err(|error| error!(%error, "can't encode response"))
+            .ok()
+    };
+    let limit = match channel {
+        Channel::Udp => query.edns.as_ref().map_or(MIN_UDP_RESPONSE, |edns| {
+            edns.max_payload().clamp(MIN_UDP_RESPONSE, MAX_UDP_RESPONSE)
+        }),
+        Channel::Tcp | Channel::Encrypted => u16::MAX,
+    };
+    let fits = |wire: &Vec<u8>| wire.len() <= limit.into();
+    let wire = encode(message)?;
+    if fits(&wire) || channel != Channel::Udp {
+        return Some(wire).filter(fits);
+    }
+    // The client has to ask again over TCP. Part of an answer is no use.
+    let mut short = message.clone();
+    short.answers.clear();
+    short.authorities.clear();
+    short.additionals.clear();
+    short.metadata.truncation = true;
+    encode(&short).filter(fits)
+}
+
+impl Bound {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match &self.socket {
+            Socket::Udp(server) => server.local_addr(),
+            Socket::Tcp(socket, _) => socket.local_addr(),
+            Socket::Quic(server) => server.local_addr(),
+        }
+    }
+
+    /// Serves clients until `shutdown`, then lets the queries in progress
+    /// finish.
+    pub async fn serve(self, shutdown: CancellationToken) {
+        let listener = self.listener;
+        let protocol = listener.transport.name();
+        info!(listener = %listener.id, address = %listener.address, protocol, "listening");
+        match self.socket {
+            Socket::Udp(server) => server.serve(listener, shutdown).await,
+            Socket::Tcp(socket, tls) => accept_streams(listener, socket, tls, shutdown).await,
+            Socket::Quic(server) => server.serve(listener, shutdown).await,
+        }
+    }
+}
+
+impl Transport {
+    pub(crate) fn http(&self) -> Option<&Http> {
+        match self {
+            Self::Udp => None,
+            Self::Tcp { http, .. } | Self::Quic { http, .. } => http.as_ref(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp { http: Some(_), .. } => "doh",
+            Self::Tcp { tls: Some(_), .. } => "dot",
+            Self::Tcp { .. } => "tcp",
+            Self::Quic { http: Some(_), .. } => "doh over quic",
+            Self::Quic { .. } => "doq",
+        }
+    }
+}
+
+async fn accept_streams(
+    listener: Arc<Listener>,
+    socket: TcpListener,
+    tls: Option<TlsAcceptor>,
+    shutdown: CancellationToken,
+) {
+    let connections = TaskTracker::new();
+    while let Some((stream, peer)) = accept_stream(&listener.id, &socket, &shutdown).await {
+        let (listener, tls, shutdown) = (listener.clone(), tls.clone(), shutdown.clone());
+        connections.spawn(async move {
+            let result = crate::tcp::connection(&listener, stream, peer, tls, shutdown).await;
+            if let Err(error) = result {
+                debug!(listener = %listener.id, %peer, %error, "connection closed");
+            }
+        });
+    }
+    drop(socket);
+    connections.close();
+    connections.wait().await;
+}
+
+/// The next connection, or `None` on shutdown.
+pub(crate) async fn accept_stream(
+    id: &str,
+    socket: &TcpListener,
+    shutdown: &CancellationToken,
+) -> Option<(TcpStream, SocketAddr)> {
+    loop {
+        let accepted = tokio::select! {
+            () = shutdown.cancelled() => return None,
+            accepted = socket.accept() => accepted,
+        };
+        match accepted {
+            Ok(accepted) => return Some(accepted),
+            Err(error) => {
+                // Usually out of file descriptors: retrying at once would only
+                // burn CPU until some connections close.
+                error!(listener = id, %error, "accept failed");
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// Parses a query. If it isn't a valid one, the error is what to answer.
+/// The rules are those of the Go DNS library that RouteDNS uses.
+pub(crate) fn accept(wire: &[u8]) -> Result<Message, Option<Vec<u8>>> {
+    let Some(header) = wire.first_chunk::<DNS_HEADER_LEN>() else {
+        return Err(None);
+    };
+    let is_response = header[2] & 0x80 != 0;
+    if is_response {
+        return Err(None);
+    }
+    let opcode = (header[2] >> 3) & 0x0f;
+    if !matches!(opcode, 0 | 4) {
+        return Err(reject(header, ResponseCode::NotImp));
+    }
+    let count = |index: usize| u16::from_be_bytes([header[index], header[index + 1]]);
+    if count(4) != 1 || count(6) > 1 || count(8) > 1 || count(10) > 2 {
+        return Err(reject(header, ResponseCode::FormErr));
+    }
+    Message::from_vec(wire).map_err(|_| reject(header, ResponseCode::FormErr))
+}
+
+/// A response that is only a header, for a query that can't be parsed.
+fn reject(header: &[u8; DNS_HEADER_LEN], code: ResponseCode) -> Option<Vec<u8>> {
+    let mut wire = [0; DNS_HEADER_LEN];
+    wire[..2].copy_from_slice(&header[..2]);
+    // Response flag, with the opcode and "recursion desired" of the query.
+    wire[2] = 0x80 | (header[2] & 0x79);
+    wire[3] = code.low();
+    Some(wire.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+    use super::*;
+
+    fn query(payload: Option<u16>) -> Message {
+        let mut query = Message::query();
+        let name = Name::from_ascii("a.example.").unwrap();
+        query.add_query(Query::query(name, RecordType::A));
+        if let Some(payload) = payload {
+            let mut edns = Edns::new();
+            edns.set_max_payload(payload);
+            query.set_edns(edns);
+        }
+        query
+    }
+
+    fn respond(query: &Message, records: usize, channel: Channel) -> (usize, Message) {
+        let mut response = reply(query, ResponseCode::NoError);
+        for _ in 0..records {
+            let name = query.queries[0].name().clone();
+            let data = RData::A(A::new(192, 0, 2, 1));
+            response.add_answer(Record::from_rdata(name, 60, data));
+        }
+        finish(&mut response, query, channel);
+        let wire = encode(&response, query, channel).unwrap();
+        (wire.len(), Message::from_vec(&wire).unwrap())
+    }
+
+    #[test]
+    fn udp_responses_are_limited() {
+        // Each record takes 16 bytes.
+        for (payload, records, truncated) in [
+            (None, 30, false),
+            (None, 31, true),
+            (Some(100), 28, false),
+            (Some(1000), 60, false),
+            (Some(1000), 62, true),
+            (Some(4096), 75, false),
+            (Some(4096), 80, true),
+        ] {
+            let (len, message) = respond(&query(payload), records, Channel::Udp);
+            assert_eq!(
+                message.metadata.truncation, truncated,
+                "{payload:?} {records}"
+            );
+            assert_eq!(message.answers.len(), if truncated { 0 } else { records });
+            assert!(len <= usize::from(payload.unwrap_or(512).clamp(512, 1232)));
+        }
+        let (_, message) = respond(&query(None), 1000, Channel::Tcp);
+        assert_eq!(message.answers.len(), 1000);
+    }
+
+    #[test]
+    fn encrypted_responses_are_padded_with_edns() {
+        assert_eq!(respond(&query(Some(1232)), 1, Channel::Encrypted).0, 468);
+        assert_eq!(respond(&query(Some(1232)), 40, Channel::Encrypted).0, 936);
+        assert!(respond(&query(None), 1, Channel::Encrypted).0 < 100);
+        assert!(respond(&query(Some(1232)), 1, Channel::Tcp).0 < 100);
+    }
+}

@@ -11,11 +11,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+rand.workspace = true
+reqwest.workspace = true
 quinn.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 hickory-proto.workspace = true
+http.workspace = true
 rdns-core.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

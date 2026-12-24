@@ -50,7 +50,8 @@ def make_certificates():
 
 
 def port(service, number):
-    return int(compose("port", service, str(number)).strip().rsplit(":", 1)[1])
+    number, _, protocol = str(number).partition("/")
+    return int(compose("port", "--protocol", protocol or "tcp", service, number).strip().rsplit(":", 1)[1])
 
 
 def receive(stream, size):
@@ -63,18 +64,35 @@ def receive(stream, size):
     return data
 
 
-def ask(tenant, name):
-    """The response code and the last byte of the address in the answer."""
-    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+def make_query(name):
     question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
-    query = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + question
-    with socket.create_connection(("127.0.0.1", DOT), timeout=10) as plain:
-        with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
-            stream.sendall(struct.pack("!H", len(query)) + query)
-            response = receive(stream, struct.unpack("!H", receive(stream, 2))[0])
+    return struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + question
+
+
+def parse(response):
+    """The response code and the last byte of the address in the answer."""
     number, flags, _, answers = struct.unpack("!4H", response[:8])
     assert number == 7, response
     return flags & 15, response[-1] if answers else None
+
+
+def ask_udp(number, name):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(10)
+        client.connect(("127.0.0.1", port("routedns", f"{number}/udp")))
+        client.send(make_query(name))
+        return parse(client.recv(4096))
+
+
+def ask(tenant, name, dot=None):
+    """Asks through HAProxy, or directly at the port `dot`."""
+    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+    query = make_query(name)
+    with socket.create_connection(("127.0.0.1", dot or DOT), timeout=10) as plain:
+        with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
+            stream.sendall(struct.pack("!H", len(query)) + query)
+            response = receive(stream, struct.unpack("!H", receive(stream, 2))[0])
+    return parse(response)
 
 
 def expect(what, actual, expected):
@@ -130,6 +148,9 @@ def test():
     expect("blocked name", ask("acme", "ads.example"), (NXDOMAIN, None))
     expect("expired tenant, global name", ask("expired", "www.example.com"), (NOERROR, 1))
     expect("expired tenant, Bangladeshi name", ask("expired", "www.gov.bd"), (NXDOMAIN, None))
+    expect("without HAProxy, over DoT", ask("any", "www.example.com", port("routedns", 8853)), (NOERROR, 1))
+    for number, what in [(5300, "UDP"), (5310, "UDP and DoH"), (5311, "UDP and DoQ")]:
+        expect(f"without HAProxy, over {what}", ask_udp(number, "www.example.com"), (NOERROR, 1))
     codes = [ask("BUSY", "www.example.com")[0] for _ in range(6)]
     expect("tenant limit", codes, [NOERROR] * 5 + [REFUSED])
     compose("stop", "bd1")

@@ -2,11 +2,9 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
@@ -15,14 +13,15 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use rdns_core::metrics::Metrics;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
+
+use crate::listener::accept_stream;
+use crate::tls::TlsFiles;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Also ends connections that are kept open without requests.
@@ -32,8 +31,7 @@ pub struct AdminListener {
     pub id: String,
     pub address: SocketAddr,
     pub allowed_net: Vec<IpNet>,
-    /// Files with the certificate and the key.
-    pub tls: Option<(PathBuf, PathBuf)>,
+    pub tls: Option<TlsFiles>,
     pub metrics: Arc<Metrics>,
 }
 
@@ -46,22 +44,8 @@ pub struct Bound {
 
 impl AdminListener {
     pub async fn bind(self) -> anyhow::Result<Bound> {
-        let tls = match &self.tls {
-            None => None,
-            Some((cert, key)) => {
-                let certs = CertificateDer::pem_file_iter(cert)
-                    .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                    .with_context(|| format!("reading {}", cert.display()))?;
-                let key = PrivateKeyDer::from_pem_file(key)
-                    .with_context(|| format!("reading {}", key.display()))?;
-                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-                let config = rustls::ServerConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()?
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key)?;
-                Some(TlsAcceptor::from(Arc::new(config)))
-            }
-        };
+        let config = self.tls.as_ref().map(|tls| tls.load(&[])).transpose()?;
+        let tls = config.map(|config| TlsAcceptor::from(Arc::new(config)));
         let socket = tokio::net::TcpListener::bind(self.address).await?;
         Ok(Bound {
             listener: self,
@@ -85,19 +69,7 @@ impl Bound {
             ..
         } = self.listener;
         info!(listener = %id, %address, tls = self.tls.is_some(), "serving metrics");
-        loop {
-            let accepted = tokio::select! {
-                () = shutdown.cancelled() => return,
-                accepted = self.socket.accept() => accepted,
-            };
-            let (stream, peer) = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    error!(listener = %id, %error, "accept failed");
-                    sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
+        while let Some((stream, peer)) = accept_stream(&id, &self.socket, &shutdown).await {
             let ip = peer.ip().to_canonical();
             if !allowed_net.is_empty() && !allowed_net.iter().any(|net| net.contains(&ip)) {
                 debug!(listener = %id, %peer, "client is not allowed");

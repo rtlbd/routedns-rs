@@ -134,10 +134,10 @@ async fn serves_tenants() {
     }
     let shutdown = CancellationToken::new();
     let mut addresses = Vec::new();
-    for listener in pipeline.tcp {
-        let socket = listener.bind().await.unwrap();
-        addresses.push(socket.local_addr().unwrap());
-        tokio::spawn(listener.serve(socket, shutdown.clone()));
+    for listener in pipeline.listeners {
+        let listener = listener.bind().await.unwrap();
+        addresses.push(listener.local_addr().unwrap());
+        tokio::spawn(listener.serve(shutdown.clone()));
     }
     let [active, inactive] = addresses[..] else {
         panic!("expected two listeners")

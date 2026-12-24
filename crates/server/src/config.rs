@@ -30,6 +30,12 @@ pub struct Config {
     deny_unknown_fields
 )]
 pub enum Listener {
+    Udp {
+        address: SocketAddr,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+    },
     Tcp {
         address: SocketAddr,
         resolver: String,
@@ -39,6 +45,52 @@ pub enum Listener {
         /// Require a PROXY protocol header on every connection.
         #[serde(default)]
         proxy_protocol: bool,
+    },
+    Dot {
+        address: SocketAddr,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        #[serde(default)]
+        proxy_protocol: bool,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        /// Require client certificates that are signed by `ca`.
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+    },
+    Doh {
+        address: SocketAddr,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        #[serde(default)]
+        proxy_protocol: bool,
+        /// With QUIC it is HTTP/3, or else HTTP/1.1 and HTTP/2.
+        #[serde(default)]
+        transport: HttpTransport,
+        /// Plain HTTP, for use behind a reverse proxy.
+        #[serde(default)]
+        no_tls: bool,
+        server_crt: Option<PathBuf>,
+        server_key: Option<PathBuf>,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        #[serde(default)]
+        frontend: Frontend,
+    },
+    Doq {
+        address: SocketAddr,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
     },
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
@@ -50,16 +102,41 @@ pub enum Listener {
     },
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpTransport {
+    #[default]
+    Tcp,
+    Quic,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Frontend {
+    /// Reverse proxies whose `X-Forwarded-For` header is believed.
+    pub trusted_proxy: Option<IpNet>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Upstream {
-    /// Host and optional port.
+    /// Host and optional port, or a URL for HTTPS.
     pub address: String,
     pub protocol: UpstreamProtocol,
     /// Name to verify in the certificate, if it isn't the host.
     pub server_name: Option<String>,
     /// Certificates to trust instead of those of the system.
     pub ca: Option<PathBuf>,
+    /// Certificate and key to show to the server.
+    pub client_crt: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    /// Address to use instead of looking up the host.
+    pub bootstrap_address: Option<IpAddr>,
+    /// Only for HTTPS. With QUIC it is HTTP/3.
+    pub transport: Option<HttpTransport>,
+    pub doh: Option<Doh>,
+    /// The longest response to ask for. Only for UDP.
+    pub edns0_udp_size: Option<u16>,
     /// In seconds.
     pub query_timeout: Option<u64>,
     /// Send queries along with the handshake, if possible. Only for QUIC.
@@ -67,11 +144,30 @@ pub struct Upstream {
     pub enable_0rtt: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Doh {
+    #[serde(default)]
+    pub method: HttpMethod,
+    /// In seconds.
+    pub idle_timeout: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    #[default]
+    Post,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpstreamProtocol {
+    Udp,
     Tcp,
     Dot,
+    Doh,
     Doq,
 }
 

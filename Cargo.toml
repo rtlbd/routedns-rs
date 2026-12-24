@@ -21,17 +21,23 @@ rdns-groups = { path = "crates/groups" }
 rdns-upstream = { path = "crates/upstream" }
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
+http = "1"
 http-body-util = "0.1"
 jiff = "0.2"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
 moka = { version = "0.12", features = ["sync"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-udp = "0.5"
+rand = "0.9"
 redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

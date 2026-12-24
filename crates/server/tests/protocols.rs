@@ -1,0 +1,485 @@
+//! Every listener, asked by the clients for the same protocols.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hickory_proto::op::{Edns, Message, Query, ResponseCode};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{Name, RData, Record, RecordType};
+use rdns_core::metrics::Metrics;
+use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, reply};
+use rdns_proxy_protocol::{Tlv, encode_v2};
+use rdns_upstream::{
+    HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
+    UdpOptions, tls_config,
+};
+use reqwest::StatusCode;
+use routedns_rs::http::Http;
+use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
+use routedns_rs::tcp::TENANT_TLV;
+use routedns_rs::tls::TlsFiles;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Certificates for the server `dns.test` and for a client.
+struct Files {
+    directory: PathBuf,
+}
+
+impl Files {
+    fn new() -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("rdns-protocols-{}-{number}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let files = Self { directory };
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        std::fs::write(files.path("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        for name in ["dns.test", "client.test"] {
+            let key = KeyPair::generate().unwrap();
+            let leaf = CertificateParams::new(vec![name.into()]).unwrap();
+            let leaf = leaf.signed_by(&key, &issuer).unwrap();
+            std::fs::write(files.path(&format!("{name}.pem")), leaf.pem()).unwrap();
+            std::fs::write(files.path(&format!("{name}.key")), key.serialize_pem()).unwrap();
+        }
+        files
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.join(name)
+    }
+
+    fn server(&self, client_ca: bool) -> TlsFiles {
+        TlsFiles {
+            certificate: self.path("dns.test.pem"),
+            key: self.path("dns.test.key"),
+            client_ca: client_ca.then(|| self.path("ca.pem")),
+        }
+    }
+
+    fn client(&self, certificate: bool) -> Arc<rustls::ClientConfig> {
+        let files = (self.path("client.test.pem"), self.path("client.test.key"));
+        let files = certificate.then_some((files.0.as_path(), files.1.as_path()));
+        tls_config(Some(&self.path("ca.pem")), files).unwrap()
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Records who asked, and acts on the first label of the name.
+#[derive(Default)]
+struct Probe {
+    clients: Mutex<Vec<ClientInfo>>,
+}
+
+#[async_trait]
+impl Resolver for Probe {
+    fn id(&self) -> &str {
+        "probe"
+    }
+
+    async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
+        self.clients.lock().unwrap().push(client.clone());
+        let name = query.queries[0].name().clone();
+        let mut response = reply(query, ResponseCode::NoError);
+        let records = match name.to_string().split('.').next().unwrap() {
+            "slow" => {
+                sleep(Duration::from_millis(300)).await;
+                1
+            }
+            "drop" => return Ok(Answer::Drop),
+            "long" => 200,
+            _ => 1,
+        };
+        for _ in 0..records {
+            let data = RData::A(A::new(192, 0, 2, 1));
+            response.add_answer(Record::from_rdata(name.clone(), 60, data));
+        }
+        Ok(Answer::Policy(response))
+    }
+}
+
+struct Server {
+    address: SocketAddr,
+    probe: Arc<Probe>,
+    metrics: Metrics,
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+async fn start(address: &str, transport: impl FnOnce(&Metrics) -> Transport) -> Server {
+    let probe = Arc::new(Probe::default());
+    let metrics = Metrics::default();
+    let listener = Listener {
+        id: "test".into(),
+        address: address.parse().unwrap(),
+        resolver: probe.clone(),
+        allowed_net: vec![],
+        limits: Limits::default(),
+        metrics: ListenerMetrics::new("test", &metrics),
+        transport: transport(&metrics),
+    };
+    let listener = listener.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    Server {
+        address,
+        probe,
+        metrics,
+        task: tokio::spawn(listener.serve(shutdown.clone())),
+        shutdown,
+    }
+}
+
+const ANY: &str = "127.0.0.1:0";
+
+fn tcp(tls: Option<TlsFiles>, http: Option<Http>, proxy_protocol: bool) -> Transport {
+    Transport::Tcp {
+        proxy_protocol,
+        tls,
+        http,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Protocol {
+    Udp,
+    Dot,
+    Https(HttpMethod),
+    Http3(HttpMethod),
+    Doq,
+}
+
+const ENCRYPTED: [Protocol; 6] = [
+    Protocol::Dot,
+    Protocol::Https(HttpMethod::Get),
+    Protocol::Https(HttpMethod::Post),
+    Protocol::Http3(HttpMethod::Get),
+    Protocol::Http3(HttpMethod::Post),
+    Protocol::Doq,
+];
+
+impl Protocol {
+    async fn server(self, files: &Files, client_ca: bool) -> Server {
+        let tls = files.server(client_ca);
+        start(ANY, |metrics| {
+            let http = Some(Http::new("test", None, metrics));
+            match self {
+                Self::Udp => Transport::Udp,
+                Self::Dot => tcp(Some(tls), None, false),
+                Self::Https(_) => tcp(Some(tls), http, false),
+                Self::Http3(_) => Transport::Quic { tls, http },
+                Self::Doq => Transport::Quic { tls, http: None },
+            }
+        })
+        .await
+    }
+
+    fn client(self, server: SocketAddr, tls: Arc<rustls::ClientConfig>) -> Box<dyn Resolver> {
+        let metrics = Metrics::default();
+        let (host, port) = (server.ip().to_string(), server.port());
+        let timeout = TIMEOUT;
+        match self {
+            Self::Udp => {
+                let options = UdpOptions {
+                    host,
+                    port,
+                    timeout,
+                    payload: None,
+                };
+                Box::new(UdpClient::new("up", options, &metrics))
+            }
+            Self::Dot => {
+                let tls = Some(Tls {
+                    server_name: ServerName::try_from("dns.test").unwrap(),
+                    config: tls,
+                });
+                let options = rdns_upstream::Options {
+                    host,
+                    port,
+                    timeout,
+                    tls,
+                };
+                Box::new(StreamClient::new("up", options, &metrics))
+            }
+            Self::Https(method) | Self::Http3(method) => {
+                let options = HttpsOptions {
+                    url: format!("https://dns.test:{port}/dns-query{{?dns}}"),
+                    bootstrap: Some(server.ip()),
+                    method,
+                    timeout,
+                    idle_timeout: None,
+                    tls,
+                    quic: matches!(self, Self::Http3(_)),
+                };
+                Box::new(HttpsClient::new("up", options, &metrics).unwrap())
+            }
+            Self::Doq => {
+                let options = QuicOptions {
+                    host,
+                    port,
+                    timeout,
+                    server_name: "dns.test".into(),
+                    tls,
+                    early_data: true,
+                };
+                Box::new(QuicClient::new("up", options, &metrics).unwrap())
+            }
+        }
+    }
+}
+
+fn query(name: &str) -> Message {
+    let mut query = Message::query();
+    query.metadata.id = 7;
+    query.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    query.set_edns(Edns::new());
+    query
+}
+
+async fn ask(client: &dyn Resolver, name: &str) -> Result<Message, ResolveError> {
+    let info = ClientInfo {
+        source_ip: "192.0.2.1".parse().unwrap(),
+        tenant: None,
+        listener: "none".into(),
+    };
+    let answer = client.resolve(&query(name), &info).await?;
+    let message = answer.into_message().unwrap();
+    assert_eq!(message.metadata.id, 7);
+    Ok(message)
+}
+
+#[tokio::test]
+async fn answers_with_every_protocol() {
+    let files = Files::new();
+    for protocol in ENCRYPTED.into_iter().chain([Protocol::Udp]) {
+        let server = protocol.server(&files, false).await;
+        let client = protocol.client(server.address, files.client(false));
+        let (a, b) = tokio::join!(ask(&*client, "a."), ask(&*client, "b."));
+        let a = a.unwrap_or_else(|error| panic!("{protocol:?}: {error}"));
+        assert_eq!(a.answers.len(), 1, "{protocol:?}");
+        b.unwrap();
+        if protocol != Protocol::Udp {
+            let long = ask(&*client, "long.").await.unwrap();
+            assert_eq!(long.answers.len(), 200, "{protocol:?}");
+            assert!(ask(&*client, "drop.").await.is_err(), "{protocol:?}");
+            // Only that query failed, or a new connection was made.
+            ask(&*client, "a.").await.unwrap();
+            assert!(server.metrics.counter("listener.test.drop").get() >= 1);
+        }
+        let clients = server.probe.clients.lock().unwrap();
+        assert_eq!(clients[0].source_ip, server.address.ip());
+        assert_eq!(&*clients[0].listener, "test");
+        assert!(server.metrics.counter("listener.test.query").get() >= 2);
+        let method = match protocol {
+            Protocol::Https(method) | Protocol::Http3(method) => method,
+            Protocol::Doq => {
+                assert_eq!(server.metrics.counter("listener.test.session").get(), 1);
+                assert_eq!(server.metrics.counter("listener.test.stream").get(), 5);
+                continue;
+            }
+            _ => continue,
+        };
+        let (get, post) = match method {
+            HttpMethod::Get => (5, 0),
+            HttpMethod::Post => (0, 5),
+        };
+        assert_eq!(server.metrics.counter("listener.test.get").get(), get);
+        assert_eq!(server.metrics.counter("listener.test.post").get(), post);
+    }
+}
+
+#[tokio::test]
+async fn finishes_queries_on_shutdown() {
+    let files = Files::new();
+    for protocol in ENCRYPTED.into_iter().chain([Protocol::Udp]) {
+        let server = protocol.server(&files, false).await;
+        let client = protocol.client(server.address, files.client(false));
+        ask(&*client, "a.").await.unwrap();
+        let (answer, ()) = tokio::join!(ask(&*client, "slow."), async {
+            sleep(Duration::from_millis(100)).await;
+            server.shutdown.cancel();
+        });
+        assert_eq!(answer.unwrap().answers.len(), 1, "{protocol:?}");
+        let stopped = timeout(Duration::from_secs(1), server.task).await;
+        stopped
+            .unwrap_or_else(|_| panic!("{protocol:?} still runs"))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn can_require_client_certificates() {
+    let files = Files::new();
+    for protocol in ENCRYPTED {
+        let server = protocol.server(&files, true).await;
+        let with = protocol.client(server.address, files.client(true));
+        ask(&*with, "a.").await.unwrap();
+        let without = protocol.client(server.address, files.client(false));
+        assert!(ask(&*without, "a.").await.is_err(), "{protocol:?}");
+        assert_eq!(server.probe.clients.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn tenants_over_encrypted_connections() {
+    let files = Files::new();
+    let tlv = Tlv {
+        kind: TENANT_TLV,
+        value: b"ACME".to_vec(),
+    };
+    let client: SocketAddr = "192.0.2.9:4000".parse().unwrap();
+    for http in [false, true] {
+        let server = start(ANY, |metrics| {
+            let http = http.then(|| Http::new("test", None, metrics));
+            tcp(Some(files.server(false)), http, true)
+        })
+        .await;
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        let header = encode_v2(client, server.address, std::slice::from_ref(&tlv)).unwrap();
+        stream.write_all(&header).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(files.client(false));
+        let name = ServerName::try_from("dns.test").unwrap();
+        let mut stream = connector.connect(name, stream).await.unwrap();
+        let wire = query("a.").to_vec().unwrap();
+        let mut request = if http {
+            let head = "POST / HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\nContent-Length:";
+            format!("{head} {}\r\n\r\n", wire.len()).into_bytes()
+        } else {
+            (wire.len() as u16).to_be_bytes().to_vec()
+        };
+        request.extend(wire);
+        stream.write_all(&request).await.unwrap();
+        let mut start = [0; 2];
+        stream.read_exact(&mut start).await.unwrap();
+        let clients = server.probe.clients.lock().unwrap();
+        assert_eq!(clients[0].source_ip, client.ip());
+        assert_eq!(clients[0].tenant.as_ref().unwrap().as_str(), "acme");
+    }
+}
+
+#[tokio::test]
+async fn rejects_bad_http_requests() {
+    let trusted = Some("127.0.0.0/8".parse().unwrap());
+    let server = start(ANY, |metrics| {
+        tcp(None, Some(Http::new("test", trusted, metrics)), false)
+    })
+    .await;
+    let url = format!("http://{}/any/path", server.address);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
+    for query in ["", "?other=1", "?dns=***", "?dns=AAAA"] {
+        let status = status(client.get(format!("{url}{query}"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(
+        status(client.put(&url)).await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        status(client.post(&url).body(vec![0; 65_536])).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let drop = query("drop.").to_vec().unwrap();
+    assert_eq!(
+        status(client.post(&url).body(drop)).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let request = client.post(&url).body(query("a.").to_vec().unwrap());
+    let request = request.header("X-Forwarded-For", "6.6.6.6, 192.0.2.5");
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/dns-message"
+    );
+    // Padded, since the query had EDNS.
+    assert_eq!(response.bytes().await.unwrap().len(), 468);
+    let clients = server.probe.clients.lock().unwrap();
+    assert_eq!(clients.last().unwrap().source_ip.to_string(), "192.0.2.5");
+}
+
+#[tokio::test]
+async fn closes_idle_http_connections() {
+    let probe = Arc::new(Probe::default());
+    let metrics = Metrics::default();
+    let limits = Limits {
+        session_idle: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let listener = Listener {
+        id: "test".into(),
+        address: ANY.parse().unwrap(),
+        resolver: probe,
+        allowed_net: vec![],
+        limits,
+        metrics: ListenerMetrics::new("test", &metrics),
+        transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
+    };
+    let listener = listener.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(listener.serve(CancellationToken::new()));
+    // One that never says anything, and one that stops after the HTTP/2 preface.
+    for preface in [
+        &b""[..],
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0",
+    ] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(preface).await.unwrap();
+        let started = Instant::now();
+        let mut rest = Vec::new();
+        let closed = timeout(Duration::from_secs(8), stream.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "still open after {:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+}
+
+#[tokio::test]
+async fn udp_answers_from_the_address_that_was_asked() {
+    let server = start("0.0.0.0:0", |_| Transport::Udp).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let asked: SocketAddr = format!("127.0.0.2:{}", server.address.port())
+        .parse()
+        .unwrap();
+    let mut buffer = [0; 2048];
+    for (name, truncated) in [("a.", false), ("long.", true)] {
+        let wire = query(name).to_vec().unwrap();
+        socket.send_to(&wire, asked).await.unwrap();
+        let received = timeout(TIMEOUT, socket.recv_from(&mut buffer)).await;
+        let (len, from) = received.unwrap().unwrap();
+        assert_eq!(from, asked);
+        let message = Message::from_vec(&buffer[..len]).unwrap();
+        assert_eq!(message.metadata.truncation, truncated);
+    }
+    // Not a query, so there is no answer, and the server goes on.
+    socket.send_to(b"x", asked).await.unwrap();
+    socket
+        .send_to(&query("b.").to_vec().unwrap(), asked)
+        .await
+        .unwrap();
+    let received = timeout(TIMEOUT, socket.recv_from(&mut buffer)).await;
+    let (len, _) = received.unwrap().unwrap();
+    let message = Message::from_vec(&buffer[..len]).unwrap();
+    assert_eq!(message.queries[0].name().to_string(), "b.");
+}

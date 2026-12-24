@@ -95,20 +95,17 @@ async fn main() -> anyhow::Result<()> {
         } => result?,
         _ = terminate.recv() => return Ok(()),
     }
-    let mut tcp = Vec::new();
-    for listener in pipeline.tcp {
-        let socket = listener
-            .bind()
-            .await
-            .with_context(|| format!("listener {:?} on {}", listener.id, listener.address))?;
-        tcp.push((listener, socket));
+    let mut listeners = Vec::new();
+    for listener in pipeline.listeners {
+        let context = format!("listener {:?} on {}", listener.id, listener.address);
+        listeners.push(listener.bind().await.context(context)?);
     }
     let mut running = JoinSet::new();
     for listener in admin {
         running.spawn(listener.serve(shutdown.clone()));
     }
-    for (listener, socket) in tcp {
-        running.spawn(listener.serve(socket, shutdown.clone()));
+    for listener in listeners {
+        running.spawn(listener.serve(shutdown.clone()));
     }
 
     tokio::select! {

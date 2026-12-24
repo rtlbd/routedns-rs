@@ -1,6 +1,12 @@
 [listeners]
 local-tcp = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "query-log", proxy-protocol = true }
+over-doh = { protocol = "udp", address = "0.0.0.0:5310", resolver = "self-doh" }
+over-doq = { protocol = "udp", address = "0.0.0.0:5311", resolver = "self-doq" }
 local-tcp-inactive = { protocol = "tcp", address = "0.0.0.0:5302", resolver = "bd-split-inactive", proxy-protocol = true }
+udp = { protocol = "udp", address = "0.0.0.0:5300", resolver = "global-cache" }
+dot = { protocol = "dot", address = "0.0.0.0:8853", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+doh = { protocol = "doh", address = "0.0.0.0:8443", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+doq = { protocol = "doq", address = "0.0.0.0:8853", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
 admin = { protocol = "admin", address = "0.0.0.0:443", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
 
 [groups]
@@ -28,3 +34,7 @@ backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${V
 global = { protocol = "dot", address = "haproxy:854", server-name = "dns.test", ca = "/certs/ca.pem" }
 bd1 = { protocol = "tcp", address = "bd1:5302" }
 bd2 = { protocol = "tcp", address = "upstream:5302" }
+
+# Through this image's own listeners
+self-doh = { protocol = "doh", address = "https://dns.test:8443/dns-query", bootstrap-address = "127.0.0.1", ca = "/certs/ca.pem" }
+self-doq = { protocol = "doq", address = "127.0.0.1:8853", server-name = "dns.test", ca = "/certs/ca.pem" }

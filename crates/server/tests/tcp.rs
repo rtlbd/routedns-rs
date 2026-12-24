@@ -8,7 +8,8 @@ use hickory_proto::rr::{Name, RecordType};
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, reply};
 use rdns_proxy_protocol::{Tlv, encode_v2};
-use routedns_rs::tcp::{Limits, ListenerMetrics, TENANT_TLV, TcpListener};
+use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
+use routedns_rs::tcp::TENANT_TLV;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -48,26 +49,34 @@ struct Server {
     task: JoinHandle<()>,
 }
 
-async fn start(edit: impl FnOnce(&mut TcpListener)) -> Server {
+fn tcp(proxy_protocol: bool) -> Transport {
+    Transport::Tcp {
+        proxy_protocol,
+        tls: None,
+        http: None,
+    }
+}
+
+async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
     let probe = Arc::new(Probe::default());
-    let mut listener = TcpListener {
+    let mut listener = Listener {
         id: "test".into(),
         address: "127.0.0.1:0".parse().unwrap(),
         resolver: probe.clone(),
         allowed_net: vec![],
-        proxy_protocol: true,
+        transport: tcp(true),
         limits: Limits {
-            proxy_header: Duration::from_millis(200),
+            handshake: Duration::from_millis(200),
             idle: Duration::from_millis(200),
             ..Limits::default()
         },
         metrics: ListenerMetrics::new("test", &Metrics::default()),
     };
     edit(&mut listener);
-    let socket = listener.bind().await.unwrap();
-    let address = socket.local_addr().unwrap();
+    let listener = listener.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
-    let task = tokio::spawn(listener.serve(socket, shutdown.clone()));
+    let task = tokio::spawn(listener.serve(shutdown.clone()));
     Server {
         address,
         probe,
@@ -155,7 +164,7 @@ async fn passes_client_ip_and_tenant() {
 #[tokio::test]
 async fn works_byte_by_byte() {
     let server = start(|l| {
-        l.limits.proxy_header = Duration::from_secs(5);
+        l.limits.handshake = Duration::from_secs(5);
         l.limits.idle = Duration::from_secs(5);
     })
     .await;
@@ -186,7 +195,7 @@ async fn closes_connections_without_a_valid_header() {
 
 #[tokio::test]
 async fn silent_client_does_not_block_others() {
-    let server = start(|l| l.limits.proxy_header = Duration::from_secs(60)).await;
+    let server = start(|l| l.limits.handshake = Duration::from_secs(60)).await;
     let _silent = server.connect(&[]).await;
     let wire = [header("203.0.113.9:1", b"t"), query(1, "a.")].concat();
     read(&mut server.connect(&wire).await).await;
@@ -264,7 +273,7 @@ async fn allowed_net_applies_to_the_proxied_address() {
 
 #[tokio::test]
 async fn plain_tcp_uses_the_peer_address() {
-    let server = start(|l| l.proxy_protocol = false).await;
+    let server = start(|l| l.transport = tcp(false)).await;
     read(&mut server.connect(&query(1, "a.")).await).await;
     let clients = server.probe.clients.lock().unwrap();
     assert_eq!(clients[0].source_ip.to_string(), "127.0.0.1");

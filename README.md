@@ -7,16 +7,17 @@ Proprietary: see [LICENSE](LICENSE).
 
 ## Status
 
-Phase 2. It has everything that the production pipeline needs. The image is
-tested behind HAProxy and with Valkey, but it hasn't run with the real upstream servers yet. Try it on staging first.
+Phase 3. It has everything that the production pipeline needs, and the other
+common listeners. The image is tested behind HAProxy and with Valkey, but it
+hasn't run with the real upstream servers yet. Try it on staging first.
 
 | Phase | Content | State |
 |---|---|---|
 | 0 | TCP listener, PROXY protocol, tenant TLV, `--check`, A/B tool | done |
 | 1 | Rate limits, adblock and BD lists, MX/TXT routing, memory cache, BD fail-back, DoT upstreams, TTL limits, ECS, query log, metrics, expired tenants | done |
 | 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | done |
-| 3 | Other listeners and clients: UDP, DoT, DoH, DoQ | next |
-| 4 | Other groups and modifiers | |
+| 3 | Listeners and clients for UDP, DoT, DoH (HTTP/1.1, 2 and 3) and DoQ | done |
+| 4 | Other groups and modifiers | next |
 | 5 | Other blocklist formats | |
 | 6 | ODoH, DTLS, Lua | |
 
@@ -28,7 +29,13 @@ cargo run --bin routedns-rs -- examples/static.toml           # refuses everythi
 ```
 
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
-needs the environment variable `VALKEY_PASSWORD`. `RUST_LOG=debug` shows why connections are closed.
+needs the environment variable `VALKEY_PASSWORD`.
+[examples/listeners.toml](examples/listeners.toml) has every other kind of
+listener and client. `RUST_LOG=debug` shows why connections are closed.
+
+A tenant is only known from the PROXY protocol, so clients that connect to a
+listener directly, or over UDP or QUIC, have none. The number of connections
+isn't limited: a listener on the internet needs a firewall or proxy in front.
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
@@ -61,6 +68,12 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   as they finish. A slow name doesn't hold up the others.
 - A connection isn't closed after 128 queries.
 - A tenant code that isn't valid UTF-8 closes the connection.
+- A UDP response is at most 1232 bytes long, even if the client allows more.
+  A longer one is sent without records and marked as truncated.
+- A UDP client uses a new port for every query, sends it again after half of
+  the timeout, and asks over TCP if the response is truncated.
+- `bootstrap-resolver`, `ip-version`, `local-address` and `socks5-*` aren't
+  supported yet, nor is `enable-0rtt` for DoH.
 - When an upstream server closes the connection, unanswered queries are sent
   again on a new one instead of waiting for the timeout.
 - The cache ignores the case of names, and keeps answers with and without
@@ -91,7 +104,7 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 | `crates/core` | `Resolver` trait, client info, answers, simple resolvers |
 | `crates/groups` | Rate limits, lists, router, fail-back, TTL and ECS modifiers, query log |
 | `crates/cache` | Memory and Valkey cache, shared queries, prefetch |
-| `crates/upstream` | Clients for DNS over TCP, TLS and QUIC |
+| `crates/upstream` | Clients for DNS over UDP, TCP, TLS, HTTPS and QUIC |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `deploy` | Compose file for routedns-core, image test |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |

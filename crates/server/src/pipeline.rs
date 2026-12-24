@@ -1,7 +1,7 @@
 //! Turns a configuration into listeners connected to resolvers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,21 +15,26 @@ use rdns_groups::{
     Blocklist, EcsModifier, EcsOperation, FailBack, IpRateLimiter, Limit, Location, LogWriter,
     QueryLog, Route, Router, Source, TenantRateLimiter, TtlModifier,
 };
-use rdns_upstream::{QuicClient, QuicOptions, StreamClient, Tls};
+use rdns_upstream::{
+    HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
+    UdpOptions,
+};
 use rustls::pki_types::ServerName;
 
 use crate::admin::AdminListener;
 use crate::config::{
-    self, CacheBackend, Config, EcsOp, Group, ListFormat, Listener, LogFormat, Upstream,
+    self, CacheBackend, Config, EcsOp, Group, HttpTransport, ListFormat, LogFormat, Upstream,
     UpstreamProtocol,
 };
-use crate::tcp::TcpListener;
+use crate::http::Http;
+use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::tls::TlsFiles;
 
 /// Like RouteDNS.
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
-    pub tcp: Vec<TcpListener>,
+    pub listeners: Vec<Listener>,
     pub admin: Vec<AdminListener>,
     /// They have to be started before queries are answered.
     pub blocklists: Vec<Arc<Blocklist>>,
@@ -61,56 +66,162 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.resolver(&id)?;
     }
 
-    let mut tcp = Vec::new();
+    let mut listeners = Vec::new();
     let mut admin = Vec::new();
     for (id, listener) in config.listeners {
-        match listener {
-            Listener::Tcp {
-                address,
-                resolver,
-                allowed_net,
-                proxy_protocol,
-            } => {
-                let resolver = builder
-                    .resolver(&resolver)
-                    .with_context(|| format!("listener {id:?}"))?;
-                let metrics = crate::tcp::ListenerMetrics::new(&id, &metrics);
-                tcp.push(TcpListener {
-                    id: id.into(),
-                    address,
-                    resolver,
-                    allowed_net,
-                    proxy_protocol,
-                    limits: Default::default(),
-                    metrics,
-                });
-            }
-            Listener::Admin {
-                address,
-                allowed_net,
-                server_crt,
-                server_key,
-            } => {
-                let tls = match (server_crt, server_key) {
-                    (Some(cert), Some(key)) => Some((cert, key)),
-                    (None, None) => None,
-                    _ => bail!("listener {id:?} needs both server-crt and server-key, or neither"),
-                };
-                admin.push(AdminListener {
-                    id,
-                    address,
-                    allowed_net,
-                    tls,
-                    metrics: metrics.clone(),
-                });
-            }
+        let context = format!("listener {id:?}");
+        if let Err(error) = add_listener(id, listener, &mut builder, &mut listeners, &mut admin) {
+            return Err(error.context(context));
         }
     }
-    ensure!(!tcp.is_empty(), "no DNS listeners are configured");
+    ensure!(!listeners.is_empty(), "no DNS listeners are configured");
     Ok(Pipeline {
-        tcp,
+        listeners,
         admin,
         blocklists: builder.blocklists,
+    })
+}
+
+fn add_listener(
+    id: String,
+    listener: config::Listener,
+    builder: &mut Builder,
+    listeners: &mut Vec<Listener>,
+    admin: &mut Vec<AdminListener>,
+) -> anyhow::Result<()> {
+    let metrics = builder.metrics.clone();
+    let (address, resolver, allowed_net, transport) = match listener {
+        config::Listener::Udp {
+            address,
+            resolver,
+            allowed_net,
+        } => (address, resolver, allowed_net, Transport::Udp),
+        config::Listener::Tcp {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+        } => {
+            let transport = Transport::Tcp {
+                proxy_protocol,
+                tls: None,
+                http: None,
+            };
+            (address, resolver, allowed_net, transport)
+        }
+        config::Listener::Dot {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+        } => {
+            let transport = Transport::Tcp {
+                proxy_protocol,
+                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                http: None,
+            };
+            (address, resolver, allowed_net, transport)
+        }
+        config::Listener::Doq {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+        } => {
+            let transport = Transport::Quic {
+                tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
+                http: None,
+            };
+            (address, resolver, allowed_net, transport)
+        }
+        config::Listener::Doh {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+            transport,
+            no_tls,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            frontend,
+        } => {
+            let tls = match (no_tls, server_crt, server_key) {
+                (false, Some(cert), Some(key)) => Some(tls_files(cert, key, mutual_tls, ca)?),
+                (true, None, None) if !mutual_tls && ca.is_none() => None,
+                (true, ..) => bail!("no-tls can't be used with a certificate, ca or mutual-tls"),
+                (false, ..) => bail!("server-crt and server-key are needed, or no-tls"),
+            };
+            let http = Some(Http::new(&id, frontend.trusted_proxy, &metrics));
+            let transport = match (transport, tls) {
+                (HttpTransport::Tcp, tls) => Transport::Tcp {
+                    proxy_protocol,
+                    tls,
+                    http,
+                },
+                (HttpTransport::Quic, Some(tls)) => {
+                    ensure!(!proxy_protocol, "proxy-protocol doesn't work over QUIC");
+                    Transport::Quic { tls, http }
+                }
+                (HttpTransport::Quic, None) => bail!("no-tls doesn't work over QUIC"),
+            };
+            (address, resolver, allowed_net, transport)
+        }
+        config::Listener::Admin {
+            address,
+            allowed_net,
+            server_crt,
+            server_key,
+        } => {
+            let tls = match (server_crt, server_key) {
+                (Some(cert), Some(key)) => Some(tls_files(cert, key, false, None)?),
+                (None, None) => None,
+                _ => bail!("both server-crt and server-key are needed, or neither"),
+            };
+            admin.push(AdminListener {
+                id,
+                address,
+                allowed_net,
+                tls,
+                metrics,
+            });
+            return Ok(());
+        }
+    };
+    listeners.push(Listener {
+        resolver: builder.resolver(&resolver)?,
+        metrics: ListenerMetrics::new(&id, &metrics),
+        id: id.into(),
+        address,
+        allowed_net,
+        limits: Limits::default(),
+        transport,
+    });
+    Ok(())
+}
+
+fn tls_files(
+    certificate: PathBuf,
+    key: PathBuf,
+    mutual_tls: bool,
+    ca: Option<PathBuf>,
+) -> anyhow::Result<TlsFiles> {
+    ensure!(
+        mutual_tls == ca.is_some(),
+        "mutual-tls and ca only work together"
+    );
+    Ok(TlsFiles {
+        certificate,
+        key,
+        client_ca: ca,
     })
 }
 
@@ -179,62 +290,127 @@ impl Builder {
     }
 
     fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
-        let default_port = match upstream.protocol {
-            UpstreamProtocol::Tcp => 53,
-            UpstreamProtocol::Dot | UpstreamProtocol::Doq => 853,
-        };
-        let (host, port) = split_address(&upstream.address, default_port)?;
+        use UpstreamProtocol::{Doh, Doq, Dot, Tcp, Udp};
+        let protocol = upstream.protocol;
+        // Options that would be ignored are most likely mistakes.
+        for (option, is_set, protocols) in [
+            (
+                "server-name",
+                upstream.server_name.is_some(),
+                &[Dot, Doq][..],
+            ),
+            ("ca", upstream.ca.is_some(), &[Dot, Doh, Doq]),
+            (
+                "client-crt",
+                upstream.client_crt.is_some(),
+                &[Dot, Doh, Doq],
+            ),
+            (
+                "client-key",
+                upstream.client_key.is_some(),
+                &[Dot, Doh, Doq],
+            ),
+            ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
+            ("transport", upstream.transport.is_some(), &[Doh]),
+            ("doh", upstream.doh.is_some(), &[Doh]),
+            ("edns0-udp-size", upstream.edns0_udp_size.is_some(), &[Udp]),
+        ] {
+            ensure!(
+                !is_set || protocols.contains(&protocol),
+                "{option} has no effect with this protocol"
+            );
+        }
         let timeout = match upstream.query_timeout {
             Some(0) => bail!("query-timeout must not be 0"),
             Some(seconds) => Duration::from_secs(seconds),
             None => DEFAULT_QUERY_TIMEOUT,
         };
-        ensure!(
-            !upstream.enable_0rtt || upstream.protocol == UpstreamProtocol::Doq,
-            "enable-0rtt only has an effect with protocol \"doq\""
-        );
-        let tls = if upstream.protocol == UpstreamProtocol::Tcp {
-            ensure!(
-                upstream.server_name.is_none() && upstream.ca.is_none(),
-                "server-name and ca have no effect with protocol \"tcp\""
-            );
+        let tls = if matches!(protocol, Udp | Tcp) {
             None
         } else {
-            let name = upstream.server_name.unwrap_or_else(|| host.clone());
-            let server_name = ServerName::try_from(name.clone())
-                .with_context(|| format!("invalid server name {name:?}"))?;
-            let config = self.tls(upstream.ca.as_deref())?;
-            if upstream.protocol == UpstreamProtocol::Doq {
-                let options = QuicOptions {
+            let client = match (&upstream.client_crt, &upstream.client_key) {
+                (Some(certificate), Some(key)) => Some((certificate.as_path(), key.as_path())),
+                (None, None) => None,
+                _ => bail!("client-crt and client-key only work together"),
+            };
+            Some(self.tls(upstream.ca.as_deref(), client)?)
+        };
+        let bootstrap = upstream.bootstrap_address;
+        if protocol == Doh {
+            let doh = upstream.doh.unwrap_or_default();
+            ensure!(doh.idle_timeout != Some(0), "idle-timeout must not be 0");
+            let options = HttpsOptions {
+                url: upstream.address,
+                bootstrap,
+                method: match doh.method {
+                    config::HttpMethod::Get => HttpMethod::Get,
+                    config::HttpMethod::Post => HttpMethod::Post,
+                },
+                timeout,
+                idle_timeout: doh.idle_timeout.map(Duration::from_secs),
+                tls: tls.expect("set above"),
+                quic: upstream.transport == Some(HttpTransport::Quic),
+            };
+            return Ok(Arc::new(HttpsClient::new(id, options, &self.metrics)?));
+        }
+
+        let default_port = if tls.is_some() { 853 } else { 53 };
+        let (name, port) = split_address(&upstream.address, default_port)?;
+        let host = bootstrap.map_or_else(|| name.clone(), |ip| ip.to_string());
+        let Some(config) = tls else {
+            if protocol == Udp {
+                let options = UdpOptions {
                     host,
                     port,
                     timeout,
-                    server_name: name,
-                    tls: config,
-                    early_data: upstream.enable_0rtt,
+                    payload: upstream.edns0_udp_size,
                 };
-                return Ok(Arc::new(QuicClient::new(id, options, &self.metrics)?));
+                return Ok(Arc::new(UdpClient::new(id, options, &self.metrics)));
             }
-            Some(Tls {
-                server_name,
-                config,
-            })
+            let options = rdns_upstream::Options {
+                host,
+                port,
+                timeout,
+                tls: None,
+            };
+            return Ok(Arc::new(StreamClient::new(id, options, &self.metrics)));
         };
+        let name = upstream.server_name.unwrap_or(name);
+        let server_name = ServerName::try_from(name.clone())
+            .with_context(|| format!("invalid server name {name:?}"))?;
+        if protocol == Doq {
+            let options = QuicOptions {
+                host,
+                port,
+                timeout,
+                server_name: name,
+                tls: config,
+                early_data: upstream.enable_0rtt,
+            };
+            return Ok(Arc::new(QuicClient::new(id, options, &self.metrics)?));
+        }
         let options = rdns_upstream::Options {
             host,
             port,
             timeout,
-            tls,
+            tls: Some(Tls {
+                server_name,
+                config,
+            }),
         };
         Ok(Arc::new(StreamClient::new(id, options, &self.metrics)))
     }
 
-    fn tls(&mut self, ca: Option<&Path>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-        if ca.is_some() {
-            return rdns_upstream::tls_config(ca);
+    fn tls(
+        &mut self,
+        ca: Option<&Path>,
+        client: Option<(&Path, &Path)>,
+    ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+        if ca.is_some() || client.is_some() {
+            return rdns_upstream::tls_config(ca, client);
         }
         if self.system_tls.is_none() {
-            self.system_tls = Some(rdns_upstream::tls_config(None)?);
+            self.system_tls = Some(rdns_upstream::tls_config(None, None)?);
         }
         Ok(self.system_tls.clone().expect("set above"))
     }
@@ -546,9 +722,57 @@ mod tests {
         let text = include_str!("../../../examples/tenants.toml");
         let text = text.replace("${VALKEY_PASSWORD}", "secret");
         let pipeline = build(Config::parse(&text).unwrap()).unwrap();
-        assert_eq!(pipeline.tcp.len(), 2);
+        assert_eq!(pipeline.listeners.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
         assert_eq!(pipeline.blocklists.len(), 3);
+    }
+
+    #[test]
+    fn listeners_example_is_valid() {
+        let text = include_str!("../../../examples/listeners.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.listeners.len(), 7);
+    }
+
+    #[test]
+    fn rejects_inconsistent_listeners_and_resolvers() {
+        const TLS: &str = "server-crt = 'c'\nserver-key = 'k'";
+        for (listener, expected) in [
+            ("protocol = 'doh'".to_owned(), "or no-tls"),
+            (format!("protocol = 'doh'\nno-tls = true\n{TLS}"), "no-tls"),
+            (
+                "protocol = 'doh'\nno-tls = true\ntransport = 'quic'".into(),
+                "QUIC",
+            ),
+            (
+                format!("protocol = 'doh'\ntransport = 'quic'\nproxy-protocol = true\n{TLS}"),
+                "proxy-protocol",
+            ),
+            (
+                format!("protocol = 'dot'\nmutual-tls = true\n{TLS}"),
+                "mutual-tls",
+            ),
+            (format!("protocol = 'doq'\nca = 'ca'\n{TLS}"), "mutual-tls"),
+        ] {
+            let error = error(&format!(
+                "[listeners.a]\naddress = '127.0.0.1:0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'static-responder'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (resolver, expected) in [
+            ("protocol = 'udp'\nserver-name = 'a'", "server-name"),
+            ("protocol = 'tcp'\nedns0-udp-size = 1", "edns0-udp-size"),
+            ("protocol = 'dot'\ndoh = {}", "doh"),
+            ("protocol = 'dot'\nclient-crt = 'c'", "client-key"),
+            ("protocol = 'doh'\nenable-0rtt = true", "enable-0rtt"),
+            ("protocol = 'doh'", "invalid URL"),
+        ] {
+            let error = error(&format!(
+                "{LISTENER}\n[resolvers.b]\naddress = 'dns.test'\n{resolver}"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]

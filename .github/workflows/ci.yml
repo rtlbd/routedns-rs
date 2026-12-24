@@ -19,6 +19,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked --bin routedns-rs -- --check examples/static.toml
+      - run: cargo run --locked --bin routedns-rs -- --check examples/listeners.toml
       - run: cargo run --locked --bin routedns-rs -- --check examples/tenants.toml
         env:
           VALKEY_PASSWORD: unused

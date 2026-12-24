@@ -172,6 +172,9 @@ pub fn pad(message: &mut Message, block: usize) {
     if let Some(edns) = &mut message.edns {
         // The option itself has a header of four bytes.
         let padding = (block - (wire.len() + 4) % block) % block;
+        if wire.len() + 4 + padding > usize::from(u16::MAX) {
+            return;
+        }
         edns.options_mut()
             .insert(EdnsOption::Unknown(PADDING, vec![0; padding]));
     }
