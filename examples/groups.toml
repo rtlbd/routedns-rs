@@ -1,0 +1,240 @@
+# The groups and routes that aren't in tenants.toml, each with its options. A
+# real configuration needs few of them. The order here is that of a query.
+
+[listeners.tcp]
+address = "127.0.0.1:5300"
+protocol = "tcp"
+resolver = "syslog"
+
+[listeners.doh]
+address = "127.0.0.1:8080"
+protocol = "doh"
+no-tls = true
+resolver = "syslog"
+
+
+# --- Logs ---
+
+# Without network and address, it is the syslog server of this machine
+[groups.syslog]
+type = "syslog"
+resolvers = ["query-log"]
+network = "udp"
+address = "127.0.0.1:514"
+priority = "info"
+tag = "routedns-rs"
+log-request = true
+log-response = true
+
+[groups.query-log]
+type = "query-log"
+resolvers = ["clients"]
+output-format = "text"
+
+
+# --- Who may ask, and for what ---
+
+[groups.clients]
+type = "client-blocklist"
+resolvers = ["router"]
+blocklist-resolver = "drop"
+blocklist = ["192.0.2.0/24", "2001:db8::/32"]
+# Or by location, with IDs from https://www.geonames.org/:
+# location-db = "/usr/share/GeoIP/GeoLite2-City.mmdb"
+# blocklist-source = [{ format = "location", source = "/etc/routedns-rs/locations.txt" }]
+
+# Never answers
+[groups.drop]
+type = "drop"
+
+# The first route whose conditions are all met. Names are regular expressions.
+[routers.router]
+routes = [
+  { class = "CH", resolver = "refused" },
+  { type = "ANY", resolver = "rfc8482" },
+  { name = '^([0-9]+-){3}[0-9]+\.ip\.example\.$', resolver = "address-in-name" },
+  { name = '\.old\.example\.$', resolver = "renamed" },
+  { listener = "^doh$", doh-path = "^/family$", resolver = "family" },
+  { source = "10.0.0.0/8", weekdays = ["mon", "tue", "wed", "thu", "fri"], after = "09:00", before = "17:00", resolver = "work" },
+  { types = ["A", "AAAA"], invert = true, resolver = "cache" },
+  { resolver = "blocklist" },
+]
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+edns0-ede = { code = 18, text = "{{ .Question }} is not for you" }
+
+[groups.rfc8482]
+type = "static-responder"
+answer = ["IN 3600 HINFO RFC8482 \"\""]
+
+# 192-0-2-1.ip.example has the address 192.0.2.1
+[groups.address-in-name]
+type = "static-template"
+answer = [
+  '{{ .Question }} 3600 IN {{ .QuestionType }} {{ replaceAll (index (split .Question ".") 0) "-" "." }}',
+]
+
+# Asks for a.new.example instead of a.old.example. The client doesn't see it.
+[groups.renamed]
+type = "replace"
+resolvers = ["cache"]
+replace = [{ from = '^(.*)\.old\.example\.$', to = '${1}.new.example.' }]
+
+
+# --- Blocklists ---
+
+[groups.blocklist]
+type = "blocklist-v2"
+resolvers = ["answers"]
+blocklist-format = "domain"
+blocklist = ["ads.example", ".tracker.example"]
+# Lists from files or the web can be added, as many as needed:
+# blocklist-refresh = 86400
+# blocklist-source = [
+#   { name = "adguard", format = "adblock", source = "https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/main/assets/filter_1.txt", allow-failure = true },
+#   { name = "stevenblack", format = "hosts", source = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", allow-failure = true },
+#   { name = "hagezi", format = "domain", include-subdomains = true, source = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", cache-dir = "/var/cache/routedns-rs" },
+# ]
+allowlist-format = "domain"
+allowlist = ["good.tracker.example"]
+edns0-ede = { code = 15, text = "{{ .Question }} is blocked by {{ .Blocklist }}" }
+
+# No public name may have a private address
+[groups.answers]
+type = "response-blocklist-ip"
+resolvers = ["aliases"]
+blocklist = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+filter = true
+
+# Aliases of blocked names
+[groups.aliases]
+type = "response-blocklist-name"
+resolvers = ["fastest-address"]
+blocklist-format = "domain"
+blocklist = [".tracker.example"]
+
+# Puts the address first that accepts a connection first
+[groups.fastest-address]
+type = "fastest-tcp"
+resolvers = ["cache"]
+port = 443
+success-ttl-min = 60
+
+
+# --- Cache ---
+
+[groups.cache]
+type = "cache"
+resolvers = ["prefetch"]
+cache-answer-shuffle = "round-robin"
+cache-harden-below-nxdomain = true
+cache-flush-query = "flush.cache.example."
+backend = { type = "memory", size = 10000, filename = "/var/tmp/routedns-rs.cache", save-interval = 300 }
+
+# Repeats what is asked five times an hour, before it leaves a cache behind it
+[groups.prefetch]
+type = "prefetch"
+resolvers = ["shared-cache"]
+prefetch-window = "1h"
+prefetch-threshold = 5
+prefetch-max-items = 1000
+
+# This cache can be shared by several servers, here through a socket
+[groups.shared-cache]
+type = "cache"
+resolvers = ["short"]
+backend = { type = "redis", redis-network = "unix", redis-address = "/run/valkey/valkey.sock" }
+
+
+# --- Changes to answers and queries ---
+
+# No records that weren't asked for
+[groups.short]
+type = "response-minimize"
+resolvers = ["no-aliases"]
+
+# Only the records of the type that was asked for
+[groups.no-aliases]
+type = "response-collapse"
+resolvers = ["one-ttl"]
+
+[groups.one-ttl]
+type = "ttl-modifier"
+resolvers = ["add-network"]
+ttl-select = "lowest"
+ttl-min = 60
+
+[groups.add-network]
+type = "ecs-modifier"
+resolvers = ["add-option"]
+ecs-op = "add-if-missing"
+ecs-prefix4 = 24
+ecs-prefix6 = 56
+
+[groups.add-option]
+type = "edns0-modifier"
+resolvers = ["dedup"]
+edns0-op = "add"
+edns0-code = 65001
+edns0-data = [82, 84, 0, 1]
+
+
+# --- Several upstream servers ---
+
+[groups.dedup]
+type = "request-dedup"
+resolvers = ["complete"]
+
+# Asks again over TCP if the answer was too long
+[groups.complete]
+type = "truncate-retry"
+resolvers = ["fastest"]
+retry-resolver = "google-tcp"
+
+# Asks both, and takes the first good answer
+[groups.fastest]
+type = "fastest"
+resolvers = ["cloudflare-udp", "google-udp"]
+
+# A resolver that fails isn't chosen for a minute
+[groups.family]
+type = "random"
+resolvers = ["cloudflare-family-1", "cloudflare-family-2"]
+reset-after = 60
+servfail-error = true
+
+[groups.work]
+type = "round-robin"
+resolvers = ["work-1", "work-2"]
+
+# Stays with a resolver until it fails
+[groups.work-2]
+type = "fail-rotate"
+resolvers = ["google-tcp", "cloudflare-udp"]
+empty-error = true
+
+[resolvers.work-1]
+address = "10.0.0.53:53"
+protocol = "udp"
+
+[resolvers.google-udp]
+address = "8.8.8.8:53"
+protocol = "udp"
+
+[resolvers.google-tcp]
+address = "8.8.8.8:53"
+protocol = "tcp"
+
+[resolvers.cloudflare-udp]
+address = "1.1.1.1:53"
+protocol = "udp"
+
+[resolvers.cloudflare-family-1]
+address = "1.1.1.3:53"
+protocol = "udp"
+
+[resolvers.cloudflare-family-2]
+address = "1.0.0.3:53"
+protocol = "udp"

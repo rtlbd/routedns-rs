@@ -2,7 +2,8 @@
 //! type that isn't supported is an error instead of being silently ignored.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use ipnet::IpNet;
@@ -11,39 +12,939 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Only for the reader of the file.
+    pub title: Option<String>,
+    /// Needed for listeners with `tenant-from-sni`.
+    pub tenants: Option<Tenants>,
+    pub bans: Option<Bans>,
+    #[serde(rename = "connection-limits")]
+    pub connection_limits: Option<ConnectionLimits>,
+    #[serde(rename = "device-lock")]
+    pub device_lock: Option<DeviceLock>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
+    pub resolvers: BTreeMap<String, Upstream>,
+    #[serde(default)]
     pub groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    pub routers: BTreeMap<String, Router>,
+}
+
+/// Where to find out about tenants that clients name in TLS.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Tenants {
+    /// The server name is `<tenant>.<zone>`.
+    pub zone: String,
+    /// The files that HAProxy uses as well.
+    pub map: PathBuf,
+    pub suspended_map: PathBuf,
+    /// How often to read them, in seconds.
+    #[serde(default = "default_file_refresh")]
+    pub refresh: u64,
+}
+
+/// Addresses that don't get answers from any listener.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Bans {
+    /// The file in which the API keeps the bans.
+    pub file: PathBuf,
+    /// How often to read it, in seconds.
+    #[serde(default = "default_file_refresh")]
+    pub refresh: u64,
+}
+
+fn default_file_refresh() -> u64 {
+    5
+}
+
+/// For clients that connect directly, over all listeners together. The
+/// defaults are what HAProxy allows.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ConnectionLimits {
+    /// Connections at the same time.
+    pub total: u32,
+    /// For each address, or network of 64 bits with IPv6.
+    pub address: ConnectionLimit,
+    pub tenant: ConnectionLimit,
+}
+
+/// Limits the devices of each tenant that is known by the server name. The
+/// defaults are those of HAProxy.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DeviceLock {
+    pub devices: usize,
+    /// How long a device keeps its place after its last connection, in
+    /// seconds.
+    pub ttl: u32,
+    /// With this token, the API can free the places through an admin listener.
+    pub reset_token: Option<String>,
+}
+
+impl Default for DeviceLock {
+    fn default() -> Self {
+        Self {
+            devices: 3,
+            ttl: 600,
+            reset_token: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Listener {
-    pub address: SocketAddr,
-    pub protocol: Protocol,
-    pub resolver: String,
-    /// Clients that may send queries. Empty means everyone.
+pub struct ConnectionLimit {
+    /// Connections at the same time.
+    pub open: u32,
+    /// New connections within `window`, which is in seconds.
+    pub new: u32,
+    pub window: u32,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            total: 5000,
+            address: ConnectionLimit {
+                open: 20,
+                new: 60,
+                window: 30,
+            },
+            tenant: ConnectionLimit {
+                open: 30,
+                new: 240,
+                window: 60,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "protocol",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Listener {
+    Udp {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+    },
+    Tcp {
+        address: ListenAddress,
+        resolver: String,
+        /// Clients that may send queries. Empty means everyone.
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        /// Require a PROXY protocol header on every connection.
+        #[serde(default)]
+        proxy_protocol: bool,
+    },
+    Dot {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        #[serde(default)]
+        proxy_protocol: bool,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        /// Require client certificates that are signed by `ca`.
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
+    },
+    Doh {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        #[serde(default)]
+        proxy_protocol: bool,
+        /// With QUIC it is HTTP/3, or else HTTP/1.1 and HTTP/2.
+        #[serde(default)]
+        transport: HttpTransport,
+        /// Plain HTTP, for use behind a reverse proxy.
+        #[serde(default)]
+        no_tls: bool,
+        server_crt: Option<PathBuf>,
+        server_key: Option<PathBuf>,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
+        #[serde(default)]
+        frontend: Frontend,
+    },
+    Dtls {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+    },
+    Doq {
+        address: ListenAddress,
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        /// Only serve clients that ask for the server name of a tenant.
+        #[serde(default)]
+        tenant_from_sni: bool,
+        /// Answers the queries of expired tenants.
+        inactive_resolver: Option<String>,
+    },
+    /// Oblivious DNS over HTTPS.
+    Odoh {
+        address: ListenAddress,
+        /// Answers the queries for the target.
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        #[serde(default)]
+        odoh_mode: OdohMode,
+        /// The key of the target is made from it, in hexadecimal. Without it,
+        /// there is a new key after every start.
+        key_seed: Option<String>,
+        /// The target also answers queries that aren't oblivious.
+        #[serde(default)]
+        allow_doh: bool,
+        /// The only targets that the proxy forwards to.
+        odoh_targets: Option<Vec<String>>,
+    },
+    /// Metrics over HTTP, or HTTPS if there is a certificate.
+    Admin {
+        address: ListenAddress,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: Option<PathBuf>,
+        server_key: Option<PathBuf>,
+    },
+}
+
+/// Such as `192.0.2.1:53`, `[2001:db8::1]:53`, or `:53` for every address of
+/// this machine. The port can be left out.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ListenAddress {
+    ip: Option<IpAddr>,
+    port: Option<u16>,
+}
+
+impl TryFrom<String> for ListenAddress {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> anyhow::Result<Self> {
+        let port = text.strip_prefix(':').and_then(|port| port.parse().ok());
+        let bare = text.trim_start_matches('[').trim_end_matches(']');
+        let (ip, port) = if let Some(port) = port {
+            (None, Some(port))
+        } else if let Ok(address) = text.parse::<SocketAddr>() {
+            (Some(address.ip()), Some(address.port()))
+        } else if let Ok(ip) = bare.parse() {
+            (Some(ip), None)
+        } else {
+            anyhow::bail!(
+                "invalid address {text:?}: an IP address, a port like \":53\", or both are needed"
+            );
+        };
+        Ok(Self { ip, port })
+    }
+}
+
+impl ListenAddress {
+    pub fn with_default(self, port: u16) -> SocketAddr {
+        let ip = self.ip.unwrap_or_else(|| {
+            // A socket for all IPv6 addresses accepts IPv4 as well.
+            let has_ipv6 = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok();
+            if has_ipv6 {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                Ipv4Addr::UNSPECIFIED.into()
+            }
+        });
+        SocketAddr::new(ip, self.port.unwrap_or(port))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpTransport {
+    #[default]
+    Tcp,
+    Quic,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OdohMode {
+    #[default]
+    Target,
+    Proxy,
+    Dual,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Frontend {
+    /// Reverse proxies whose `X-Forwarded-For` header is believed.
+    pub trusted_proxy: Option<IpNet>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Upstream {
+    /// Host and optional port, or a URL for HTTPS. With oblivious DNS it is
+    /// that of the proxy, and optional.
     #[serde(default)]
-    pub allowed_net: Vec<IpNet>,
-    /// Require a PROXY protocol header on every connection.
+    pub address: String,
+    pub protocol: UpstreamProtocol,
+    /// URL of the server that answers oblivious queries.
+    pub target: Option<String>,
+    /// Its public key as it publishes it, in hexadecimal.
+    pub target_config: Option<String>,
+    /// Name to verify in the certificate, if it isn't the host.
+    pub server_name: Option<String>,
+    /// Certificates to trust instead of those of the system.
+    pub ca: Option<PathBuf>,
+    /// Certificate and key to show to the server.
+    pub client_crt: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    /// Address to use instead of looking up the host.
+    pub bootstrap_address: Option<IpAddr>,
+    /// Only for HTTPS. With QUIC it is HTTP/3.
+    pub transport: Option<HttpTransport>,
+    pub doh: Option<Doh>,
+    /// The longest response to ask for. Only for UDP.
+    pub edns0_udp_size: Option<u16>,
+    /// In seconds.
+    pub query_timeout: Option<u64>,
+    /// Send queries along with the handshake, if possible. Only for QUIC.
+    #[serde(default, rename = "enable-0rtt")]
+    pub enable_0rtt: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Doh {
     #[serde(default)]
-    pub proxy_protocol: bool,
+    pub method: HttpMethod,
+    /// In seconds.
+    pub idle_timeout: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    #[default]
+    Post,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpstreamProtocol {
+    Udp,
+    Tcp,
+    Dot,
+    Dtls,
+    Doh,
+    Odoh,
+    Doq,
+}
+
+/// The `resolvers` of a group that uses exactly one.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct Next(pub String);
+
+impl TryFrom<Vec<String>> for Next {
+    type Error = &'static str;
+
+    fn try_from(resolvers: Vec<String>) -> Result<Self, Self::Error> {
+        let [resolver] = <[String; 1]>::try_from(resolvers)
+            .map_err(|_| "resolvers must contain exactly one resolver")?;
+        Ok(Self(resolver))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Group {
+    StaticResponder(StaticAnswer),
+    /// Like a static responder, with templates in the records.
+    StaticTemplate(StaticAnswer),
+    /// Never answers.
+    Drop {},
+    RateLimiter {
+        resolvers: Next,
+        limit_resolver: Option<String>,
+        requests: u32,
+        #[serde(default = "default_ip_window")]
+        window: u64,
+        #[serde(default = "default_ip_prefix4")]
+        prefix4: u8,
+        #[serde(default = "default_ip_prefix6")]
+        prefix6: u8,
+    },
+    TenantRateLimiter {
+        resolvers: Next,
+        limit_resolver: Option<String>,
+        requests: u32,
+        #[serde(default = "default_tenant_window")]
+        window: u64,
+    },
+    #[serde(rename = "blocklist-v2")]
+    Blocklist {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<List>,
+        /// Rules in the configuration itself.
+        #[serde(default)]
+        blocklist: Vec<String>,
+        blocklist_format: Option<ListFormat>,
+        /// Exceptions from the blocklist, with the same options.
+        allowlist_resolver: Option<String>,
+        #[serde(default)]
+        allowlist_refresh: u64,
+        #[serde(default)]
+        allowlist_source: Vec<List>,
+        #[serde(default)]
+        allowlist: Vec<String>,
+        allowlist_format: Option<ListFormat>,
+        edns0_ede: Option<ExtendedError>,
+    },
+    /// An older form of it, with a single list.
+    #[serde(rename = "blocklist")]
+    OldBlocklist {
+        resolvers: Next,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        source: Option<String>,
+        format: Option<ListFormat>,
+        #[serde(default)]
+        refresh: u64,
+    },
+    /// Blocks answers with addresses from a list.
+    #[serde(alias = "response-blocklist-cidr")]
+    ResponseBlocklistIp {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<NetworkList>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        #[serde(default)]
+        blocklist_format: NetworkFormat,
+        /// Database for the formats "location" and "asn".
+        location_db: Option<PathBuf>,
+        /// Remove the records instead of blocking the answer.
+        #[serde(default)]
+        filter: bool,
+        /// Block everything that is not on the list.
+        #[serde(default)]
+        inverted: bool,
+        edns0_ede: Option<ExtendedError>,
+    },
+    /// Blocks answers with names or texts from a list.
+    ResponseBlocklistName {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<List>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        blocklist_format: Option<ListFormat>,
+        #[serde(default)]
+        inverted: bool,
+        edns0_ede: Option<ExtendedError>,
+    },
+    ClientBlocklist {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<NetworkList>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        #[serde(default)]
+        blocklist_format: NetworkFormat,
+        /// Database for the formats "location" and "asn".
+        location_db: Option<PathBuf>,
+        /// Look at the address in the query, if there is one.
+        #[serde(default)]
+        use_ecs: bool,
+    },
+    Cache {
+        resolvers: Next,
+        #[serde(default = "default_negative_ttl")]
+        cache_negative_ttl: u32,
+        /// By number of the response code.
+        #[serde(default)]
+        cache_rcode_max_ttl: BTreeMap<String, u32>,
+        /// Refresh answers that are used when they have fewer seconds left.
+        #[serde(default)]
+        cache_prefetch_trigger: u32,
+        /// But not those that lasted no longer than this to begin with.
+        #[serde(default)]
+        cache_prefetch_eligible: u32,
+        cache_answer_shuffle: Option<Shuffle>,
+        #[serde(default)]
+        cache_harden_below_nxdomain: bool,
+        /// A query for this name empties the cache.
+        cache_flush_query: Option<String>,
+        /// An older way to set the size of a cache in memory.
+        cache_size: Option<u64>,
+        backend: Option<CacheBackend>,
+    },
+    /// Repeats popular queries, to keep the cache behind it filled.
+    Prefetch {
+        resolvers: Next,
+        /// Such as `1h` or `15m`.
+        #[serde(default = "default_prefetch_window")]
+        prefetch_window: String,
+        #[serde(default = "default_prefetch_threshold")]
+        prefetch_threshold: u64,
+        prefetch_cache_size: Option<u64>,
+        /// Zero means no limit.
+        #[serde(default)]
+        prefetch_max_items: u32,
+    },
+    RequestDedup {
+        resolvers: Next,
+    },
+    TtlModifier {
+        resolvers: Next,
+        ttl_select: Option<TtlSelect>,
+        #[serde(default)]
+        ttl_min: u32,
+        #[serde(default)]
+        ttl_max: u32,
+    },
+    EcsModifier {
+        resolvers: Next,
+        ecs_op: EcsOp,
+        ecs_address: Option<IpAddr>,
+        #[serde(default)]
+        ecs_prefix4: u8,
+        #[serde(default)]
+        ecs_prefix6: u8,
+    },
+    #[serde(rename = "edns0-modifier")]
+    EdnsModifier {
+        resolvers: Next,
+        edns0_op: EdnsOp,
+        edns0_code: u16,
+        #[serde(default)]
+        edns0_data: Vec<u8>,
+    },
+    /// Changes names in queries by regular expressions.
+    Replace {
+        resolvers: Next,
+        replace: Vec<Replacement>,
+    },
+    ResponseMinimize {
+        resolvers: Next,
+    },
+    ResponseCollapse {
+        resolvers: Next,
+        /// Response code if no records are left.
+        #[serde(default)]
+        null_rcode: u8,
+    },
+    TruncateRetry {
+        resolvers: Next,
+        retry_resolver: String,
+    },
+    FastestTcp {
+        resolvers: Next,
+        #[serde(default = "default_probe_port")]
+        port: u16,
+        #[serde(default)]
+        wait_all: bool,
+        #[serde(default)]
+        success_ttl_min: u32,
+    },
+    RoundRobin {
+        resolvers: Vec<String>,
+    },
+    Fastest {
+        resolvers: Vec<String>,
+    },
+    Random {
+        resolvers: Vec<String>,
+        #[serde(default = "default_reset_after")]
+        reset_after: u64,
+        #[serde(default)]
+        servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
+    },
+    FailRotate {
+        resolvers: Vec<String>,
+        #[serde(default)]
+        servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
+    },
+    FailBack {
+        resolvers: Vec<String>,
+        #[serde(default = "default_reset_after")]
+        reset_after: u64,
+        #[serde(default)]
+        servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
+    },
+    QueryLog {
+        resolvers: Next,
+        #[serde(default)]
+        output_format: LogFormat,
+        output_file: Option<PathBuf>,
+    },
+    Syslog {
+        resolvers: Next,
+        /// The server of this machine if there is no network.
+        network: Option<SyslogNetwork>,
+        address: Option<String>,
+        #[serde(default)]
+        priority: Severity,
+        #[serde(default = "default_tag")]
+        tag: String,
+        #[serde(default)]
+        log_request: bool,
+        #[serde(default)]
+        log_response: bool,
+        #[serde(default)]
+        verbose: bool,
+    },
+    Lua {
+        /// The script finds them in `Resolvers`, in this order.
+        #[serde(default)]
+        resolvers: Vec<String>,
+        lua_script: Option<String>,
+        /// A file with the script.
+        lua_script_source: Option<PathBuf>,
+        #[serde(default = "default_lua_concurrency")]
+        lua_concurrency: usize,
+        #[serde(default)]
+        lua_no_sandbox: bool,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct StaticAnswer {
+    #[serde(default)]
+    pub rcode: u8,
+    /// Records as in a zone file.
+    #[serde(default)]
+    pub answer: Vec<String>,
+    #[serde(default)]
+    pub ns: Vec<String>,
+    #[serde(default)]
+    pub extra: Vec<String>,
+    #[serde(default)]
+    pub truncate: bool,
+    pub edns0_ede: Option<ExtendedError>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendedError {
+    /// As defined in RFC 8914.
+    pub code: u16,
+    /// A template.
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    pub from: String,
+    pub to: String,
+}
+
+fn default_prefetch_window() -> String {
+    "1h".into()
+}
+fn default_prefetch_threshold() -> u64 {
+    5
+}
+fn default_probe_port() -> u16 {
+    443
+}
+fn default_lua_concurrency() -> usize {
+    4
+}
+fn default_tag() -> String {
+    "routedns-rs".into()
+}
+fn default_ip_window() -> u64 {
+    60
+}
+fn default_ip_prefix4() -> u8 {
+    24
+}
+fn default_ip_prefix6() -> u8 {
+    56
+}
+fn default_tenant_window() -> u64 {
+    1
+}
+fn default_negative_ttl() -> u32 {
+    60
+}
+fn default_reset_after() -> u64 {
+    60
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct List {
+    /// For messages. Without it, the source is the name.
+    pub name: Option<String>,
+    #[serde(default)]
+    pub format: ListFormat,
+    /// Names in the format "domain" also match all names below them.
+    #[serde(default)]
+    pub include_subdomains: bool,
+    /// URL or path of a file.
+    pub source: String,
+    /// Directory for copies of lists from the web, to start with them.
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_failure: bool,
+}
+
+/// Which formats a list of names can have.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListFormat {
+    #[default]
+    Regexp,
+    /// Hardware addresses of clients, instead of names.
+    Mac,
+    Domain,
+    /// The syntax of ad blockers such as AdGuard.
+    Adblock,
+    Hosts,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkList {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub format: NetworkFormat,
+    pub source: String,
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_failure: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkFormat {
+    #[default]
+    Cidr,
+    /// GeoName IDs.
+    Location,
+    /// Numbers of autonomous systems.
+    Asn,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Protocol {
+pub enum Shuffle {
+    Random,
+    RoundRobin,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TtlSelect {
+    Lowest,
+    Highest,
+    Average,
+    First,
+    Last,
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyslogNetwork {
+    Udp,
     Tcp,
+    Unix,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Severity {
+    /// Like RouteDNS.
+    #[default]
+    Emergency,
+    Alert,
+    Critical,
+    Error,
+    Warning,
+    Notice,
+    Info,
+    Debug,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Group {
-    StaticResponder {
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum CacheBackend {
+    Memory {
+        /// Number of answers. Zero means no limit.
         #[serde(default)]
-        rcode: u8,
+        size: u64,
+        /// Where to keep the answers while the server doesn't run.
+        filename: Option<PathBuf>,
+        /// How often to write this file, in seconds, besides at the end.
+        #[serde(default)]
+        save_interval: u64,
     },
+    /// A Valkey or Redis server.
+    Redis {
+        #[serde(default)]
+        redis_network: RedisNetwork,
+        /// Host and port, or the path of a socket.
+        redis_address: String,
+        redis_username: Option<String>,
+        /// `${NAME}` stands for the environment variable of that name.
+        redis_password: Option<String>,
+        #[serde(default)]
+        redis_db: u32,
+        #[serde(default)]
+        redis_key_prefix: String,
+        #[serde(default)]
+        redis_sync_set: bool,
+    },
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedisNetwork {
+    #[default]
+    Tcp,
+    Unix,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EcsOp {
+    Add,
+    AddIfMissing,
+    Privacy,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EdnsOp {
+    Add,
+    Delete,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Router {
+    pub routes: Vec<Route>,
+}
+
+/// A route is taken if all conditions that it has are met.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Route {
+    /// The same as `types` with one element.
+    #[serde(rename = "type")]
+    pub record_type: Option<String>,
+    #[serde(default)]
+    pub types: Vec<String>,
+    pub class: Option<String>,
+    /// A regular expression, like those below.
+    pub name: Option<String>,
+    /// Network of the client.
+    pub source: Option<IpNet>,
+    /// Network of the address in the query.
+    pub ecs_source: Option<IpNet>,
+    /// `mon` to `sun`, in local time.
+    #[serde(default)]
+    pub weekdays: Vec<String>,
+    /// Such as `14:30`.
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub doh_path: Option<String>,
+    /// For the ID of the listener.
+    pub listener: Option<String>,
+    /// For the name that the client asked for in TLS.
+    #[serde(rename = "servername")]
+    pub server_name: Option<String>,
+    /// Take the route if the conditions are not met.
+    #[serde(default)]
+    pub invert: bool,
+    pub resolver: String,
 }
 
 impl Config {
@@ -56,40 +957,26 @@ impl Config {
 mod tests {
     use super::*;
 
-    const VALID: &str = r#"
-        [listeners.local-tcp]
-        address = "0.0.0.0:5301"
-        protocol = "tcp"
-        resolver = "refused"
-        allowed-net = ["0.0.0.0/0", "::/0"]
-        proxy-protocol = true
-
-        [groups.refused]
-        type = "static-responder"
-        rcode = 5
-    "#;
-
-    #[test]
-    fn accepts_routedns_layout() {
-        let config = Config::parse(VALID).unwrap();
-        assert!(config.listeners["local-tcp"].proxy_protocol);
-        assert!(matches!(
-            config.groups["refused"],
-            Group::StaticResponder { rcode: 5 }
-        ));
-    }
-
     #[test]
     fn rejects_unknown_keys_everywhere() {
+        let valid = include_str!("../../../examples/tenants.toml");
+        Config::parse(valid).unwrap();
         for (from, to) in [
-            ("[groups.refused]", "[unknown]\n[groups.refused]"),
+            ("[groups.adblock]", "[unknown]\n[groups.adblock]"),
             ("proxy-protocol", "proxy-protocl"),
-            ("rcode = 5", "rcode = 5\nrcod = 5"),
-            ("static-responder", "no-such-type"),
-            ("\"tcp\"", "\"carrier-pigeon\""),
+            ("query-timeout", "query-timeot"),
+            ("reset-after", "reset-aftr"),
+            ("allow-failure = true", "allow-failur = true"),
+            ("size = ", "sise = "),
+            ("redis-db", "redis-bd"),
+            ("enable-0rtt", "enable-0-rtt"),
+            ("{ type = \"MX\"", "{ typ = \"MX\""),
+            ("\"static-responder\"", "\"no-such-type\""),
+            ("protocol = \"dot\"", "protocol = \"carrier-pigeon\""),
+            ("[\"bd-ttl\"]", "[\"bd-ttl\", \"google-dot\"]"),
         ] {
-            let text = VALID.replacen(from, to, 1);
-            assert_ne!(text, VALID);
+            let text = valid.replacen(from, to, 1);
+            assert_ne!(text, valid, "{from:?} isn't in the example");
             assert!(Config::parse(&text).is_err(), "accepted {to:?}");
         }
     }

@@ -1,58 +1,1517 @@
 //! Turns a configuration into listeners connected to resolvers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use hickory_proto::op::ResponseCode;
-use rdns_core::{Resolver, StaticResponder};
+use hickory_proto::rr::Name;
+use jiff::SignedDuration;
+use jiff::civil::{Time, Weekday};
+use rdns_cache::{
+    Backend, Cache, CacheFile, Prefetch, PrefetchOptions, RequestDedup, Shuffle, ValkeyOptions,
+    ValkeyServer,
+};
+use rdns_core::metrics::Metrics;
+use rdns_core::{Resolver, Service};
+use rdns_groups::{
+    Blocklist, BlocklistOptions, ClientBlocklist, Conditions, DropAll, EcsModifier, EcsOperation,
+    EdnsModifier, ExtendedError, FailBack, Failures, Fastest, FastestTcp, Format, IpRateLimiter,
+    Limit, List, Lists, Location, LogFormat, LogWriter, NameLists, NetworkFormat, NetworkLists,
+    QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions, ResponseCollapse,
+    ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source, StaticOptions,
+    StaticResponder, Syslog, SyslogOptions, SyslogServer, Template, TenantRateLimiter,
+    TruncateRetry, TtlModifier, TtlSelect,
+};
+use rdns_lua::{Script, ScriptOptions};
+use rdns_upstream::{
+    HttpMethod, HttpsClient, HttpsOptions, MAX_MESSAGE, OdohClient, OdohForwarder, OdohOptions,
+    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, dtls_settings,
+};
+use regex::Regex;
+use rustls::pki_types::ServerName;
+use tracing::warn;
 
-use crate::config::{Config, Group, Protocol};
-use crate::tcp::TcpListener;
+use crate::admin::{AdminListener, DeviceReset};
+use crate::bans::Bans;
+use crate::config::{
+    self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
+    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
+};
+use crate::connections::{self, ConnectionLimits};
+use crate::device_lock::DeviceLock;
+use crate::http::Http;
+use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::odoh::{self, Odoh};
+use crate::tenants::{TenantAccess, Tenants};
+use crate::tls::TlsFiles;
+
+/// Like RouteDNS.
+const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
+const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct Pipeline {
+    pub listeners: Vec<Listener>,
+    pub admin: Vec<AdminListener>,
+    /// They have to be started before queries are answered, and stopped at the
+    /// end.
+    pub services: Vec<Arc<dyn Service>>,
+}
 
 /// Validates the configuration and builds everything it describes, without
-/// opening any socket.
-pub fn build(config: Config) -> anyhow::Result<Vec<TcpListener>> {
-    ensure!(!config.listeners.is_empty(), "no listeners are configured");
-
-    let mut resolvers: BTreeMap<String, Arc<dyn Resolver>> = BTreeMap::new();
-    for (id, group) in config.groups {
-        let resolver = build_group(&id, group).with_context(|| format!("group {id:?}"))?;
-        resolvers.insert(id, resolver);
+/// using the network.
+pub fn build(config: Config) -> anyhow::Result<Pipeline> {
+    let metrics = Arc::new(Metrics::default());
+    let mut builder = Builder {
+        nodes: BTreeMap::new(),
+        built: HashMap::new(),
+        path: Vec::new(),
+        services: Vec::new(),
+        metrics: metrics.clone(),
+        system_tls: None,
+        tenants: None,
+        bans: None,
+        connections: None,
+        device_lock: None,
+        reset: None,
+    };
+    if let Some(bans) = config.bans {
+        ensure!(bans.refresh > 0, "bans: refresh must not be 0");
+        let bans = Arc::new(Bans::new(bans.file, Duration::from_secs(bans.refresh)));
+        builder.services.push(bans.clone());
+        builder.bans = Some(bans);
+    }
+    if let Some(limits) = config.connection_limits {
+        let limits = connection_limits(limits).context("connection-limits")?;
+        builder.connections = Some(Arc::new(limits));
+    }
+    if let Some(lock) = config.device_lock {
+        ensure!(
+            lock.devices > 0 && lock.ttl > 0,
+            "device-lock: devices and ttl must not be 0"
+        );
+        let ttl = Duration::from_secs(lock.ttl.into());
+        let devices = Arc::new(DeviceLock::new(lock.devices, ttl));
+        if let Some(token) = lock.reset_token {
+            let token = from_environment(token, |name| std::env::var(name).ok())
+                .context("device-lock: reset-token")?;
+            ensure!(!token.is_empty(), "device-lock: reset-token is empty");
+            builder.reset = Some(DeviceReset {
+                lock: devices.clone(),
+                token,
+            });
+        }
+        builder.device_lock = Some(devices);
+    }
+    if let Some(tenants) = config.tenants {
+        ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
+        ensure!(
+            !tenants.zone.trim_matches('.').is_empty(),
+            "tenants: zone is empty"
+        );
+        let refresh = Duration::from_secs(tenants.refresh);
+        let (map, suspended) = (tenants.map, tenants.suspended_map);
+        let tenants = Arc::new(Tenants::new(&tenants.zone, map, suspended, refresh));
+        builder.services.push(tenants.clone());
+        builder.tenants = Some(tenants);
+    }
+    let upstreams = config.resolvers.into_iter().map(|(id, u)| (id, u.into()));
+    let groups = config.groups.into_iter().map(|(id, g)| (id, g.into()));
+    let routers = config.routers.into_iter().map(|(id, r)| (id, r.into()));
+    for (id, node) in upstreams.chain(groups).chain(routers) {
+        ensure!(
+            builder.nodes.insert(id.clone(), node).is_none(),
+            "{id:?} is defined more than once"
+        );
+    }
+    // Everything, used or not, so that mistakes don't go unnoticed.
+    while let Some(id) = builder.nodes.keys().next().cloned() {
+        builder.resolver(&id)?;
     }
 
     let mut listeners = Vec::new();
+    let mut admin = Vec::new();
     for (id, listener) in config.listeners {
-        let Some(resolver) = resolvers.get(&listener.resolver) else {
-            bail!(
-                "listener {id:?} uses resolver {:?}, which doesn't exist",
-                listener.resolver
-            );
-        };
-        match listener.protocol {
-            Protocol::Tcp => listeners.push(TcpListener {
-                id: id.into(),
-                address: listener.address,
-                resolver: resolver.clone(),
-                allowed_net: listener.allowed_net,
-                proxy_protocol: listener.proxy_protocol,
-                limits: Default::default(),
-            }),
+        let context = format!("listener {id:?}");
+        if let Err(error) = add_listener(id, listener, &mut builder, &mut listeners, &mut admin) {
+            return Err(error.context(context));
         }
     }
-    Ok(listeners)
+    ensure!(!listeners.is_empty(), "no DNS listeners are configured");
+    ensure!(
+        builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
+        "[tenants] has no effect without a listener with tenant-from-sni"
+    );
+    ensure!(
+        builder.device_lock.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
+        "[device-lock] has no effect without a listener with tenant-from-sni"
+    );
+    ensure!(
+        builder.reset.is_none() || !admin.is_empty(),
+        "device-lock: reset-token has no effect without an admin listener"
+    );
+    let connects_directly = |transport: &Transport| match transport {
+        Transport::Udp => false,
+        Transport::Tcp { proxy_protocol, .. } => !proxy_protocol,
+        Transport::Quic { .. } | Transport::Dtls(_) => true,
+    };
+    ensure!(
+        builder.connections.is_none()
+            || listeners
+                .iter()
+                .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
+        "[connection-limits] has no effect: clients only come over UDP or through a proxy"
+    );
+    Ok(Pipeline {
+        listeners,
+        admin,
+        services: builder.services,
+    })
 }
 
-fn build_group(id: &str, group: Group) -> anyhow::Result<Arc<dyn Resolver>> {
-    match group {
-        Group::StaticResponder { rcode } => {
-            // Higher codes only exist in EDNS, which this group doesn't send.
-            ensure!(rcode <= 15, "rcode {rcode} is not between 0 and 15");
-            Ok(Arc::new(StaticResponder::new(
-                id,
-                ResponseCode::from_low(rcode),
-            )))
+fn add_listener(
+    id: String,
+    listener: config::Listener,
+    builder: &mut Builder,
+    listeners: &mut Vec<Listener>,
+    admin: &mut Vec<AdminListener>,
+) -> anyhow::Result<()> {
+    let metrics = builder.metrics.clone();
+    let mut sni = (false, None);
+    let (address, resolver, allowed_net, transport) = match listener {
+        config::Listener::Udp {
+            address,
+            resolver,
+            allowed_net,
+        } => (
+            address.with_default(53),
+            resolver,
+            allowed_net,
+            Transport::Udp,
+        ),
+        config::Listener::Tcp {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+        } => {
+            let transport = Transport::Tcp {
+                proxy_protocol,
+                tls: None,
+                http: None,
+            };
+            (address.with_default(53), resolver, allowed_net, transport)
         }
+        config::Listener::Dot {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            tenant_from_sni,
+            inactive_resolver,
+        } => {
+            sni = (tenant_from_sni, inactive_resolver);
+            let transport = Transport::Tcp {
+                proxy_protocol,
+                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                http: None,
+            };
+            (address.with_default(853), resolver, allowed_net, transport)
+        }
+        config::Listener::Dtls {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+        } => {
+            let transport = Transport::Dtls(tls_files(server_crt, server_key, mutual_tls, ca)?);
+            (address.with_default(853), resolver, allowed_net, transport)
+        }
+        config::Listener::Doq {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            tenant_from_sni,
+            inactive_resolver,
+        } => {
+            sni = (tenant_from_sni, inactive_resolver);
+            let transport = Transport::Quic {
+                tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
+                http: None,
+            };
+            (address.with_default(853), resolver, allowed_net, transport)
+        }
+        config::Listener::Doh {
+            address,
+            resolver,
+            allowed_net,
+            proxy_protocol,
+            transport,
+            no_tls,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            tenant_from_sni,
+            inactive_resolver,
+            frontend,
+        } => {
+            ensure!(!no_tls || !tenant_from_sni, "tenant-from-sni needs TLS");
+            sni = (tenant_from_sni, inactive_resolver);
+            let tls = match (no_tls, server_crt, server_key) {
+                (false, Some(cert), Some(key)) => Some(tls_files(cert, key, mutual_tls, ca)?),
+                (true, None, None) if !mutual_tls && ca.is_none() => None,
+                (true, ..) => bail!("no-tls can't be used with a certificate, ca or mutual-tls"),
+                (false, ..) => bail!("server-crt and server-key are needed, or no-tls"),
+            };
+            let http = Some(Http::new(&id, frontend.trusted_proxy, &metrics));
+            let transport = match (transport, tls) {
+                (HttpTransport::Tcp, tls) => Transport::Tcp {
+                    proxy_protocol,
+                    tls,
+                    http,
+                },
+                (HttpTransport::Quic, Some(tls)) => {
+                    ensure!(!proxy_protocol, "proxy-protocol doesn't work over QUIC");
+                    Transport::Quic { tls, http }
+                }
+                (HttpTransport::Quic, None) => bail!("no-tls doesn't work over QUIC"),
+            };
+            (address.with_default(443), resolver, allowed_net, transport)
+        }
+        config::Listener::Odoh {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            odoh_mode,
+            key_seed,
+            allow_doh,
+            odoh_targets,
+        } => {
+            let has_target = odoh_mode != OdohMode::Proxy;
+            ensure!(
+                has_target || (key_seed.is_none() && !allow_doh),
+                "key-seed and allow-doh have no effect without a target"
+            );
+            let target = if has_target {
+                let seed = key_seed.map(odoh_seed).transpose().context("key-seed")?;
+                let seed = seed.unwrap_or_else(|| rand::random::<[u8; 32]>().into());
+                Some(odoh::Target::new(&seed, allow_doh)?)
+            } else {
+                None
+            };
+            let proxy = if odoh_mode == OdohMode::Target {
+                ensure!(
+                    odoh_targets.is_none(),
+                    "odoh-targets has no effect without a proxy"
+                );
+                None
+            } else {
+                ensure!(
+                    odoh_targets.as_ref().is_none_or(|t| !t.is_empty()),
+                    "odoh-targets is empty"
+                );
+                let tls = builder.tls(None, None)?;
+                let targets = odoh_targets.unwrap_or_default();
+                Some(OdohForwarder::new(targets, &tls).context("odoh-targets")?)
+            };
+            let odoh = Odoh { target, proxy };
+            let transport = Transport::Tcp {
+                proxy_protocol: false,
+                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                http: Some(Http::oblivious(&id, odoh, &metrics)),
+            };
+            (address.with_default(443), resolver, allowed_net, transport)
+        }
+        config::Listener::Admin {
+            address,
+            allowed_net,
+            server_crt,
+            server_key,
+        } => {
+            let tls = match (server_crt, server_key) {
+                (Some(cert), Some(key)) => Some(tls_files(cert, key, false, None)?),
+                (None, None) => None,
+                _ => bail!("both server-crt and server-key are needed, or neither"),
+            };
+            admin.push(AdminListener {
+                id,
+                address: address.with_default(443),
+                allowed_net,
+                tls,
+                metrics,
+                reset: builder.reset.clone(),
+            });
+            return Ok(());
+        }
+    };
+    let tenants = match sni {
+        (false, None) => None,
+        (false, Some(_)) => bail!("inactive-resolver has no effect without tenant-from-sni"),
+        (true, None) => bail!("tenant-from-sni needs an inactive-resolver"),
+        (true, Some(inactive)) => Some(TenantAccess {
+            tenants: builder
+                .tenants
+                .clone()
+                .context("tenant-from-sni needs [tenants]")?,
+            inactive: builder.resolver(&inactive)?,
+        }),
+    };
+    listeners.push(Listener {
+        tenants,
+        bans: builder.bans.clone(),
+        connections: builder.connections.clone(),
+        device_lock: builder.device_lock.clone(),
+        resolver: builder.resolver(&resolver)?,
+        metrics: ListenerMetrics::new(&id, &metrics),
+        id: id.into(),
+        address,
+        allowed_net,
+        limits: Limits::default(),
+        transport,
+    });
+    Ok(())
+}
+
+/// Reads a seed that is written in hexadecimal.
+fn odoh_seed(text: String) -> anyhow::Result<Vec<u8>> {
+    let text = from_environment(text, |name| std::env::var(name).ok())?;
+    let seed = from_hex(&text)?;
+    // As many as `openssl rand -hex 16`, which RouteDNS recommends.
+    ensure!(seed.len() >= 16, "has less than 16 bytes");
+    Ok(seed)
+}
+
+fn from_hex(text: &str) -> anyhow::Result<Vec<u8>> {
+    let digits: Option<Vec<_>> = text.chars().map(|c| c.to_digit(16)).collect();
+    let digits = digits.filter(|digits| digits.len().is_multiple_of(2));
+    let digits = digits.context("isn't valid hexadecimal")?;
+    let bytes = digits.chunks(2).map(|pair| (pair[0] << 4 | pair[1]) as u8);
+    Ok(bytes.collect())
+}
+
+fn connection_limits(limits: config::ConnectionLimits) -> anyhow::Result<ConnectionLimits> {
+    let limit = |name, limit: config::ConnectionLimit| {
+        ensure!(
+            limit.open > 0 && limit.new > 0 && limit.window > 0,
+            "{name}: open, new and window must not be 0"
+        );
+        Ok(connections::Limit {
+            open: limit.open,
+            new: limit.new,
+            window: Duration::from_secs(limit.window.into()),
+        })
+    };
+    ensure!(limits.total > 0, "total must not be 0");
+    let (address, tenant) = (
+        limit("address", limits.address)?,
+        limit("tenant", limits.tenant)?,
+    );
+    Ok(ConnectionLimits::new(limits.total, address, tenant))
+}
+
+fn tls_files(
+    certificate: PathBuf,
+    key: PathBuf,
+    mutual_tls: bool,
+    ca: Option<PathBuf>,
+) -> anyhow::Result<TlsFiles> {
+    ensure!(
+        mutual_tls == ca.is_some(),
+        "mutual-tls and ca only work together"
+    );
+    Ok(TlsFiles {
+        certificate,
+        key,
+        client_ca: ca,
+    })
+}
+
+enum Node {
+    Upstream(Box<Upstream>),
+    Group(Box<Group>),
+    Router(config::Router),
+}
+
+impl From<Upstream> for Node {
+    fn from(upstream: Upstream) -> Self {
+        Self::Upstream(upstream.into())
+    }
+}
+
+impl From<Group> for Node {
+    fn from(group: Group) -> Self {
+        Self::Group(group.into())
+    }
+}
+
+impl From<config::Router> for Node {
+    fn from(router: config::Router) -> Self {
+        Self::Router(router)
+    }
+}
+
+struct Builder {
+    /// What isn't built yet.
+    nodes: BTreeMap<String, Node>,
+    built: HashMap<String, Arc<dyn Resolver>>,
+    /// What is being built, outermost first.
+    path: Vec<String>,
+    services: Vec<Arc<dyn Service>>,
+    tenants: Option<Arc<Tenants>>,
+    bans: Option<Arc<Bans>>,
+    connections: Option<Arc<ConnectionLimits>>,
+    device_lock: Option<Arc<DeviceLock>>,
+    reset: Option<DeviceReset>,
+    metrics: Arc<Metrics>,
+    /// Loading the certificates of the system takes a while, so only once.
+    system_tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl Builder {
+    /// The resolver with this ID, after building it and all that it uses.
+    fn resolver(&mut self, id: &str) -> anyhow::Result<Arc<dyn Resolver>> {
+        if let Some(resolver) = self.built.get(id) {
+            return Ok(resolver.clone());
+        }
+        if self.path.iter().any(|p| p == id) {
+            bail!("resolvers form a loop: {} -> {id}", self.path.join(" -> "));
+        }
+        let Some(node) = self.nodes.remove(id) else {
+            bail!("resolver {id:?} doesn't exist");
+        };
+        self.path.push(id.to_owned());
+        let resolver = match node {
+            Node::Upstream(upstream) => self.upstream(id, *upstream),
+            Node::Group(group) => self.group(id, *group),
+            Node::Router(router) => self.router(id, router),
+        }
+        .with_context(|| format!("{id:?}"))?;
+        self.path.pop();
+        self.built.insert(id.to_owned(), resolver.clone());
+        Ok(resolver)
+    }
+
+    fn optional(&mut self, id: Option<String>) -> anyhow::Result<Option<Arc<dyn Resolver>>> {
+        id.map(|id| self.resolver(&id)).transpose()
+    }
+
+    fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
+        use UpstreamProtocol::{Doh, Doq, Dot, Dtls, Odoh, Tcp, Udp};
+        let protocol = upstream.protocol;
+        // Options that would be ignored are most likely mistakes.
+        for (option, is_set, protocols) in [
+            (
+                "server-name",
+                upstream.server_name.is_some(),
+                &[Dot, Dtls, Doq][..],
+            ),
+            ("ca", upstream.ca.is_some(), &[Dot, Dtls, Doh, Odoh, Doq]),
+            (
+                "client-crt",
+                upstream.client_crt.is_some(),
+                &[Dot, Dtls, Doh, Odoh, Doq],
+            ),
+            (
+                "client-key",
+                upstream.client_key.is_some(),
+                &[Dot, Dtls, Doh, Odoh, Doq],
+            ),
+            ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
+            ("transport", upstream.transport.is_some(), &[Doh, Odoh]),
+            ("doh", upstream.doh.is_some(), &[Doh, Odoh]),
+            ("target", upstream.target.is_some(), &[Odoh]),
+            ("target-config", upstream.target_config.is_some(), &[Odoh]),
+            (
+                "edns0-udp-size",
+                upstream.edns0_udp_size.is_some(),
+                &[Udp, Dtls],
+            ),
+        ] {
+            ensure!(
+                !is_set || protocols.contains(&protocol),
+                "{option} has no effect with this protocol"
+            );
+        }
+        ensure!(
+            protocol == Odoh || !upstream.address.is_empty(),
+            "address is missing"
+        );
+        let timeout = match upstream.query_timeout {
+            Some(0) => bail!("query-timeout must not be 0"),
+            Some(seconds) => Duration::from_secs(seconds),
+            None => DEFAULT_QUERY_TIMEOUT,
+        };
+        let client = match (&upstream.client_crt, &upstream.client_key) {
+            (Some(certificate), Some(key)) => Some((certificate.as_path(), key.as_path())),
+            (None, None) => None,
+            _ => bail!("client-crt and client-key only work together"),
+        };
+        let tls = if matches!(protocol, Udp | Tcp | Dtls) {
+            None
+        } else {
+            Some(self.tls(upstream.ca.as_deref(), client)?)
+        };
+        let bootstrap = upstream.bootstrap_address;
+        if matches!(protocol, Doh | Odoh) {
+            let doh = upstream.doh.unwrap_or_default();
+            ensure!(doh.idle_timeout != Some(0), "idle-timeout must not be 0");
+            let mut options = HttpsOptions {
+                url: upstream.address,
+                bootstrap,
+                method: match doh.method {
+                    config::HttpMethod::Get => HttpMethod::Get,
+                    config::HttpMethod::Post => HttpMethod::Post,
+                },
+                timeout,
+                idle_timeout: doh.idle_timeout.map(Duration::from_secs),
+                tls: tls.expect("set above"),
+                quic: upstream.transport == Some(HttpTransport::Quic),
+            };
+            if protocol == Doh {
+                return Ok(Arc::new(HttpsClient::new(id, options, &self.metrics)?));
+            }
+            ensure!(
+                options.method == HttpMethod::Post,
+                "ODoH only works with POST"
+            );
+            let target = upstream.target.context("target is missing")?;
+            let config = upstream.target_config.as_deref().map(from_hex);
+            let proxied = !options.url.is_empty();
+            if !proxied {
+                warn!(
+                    resolver = id,
+                    "without a proxy as address, the target sees who asks"
+                );
+                options.url.clone_from(&target);
+            }
+            let options = OdohOptions {
+                target,
+                target_config: config.transpose().context("target-config")?,
+                target_tls: self.tls(upstream.ca.as_deref(), None)?,
+                proxied,
+                http: options,
+            };
+            return Ok(Arc::new(OdohClient::new(id, options, &self.metrics)?));
+        }
+
+        let default_port = if matches!(protocol, Udp | Tcp) {
+            53
+        } else {
+            853
+        };
+        let (name, port) = split_address(&upstream.address, default_port)?;
+        let host = bootstrap.map_or_else(|| name.clone(), |ip| ip.to_string());
+        let Some(config) = tls else {
+            if protocol == Udp {
+                let options = UdpOptions {
+                    host,
+                    port,
+                    timeout,
+                    payload: upstream.edns0_udp_size,
+                };
+                return Ok(Arc::new(UdpClient::new(id, options, &self.metrics)));
+            }
+            let transport = if protocol == Dtls {
+                let name = upstream.server_name.unwrap_or(name);
+                let settings = dtls_settings(name, upstream.ca.as_deref(), client)?;
+                let payload = upstream.edns0_udp_size.unwrap_or(MAX_MESSAGE);
+                ensure!(
+                    payload <= MAX_MESSAGE,
+                    "edns0-udp-size must not be above {MAX_MESSAGE} with DTLS"
+                );
+                rdns_upstream::Transport::Dtls { settings, payload }
+            } else {
+                rdns_upstream::Transport::Tcp
+            };
+            let options = rdns_upstream::Options {
+                host,
+                port,
+                timeout,
+                transport,
+            };
+            return Ok(Arc::new(StreamClient::new(id, options, &self.metrics)));
+        };
+        let name = upstream.server_name.unwrap_or(name);
+        let server_name = ServerName::try_from(name.clone())
+            .with_context(|| format!("invalid server name {name:?}"))?;
+        if protocol == Doq {
+            let options = QuicOptions {
+                host,
+                port,
+                timeout,
+                server_name: name,
+                tls: config,
+                early_data: upstream.enable_0rtt,
+            };
+            return Ok(Arc::new(QuicClient::new(id, options, &self.metrics)?));
+        }
+        let options = rdns_upstream::Options {
+            host,
+            port,
+            timeout,
+            transport: rdns_upstream::Transport::Tls(Tls {
+                server_name,
+                config,
+            }),
+        };
+        Ok(Arc::new(StreamClient::new(id, options, &self.metrics)))
+    }
+
+    fn tls(
+        &mut self,
+        ca: Option<&Path>,
+        client: Option<(&Path, &Path)>,
+    ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+        if ca.is_some() || client.is_some() {
+            return rdns_upstream::tls_config(ca, client);
+        }
+        if self.system_tls.is_none() {
+            self.system_tls = Some(rdns_upstream::tls_config(None, None)?);
+        }
+        Ok(self.system_tls.clone().expect("set above"))
+    }
+
+    fn router(&mut self, id: &str, router: config::Router) -> anyhow::Result<Arc<dyn Resolver>> {
+        ensure!(!router.routes.is_empty(), "there are no routes");
+        let mut routes = Vec::new();
+        for route in router.routes {
+            let resolver = self.resolver(&route.resolver)?;
+            routes.push(Route {
+                conditions: conditions(route)?,
+                resolver,
+            });
+        }
+        Ok(Arc::new(Router::new(id, routes, &self.metrics)))
+    }
+
+    fn group(&mut self, id: &str, group: Group) -> anyhow::Result<Arc<dyn Resolver>> {
+        Ok(match group {
+            Group::StaticResponder(answer) => {
+                Arc::new(StaticResponder::new(id, static_options(answer)?)?)
+            }
+            Group::StaticTemplate(answer) => Arc::new(StaticResponder::from_templates(
+                id,
+                static_options(answer)?,
+            )?),
+            Group::Drop {} => Arc::new(DropAll::new(id)),
+            Group::RateLimiter {
+                resolvers,
+                limit_resolver,
+                requests,
+                window,
+                prefix4,
+                prefix6,
+            } => {
+                ensure!(prefix4 <= 32, "prefix4 must not be over 32");
+                ensure!(prefix6 <= 128, "prefix6 must not be over 128");
+                Arc::new(IpRateLimiter::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    self.optional(limit_resolver)?,
+                    limit(requests, window)?,
+                    (prefix4, prefix6),
+                    &self.metrics,
+                ))
+            }
+            Group::TenantRateLimiter {
+                resolvers,
+                limit_resolver,
+                requests,
+                window,
+            } => Arc::new(TenantRateLimiter::new(
+                id,
+                self.resolver(&resolvers.0)?,
+                self.optional(limit_resolver)?,
+                limit(requests, window)?,
+                &self.metrics,
+            )),
+            Group::Blocklist {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                allowlist_resolver,
+                allowlist_refresh,
+                allowlist_source,
+                allowlist,
+                allowlist_format,
+                edns0_ede,
+            } => {
+                let sources =
+                    name_sources(id, blocklist, blocklist_format, blocklist_source, false)
+                        .context("blocklist")?;
+                let allowed = name_sources(
+                    id,
+                    allowlist,
+                    allowlist_format.or(blocklist_format),
+                    allowlist_source,
+                    true,
+                )
+                .context("allowlist")?;
+                ensure!(
+                    !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
+                    "there is no allowlist"
+                );
+                let mut allowlist = None;
+                if !allowed.is_empty() {
+                    allowlist = Some(self.lists(id, allowed, allowlist_refresh)?);
+                }
+                let options = BlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    allowlist,
+                    on_allowed: self.optional(allowlist_resolver)?,
+                    error: extended_error(edns0_ede)?,
+                };
+                self.blocklist(id, &resolvers, sources, blocklist_refresh, options)?
+            }
+            Group::OldBlocklist {
+                resolvers,
+                blocklist,
+                source,
+                format,
+                refresh,
+            } => {
+                let format = format.unwrap_or_default();
+                let source = source.map(|source| config::List {
+                    name: Some(id.to_owned()),
+                    format,
+                    source,
+                    allow_failure: false,
+                    include_subdomains: false,
+                    cache_dir: None,
+                });
+                let source = source.into_iter().collect();
+                let sources = name_sources(id, blocklist, Some(format), source, false)?;
+                let options = BlocklistOptions::default();
+                self.blocklist(id, &resolvers, sources, refresh, options)?
+            }
+            Group::ResponseBlocklistIp {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                location_db,
+                filter,
+                inverted,
+                edns0_ede,
+            } => {
+                let sources = network_sources(
+                    id,
+                    blocklist,
+                    blocklist_format,
+                    blocklist_source,
+                    location_db,
+                )?;
+                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh)?;
+                let options = ResponseBlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    filter,
+                    inverted,
+                    error: extended_error(edns0_ede)?,
+                };
+                Arc::new(ResponseBlocklist::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    ResponseLists::Networks(lists),
+                    options,
+                ))
+            }
+            Group::ResponseBlocklistName {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                inverted,
+                edns0_ede,
+            } => {
+                let sources =
+                    name_sources(id, blocklist, blocklist_format, blocklist_source, false)?;
+                ensure!(
+                    sources.iter().all(|source| source.format != Format::Mac),
+                    "answers have no hardware addresses to look for"
+                );
+                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
+                let options = ResponseBlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    filter: false,
+                    inverted,
+                    error: extended_error(edns0_ede)?,
+                };
+                Arc::new(ResponseBlocklist::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    ResponseLists::Names(lists),
+                    options,
+                ))
+            }
+            Group::ClientBlocklist {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                location_db,
+                use_ecs,
+            } => {
+                let sources = network_sources(
+                    id,
+                    blocklist,
+                    blocklist_format,
+                    blocklist_source,
+                    location_db,
+                )?;
+                Arc::new(ClientBlocklist::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    self.optional(blocklist_resolver)?,
+                    self.lists(id, sources, blocklist_refresh)?,
+                    use_ecs,
+                    &self.metrics,
+                ))
+            }
+            Group::Cache {
+                resolvers,
+                cache_negative_ttl,
+                cache_rcode_max_ttl,
+                cache_prefetch_trigger,
+                cache_prefetch_eligible,
+                cache_answer_shuffle,
+                cache_harden_below_nxdomain,
+                cache_flush_query,
+                cache_size,
+                backend,
+            } => {
+                ensure!(
+                    cache_size.is_none() || backend.is_none(),
+                    "cache-size has no effect with a backend"
+                );
+                let backend = backend.unwrap_or(CacheBackend::Memory {
+                    size: cache_size.unwrap_or_default(),
+                    filename: None,
+                    save_interval: 0,
+                });
+                let flush_query = cache_flush_query.map(|name| {
+                    let parsed = Name::from_ascii(&name);
+                    let mut parsed = parsed.with_context(|| format!("invalid name {name:?}"))?;
+                    parsed.set_fqdn(true);
+                    anyhow::Ok(parsed)
+                });
+                let mut rcode_max_ttl = HashMap::new();
+                for (code, ttl) in cache_rcode_max_ttl {
+                    let number = code.parse().with_context(|| {
+                        format!("invalid response code {code:?} in cache-rcode-max-ttl")
+                    })?;
+                    rcode_max_ttl.insert(response_code(number)?, ttl);
+                }
+                let options = rdns_cache::Options {
+                    backend: cache_backend(backend)?,
+                    negative_ttl: cache_negative_ttl,
+                    rcode_max_ttl,
+                    prefetch_trigger: cache_prefetch_trigger,
+                    prefetch_eligible: cache_prefetch_eligible,
+                    shuffle: cache_answer_shuffle.map(|shuffle| match shuffle {
+                        config::Shuffle::Random => Shuffle::Random,
+                        config::Shuffle::RoundRobin => Shuffle::RoundRobin,
+                    }),
+                    harden_below_nxdomain: cache_harden_below_nxdomain,
+                    flush_query: flush_query.transpose()?,
+                };
+                let next = self.resolver(&resolvers.0)?;
+                let cache = Arc::new(Cache::new(id, next, options, &self.metrics)?);
+                self.services.push(cache.clone());
+                cache
+            }
+            Group::Prefetch {
+                resolvers,
+                prefetch_window,
+                prefetch_threshold,
+                prefetch_cache_size,
+                prefetch_max_items: max_items,
+            } => {
+                let window = prefetch_window
+                    .parse::<SignedDuration>()
+                    .ok()
+                    .and_then(|window| Duration::try_from(window).ok())
+                    .filter(|window| !window.is_zero());
+                let counted = prefetch_cache_size.unwrap_or(3 * u64::from(max_items));
+                let options = PrefetchOptions {
+                    window: window
+                        .with_context(|| format!("invalid prefetch-window {prefetch_window:?}"))?,
+                    threshold: prefetch_threshold.max(1),
+                    counted: (counted > 0).then_some(counted),
+                    max_items: (max_items > 0).then_some(max_items as usize),
+                };
+                Arc::new(Prefetch::new(id, self.resolver(&resolvers.0)?, options))
+            }
+            Group::RequestDedup { resolvers } => {
+                Arc::new(RequestDedup::new(id, self.resolver(&resolvers.0)?))
+            }
+            Group::TtlModifier {
+                resolvers,
+                ttl_select,
+                ttl_min,
+                ttl_max,
+            } => {
+                let max = if ttl_max == 0 { u32::MAX } else { ttl_max };
+                ensure!(ttl_min <= max, "ttl-min is over ttl-max");
+                Arc::new(TtlModifier::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    ttl_select.map(|select| match select {
+                        config::TtlSelect::Lowest => TtlSelect::Lowest,
+                        config::TtlSelect::Highest => TtlSelect::Highest,
+                        config::TtlSelect::Average => TtlSelect::Average,
+                        config::TtlSelect::First => TtlSelect::First,
+                        config::TtlSelect::Last => TtlSelect::Last,
+                        config::TtlSelect::Random => TtlSelect::Random,
+                    }),
+                    ttl_min,
+                    max,
+                ))
+            }
+            Group::EcsModifier {
+                resolvers,
+                ecs_op,
+                ecs_address,
+                ecs_prefix4: prefix4,
+                ecs_prefix6: prefix6,
+            } => {
+                ensure!(prefix4 <= 32, "ecs-prefix4 must not be over 32");
+                ensure!(prefix6 <= 128, "ecs-prefix6 must not be over 128");
+                ensure!(
+                    ecs_address.is_none() || matches!(ecs_op, EcsOp::Add | EcsOp::AddIfMissing),
+                    "ecs-address only has an effect with ecs-op \"add\""
+                );
+                let operation = match ecs_op {
+                    EcsOp::Add | EcsOp::AddIfMissing => EcsOperation::Add {
+                        address: ecs_address,
+                        prefix4,
+                        prefix6,
+                        only_if_missing: matches!(ecs_op, EcsOp::AddIfMissing),
+                    },
+                    EcsOp::Privacy => EcsOperation::Privacy { prefix4, prefix6 },
+                    EcsOp::Delete => EcsOperation::Delete,
+                };
+                Arc::new(EcsModifier::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    operation,
+                ))
+            }
+            Group::EdnsModifier {
+                resolvers,
+                edns0_op,
+                edns0_code,
+                edns0_data,
+            } => {
+                let is_add = edns0_op == EdnsOp::Add;
+                ensure!(
+                    is_add || edns0_data.is_empty(),
+                    "edns0-data only has an effect with edns0-op \"add\""
+                );
+                let data = is_add.then_some(edns0_data);
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(EdnsModifier::new(id, next, edns0_code, data)?)
+            }
+            Group::Replace { resolvers, replace } => {
+                let rules = replace.into_iter().map(|rule| (rule.from, rule.to));
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(Replace::new(id, next, rules.collect())?)
+            }
+            Group::ResponseMinimize { resolvers } => {
+                Arc::new(ResponseMinimize::new(id, self.resolver(&resolvers.0)?))
+            }
+            Group::ResponseCollapse {
+                resolvers,
+                null_rcode,
+            } => {
+                let code = response_code(null_rcode)?;
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(ResponseCollapse::new(id, next, code))
+            }
+            Group::TruncateRetry {
+                resolvers,
+                retry_resolver,
+            } => Arc::new(TruncateRetry::new(
+                id,
+                self.resolver(&resolvers.0)?,
+                self.resolver(&retry_resolver)?,
+            )),
+            Group::FastestTcp {
+                resolvers,
+                port,
+                wait_all,
+                success_ttl_min,
+            } => Arc::new(FastestTcp::new(
+                id,
+                self.resolver(&resolvers.0)?,
+                port,
+                wait_all,
+                success_ttl_min,
+            )),
+            Group::RoundRobin { resolvers } => {
+                let resolvers = self.several(&resolvers)?;
+                Arc::new(RoundRobin::new(id, resolvers, &self.metrics))
+            }
+            Group::Fastest { resolvers } => Arc::new(Fastest::new(id, self.several(&resolvers)?)),
+            Group::Random {
+                resolvers,
+                reset_after,
+                servfail_error,
+                empty_error,
+            } => Arc::new(Random::new(
+                id,
+                self.several(&resolvers)?,
+                Duration::from_secs(reset_after),
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
+            Group::FailRotate {
+                resolvers,
+                servfail_error,
+                empty_error,
+            } => Arc::new(FailBack::new(
+                id,
+                self.several(&resolvers)?,
+                None,
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
+            Group::FailBack {
+                resolvers,
+                reset_after,
+                servfail_error,
+                empty_error,
+            } => Arc::new(FailBack::new(
+                id,
+                self.several(&resolvers)?,
+                Some(Duration::from_secs(reset_after)),
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
+            Group::QueryLog {
+                resolvers,
+                output_format,
+                output_file,
+            } => {
+                let next = self.resolver(&resolvers.0)?;
+                let format = match output_format {
+                    config::LogFormat::Text => LogFormat::Text,
+                    config::LogFormat::Json => LogFormat::Json,
+                };
+                let writer = LogWriter::new(id, output_file.as_deref(), &self.metrics)
+                    .context("can't open output-file")?;
+                Arc::new(QueryLog::new(id, next, format, writer))
+            }
+            Group::Syslog {
+                resolvers,
+                network,
+                address,
+                priority,
+                tag,
+                log_request,
+                log_response,
+                verbose,
+            } => {
+                ensure!(
+                    log_request || log_response,
+                    "neither log-request nor log-response is set"
+                );
+                ensure!(
+                    log_response || !verbose,
+                    "verbose has no effect without log-response"
+                );
+                let server = match (network, address) {
+                    (None, None) => SyslogServer::Local,
+                    (Some(SyslogNetwork::Unix), Some(path)) => SyslogServer::Unix(path.into()),
+                    (Some(SyslogNetwork::Udp), Some(address)) => {
+                        let (host, port) = split_address(&address, 514)?;
+                        SyslogServer::Udp(host, port)
+                    }
+                    (Some(SyslogNetwork::Tcp), Some(address)) => {
+                        let (host, port) = split_address(&address, 514)?;
+                        SyslogServer::Tcp(host, port)
+                    }
+                    _ => bail!("both network and address are needed, or neither"),
+                };
+                let options = SyslogOptions {
+                    server,
+                    severity: priority as u8,
+                    tag,
+                    log_request,
+                    log_response,
+                    verbose,
+                };
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(Syslog::new(id, next, options, &self.metrics)?)
+            }
+            Group::Lua {
+                resolvers,
+                lua_script,
+                lua_script_source,
+                lua_concurrency,
+                lua_no_sandbox,
+            } => {
+                let script = match (lua_script, lua_script_source) {
+                    (Some(script), None) => script,
+                    (None, Some(path)) => std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?,
+                    _ => bail!("either lua-script or lua-script-source is needed"),
+                };
+                let options = ScriptOptions {
+                    script,
+                    concurrency: lua_concurrency,
+                    sandbox: !lua_no_sandbox,
+                };
+                let resolvers = resolvers.iter().map(|id| self.resolver(id));
+                let resolvers = resolvers.collect::<anyhow::Result<_>>()?;
+                Arc::new(Script::new(id, options, resolvers)?)
+            }
+        })
+    }
+
+    fn several(&mut self, ids: &[String]) -> anyhow::Result<Vec<Arc<dyn Resolver>>> {
+        ensure!(!ids.is_empty(), "there are no resolvers");
+        ids.iter().map(|id| self.resolver(id)).collect()
+    }
+
+    /// Lists for this group, which are loaded when the server starts.
+    fn lists<T: List>(
+        &mut self,
+        id: &str,
+        sources: Vec<Source<T::Format>>,
+        refresh: u64,
+    ) -> anyhow::Result<Arc<Lists<T>>> {
+        ensure!(!sources.is_empty(), "there is no blocklist");
+        let refresh = (refresh > 0).then(|| Duration::from_secs(refresh));
+        let lists = Arc::new(Lists::new(id, sources, refresh));
+        self.services.push(lists.clone());
+        Ok(lists)
+    }
+
+    fn blocklist(
+        &mut self,
+        id: &str,
+        next: &Next,
+        sources: Vec<Source<Format>>,
+        refresh: u64,
+        options: BlocklistOptions,
+    ) -> anyhow::Result<Arc<dyn Resolver>> {
+        let lists = self.lists(id, sources, refresh)?;
+        let next = self.resolver(&next.0)?;
+        Ok(Arc::new(Blocklist::new(
+            id,
+            next,
+            lists,
+            options,
+            &self.metrics,
+        )))
+    }
+}
+
+fn conditions(route: config::Route) -> anyhow::Result<Conditions> {
+    let types = route.record_type.into_iter().chain(route.types);
+    let types = types.map(|name| {
+        let parsed = name.to_uppercase().parse();
+        parsed.with_context(|| format!("invalid record type {name:?}"))
+    });
+    let class = route.class.map(|name| {
+        rdns_groups::parse_class(&name).with_context(|| format!("invalid class {name:?}"))
+    });
+    let regex = |expression: Option<String>| {
+        let regex = expression.map(|e| Regex::new(&e)).transpose();
+        regex.context("invalid regular expression")
+    };
+    let name_regex = |expression: Option<String>| {
+        let regex = expression.map(|e| Conditions::name_regex(&e));
+        regex.transpose()
+    };
+    let minute = |time: Option<String>| {
+        let parse = |text: String| {
+            let time = Time::strptime("%H:%M", &text);
+            let time = time.with_context(|| format!("invalid time {text:?}"))?;
+            anyhow::Ok(time.hour() as u16 * 60 + time.minute() as u16)
+        };
+        time.map(parse).transpose()
+    };
+    Ok(Conditions {
+        types: types.collect::<anyhow::Result<_>>()?,
+        class: class.transpose()?,
+        name: name_regex(route.name)?,
+        source: route.source,
+        ecs_source: route.ecs_source,
+        weekdays: route
+            .weekdays
+            .iter()
+            .map(|day| weekday(day))
+            .collect::<anyhow::Result<_>>()?,
+        after: minute(route.after)?,
+        before: minute(route.before)?,
+        http_path: regex(route.doh_path)?,
+        listener: regex(route.listener)?,
+        server_name: name_regex(route.server_name)?,
+        invert: route.invert,
+    })
+}
+
+fn weekday(name: &str) -> anyhow::Result<Weekday> {
+    Ok(match name {
+        "mon" => Weekday::Monday,
+        "tue" => Weekday::Tuesday,
+        "wed" => Weekday::Wednesday,
+        "thu" => Weekday::Thursday,
+        "fri" => Weekday::Friday,
+        "sat" => Weekday::Saturday,
+        "sun" => Weekday::Sunday,
+        _ => bail!("invalid weekday {name:?}"),
+    })
+}
+
+fn static_options(answer: config::StaticAnswer) -> anyhow::Result<StaticOptions> {
+    Ok(StaticOptions {
+        code: response_code(answer.rcode)?,
+        answer: answer.answer,
+        ns: answer.ns,
+        extra: answer.extra,
+        truncate: answer.truncate,
+        error: extended_error(answer.edns0_ede)?,
+    })
+}
+
+fn extended_error(error: Option<config::ExtendedError>) -> anyhow::Result<Option<ExtendedError>> {
+    let build = |error: config::ExtendedError| {
+        anyhow::Ok(ExtendedError {
+            code: error.code,
+            text: Template::parse(&error.text)
+                .with_context(|| format!("invalid edns0-ede text {:?}", error.text))?,
+        })
+    };
+    error.map(build).transpose()
+}
+
+fn location(source: &str, cache_dir: Option<PathBuf>) -> anyhow::Result<Location> {
+    let is_url = ["http://", "https://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    if is_url {
+        let url = source.to_owned();
+        return Ok(Location::Http { url, cache_dir });
+    }
+    ensure!(cache_dir.is_none(), "cache-dir only works with a URL");
+    Ok(Location::File(source.into()))
+}
+
+/// Rules in the configuration are a source as well.
+fn inline<F>(id: &str, rules: Vec<String>, format: F) -> Source<F> {
+    Source {
+        name: id.to_owned(),
+        location: Location::Inline(rules),
+        format,
+        allow_failure: false,
+    }
+}
+
+fn name_sources(
+    id: &str,
+    rules: Vec<String>,
+    format: Option<ListFormat>,
+    lists: Vec<config::List>,
+    allow: bool,
+) -> anyhow::Result<Vec<Source<Format>>> {
+    let format_of = |format| match format {
+        ListFormat::Regexp => Format::Regexp,
+        ListFormat::Mac => Format::Mac,
+        ListFormat::Domain => Format::Domain,
+        ListFormat::Adblock if allow => Format::AdblockAllow,
+        ListFormat::Adblock => Format::Adblock,
+        ListFormat::Hosts => Format::Hosts,
+    };
+    let mut sources = Vec::new();
+    if !rules.is_empty() {
+        sources.push(inline(id, rules, format_of(format.unwrap_or_default())));
+    }
+    for list in lists {
+        let format = match (list.format, list.include_subdomains) {
+            (format, false) => format_of(format),
+            (ListFormat::Domain, true) => Format::Subdomains,
+            (_, true) => bail!("include-subdomains only works with the format \"domain\""),
+        };
+        sources.push(Source {
+            location: location(&list.source, list.cache_dir)?,
+            name: list.name.unwrap_or(list.source),
+            format,
+            allow_failure: list.allow_failure,
+        });
+    }
+    Ok(sources)
+}
+
+fn network_sources(
+    id: &str,
+    rules: Vec<String>,
+    format: config::NetworkFormat,
+    lists: Vec<config::NetworkList>,
+    database: Option<PathBuf>,
+) -> anyhow::Result<Vec<Source<NetworkFormat>>> {
+    let database_or = |default: &str| database.clone().unwrap_or_else(|| default.into());
+    let format_of = |format| match format {
+        config::NetworkFormat::Cidr => NetworkFormat::Cidr,
+        config::NetworkFormat::Location => NetworkFormat::Location(database_or(LOCATION_DATABASE)),
+        config::NetworkFormat::Asn => NetworkFormat::Asn(database_or(ASN_DATABASE)),
+    };
+    let mut sources = Vec::new();
+    if !rules.is_empty() {
+        sources.push(inline(id, rules, format_of(format)));
+    }
+    for list in lists {
+        sources.push(Source {
+            location: location(&list.source, list.cache_dir)?,
+            name: list.name.unwrap_or(list.source),
+            format: format_of(list.format),
+            allow_failure: list.allow_failure,
+        });
+    }
+    ensure!(
+        database.is_none() || sources.iter().any(|s| s.format != NetworkFormat::Cidr),
+        "location-db only works with the formats \"location\" and \"asn\""
+    );
+    Ok(sources)
+}
+
+fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
+    Ok(match backend {
+        CacheBackend::Memory {
+            size,
+            filename,
+            save_interval,
+        } => {
+            ensure!(
+                filename.is_some() || save_interval == 0,
+                "save-interval has no effect without filename"
+            );
+            Backend::Memory {
+                capacity: (size > 0).then_some(size),
+                file: filename.map(|path| CacheFile {
+                    path,
+                    save_interval: (save_interval > 0).then(|| Duration::from_secs(save_interval)),
+                }),
+            }
+        }
+        CacheBackend::Redis {
+            redis_network,
+            redis_address,
+            redis_username,
+            redis_password,
+            redis_db,
+            redis_key_prefix,
+            redis_sync_set,
+        } => {
+            let server = match redis_network {
+                RedisNetwork::Tcp => {
+                    let (host, port) = split_address(&redis_address, 6379)?;
+                    ValkeyServer::Tcp(host, port)
+                }
+                RedisNetwork::Unix => ValkeyServer::Unix(redis_address.into()),
+            };
+            let password =
+                redis_password.map(|text| from_environment(text, |n| std::env::var(n).ok()));
+            Backend::Valkey(ValkeyOptions {
+                server,
+                username: redis_username,
+                password: password.transpose().context("redis-password")?,
+                database: redis_db.into(),
+                key_prefix: redis_key_prefix,
+                sync_set: redis_sync_set,
+            })
+        }
+    })
+}
+
+/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
+/// secrets don't have to be in the configuration.
+fn from_environment(
+    text: String,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    let Some(name) = name else { return Ok(text) };
+    variable(name)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("environment variable {name} is not set"))
+}
+
+fn response_code(number: u8) -> anyhow::Result<ResponseCode> {
+    // Higher codes only exist in EDNS, which isn't used here.
+    ensure!(number <= 15, "rcode {number} is not between 0 and 15");
+    Ok(ResponseCode::from_low(number))
+}
+
+fn limit(requests: u32, window: u64) -> anyhow::Result<Limit> {
+    ensure!(requests > 0, "requests must not be 0");
+    ensure!(window > 0, "window must not be 0");
+    Ok(Limit { requests, window })
+}
+
+/// Splits `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn split_address(address: &str, default_port: u16) -> anyhow::Result<(String, u16)> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once(']')
+            .with_context(|| format!("invalid address {address:?}"))?;
+        (
+            host,
+            port.strip_prefix(':').or(port.is_empty().then_some("")),
+        )
+    } else {
+        match address.rsplit_once(':') {
+            Some((host, _)) if host.contains(':') => (address, Some("")),
+            Some((host, port)) => (host, Some(port)),
+            None => (address, Some("")),
+        }
+    };
+    let port = match port {
+        Some("") if !address.ends_with(':') => Some(default_port),
+        Some(port) => port.parse().ok().filter(|port| *port != 0),
+        None => None,
+    };
+    match port {
+        Some(port) if !host.is_empty() => Ok((host.to_owned(), port)),
+        _ => bail!("invalid address {address:?}"),
     }
 }
 
@@ -60,22 +1519,464 @@ fn build_group(id: &str, group: Group) -> anyhow::Result<Arc<dyn Resolver>> {
 mod tests {
     use super::*;
 
+    const LISTENER: &str = r#"
+        [listeners.a]
+        address = "127.0.0.1:0"
+        protocol = "tcp"
+        resolver = "b"
+    "#;
+
     fn error(text: &str) -> String {
         let config = Config::parse(text).unwrap();
         format!("{:#}", build(config).err().expect("must be rejected"))
     }
 
     #[test]
+    fn example_is_valid() {
+        let text = include_str!("../../../examples/tenants.toml");
+        let text = text.replace("${VALKEY_PASSWORD}", "secret");
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
+        assert_eq!(pipeline.listeners.len(), 2);
+        assert_eq!(pipeline.admin.len(), 1);
+        assert_eq!(pipeline.services.len(), 7);
+    }
+
+    #[test]
+    fn listeners_example_is_valid() {
+        let text = include_str!("../../../examples/listeners.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.listeners.len(), 8);
+    }
+
+    #[test]
+    fn groups_example_is_valid() {
+        let text = include_str!("../../../examples/groups.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.listeners.len(), 2);
+        // Lists of clients, names, addresses, aliases, exceptions and two caches.
+        assert_eq!(pipeline.services.len(), 7);
+    }
+
+    #[test]
+    fn sni_example_is_valid() {
+        let text = include_str!("../../../examples/sni.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert!(pipeline.listeners.iter().all(|l| l.tenants.is_some()));
+        assert!(pipeline.listeners.iter().all(|l| l.bans.is_some()));
+        assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
+        assert!(pipeline.listeners.iter().all(|l| l.device_lock.is_some()));
+        assert_eq!(pipeline.services.len(), 3);
+    }
+
+    #[test]
+    fn formats_of_lists() {
+        let config = |options: &str| {
+            format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                 [groups.b]\ntype = 'blocklist-v2'\nresolvers = ['c']\n{options}\n\
+                 [groups.c]\ntype = 'drop'"
+            )
+        };
+        for options in [
+            "blocklist-format = 'adblock'\nblocklist = ['||a.example^']",
+            "blocklist-source = [{ format = 'adblock', source = 'f' }]\n\
+             allowlist-source = [{ format = 'adblock', source = 'f' }]",
+            "blocklist-source = [{ format = 'domain', source = 'f', include-subdomains = true }]",
+            "blocklist = ['^ads']\nblocklist-source = [{ source = 'https://a', cache-dir = 'd' }]",
+            "blocklist-format = 'mac'\nblocklist = ['01:23:45:ab:cd:ef']",
+        ] {
+            build(Config::parse(&config(options)).unwrap()).unwrap();
+        }
+        // As in RouteDNS
+        let formats = |rules: Option<ListFormat>, list: &str| {
+            let list = toml::from_str(list).unwrap();
+            let sources = name_sources("b", vec!["a".into()], rules, vec![list], false).unwrap();
+            sources
+                .iter()
+                .map(|source| source.format)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(formats(None, "source = 'f'"), [Format::Regexp; 2]);
+        let domain = formats(Some(ListFormat::Domain), "source = 'f'\nformat = 'hosts'");
+        assert_eq!(domain, [Format::Domain, Format::Hosts]);
+        let old = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                   [groups.b]\ntype = 'blocklist'\nresolvers = ['c']\nsource = 'f'\n\
+                   [groups.c]\ntype = 'drop'";
+        build(Config::parse(old).unwrap()).unwrap();
+        for format in ["hosts", "adblock"] {
+            let error = error(&config(&format!(
+                "blocklist-source = [{{ format = '{format}', source = 'f', include-subdomains = true }}]"
+            )));
+            assert!(error.contains("include-subdomains only"), "{error}");
+        }
+        let error_of = |text: &str| error(&config(text));
+        let error = error_of("blocklist-source = [{ source = 'f', cache-dir = 'd' }]");
+        assert!(error.contains("cache-dir only"), "{error}");
+    }
+
+    #[test]
+    fn formats_of_networks() {
+        let config = |group: &str, options: &str| {
+            format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+                 [groups.b]\ntype = '{group}'\nresolvers = ['c']\n{options}\n\
+                 [groups.c]\ntype = 'drop'"
+            )
+        };
+        for group in ["client-blocklist", "response-blocklist-ip"] {
+            for options in [
+                "blocklist-format = 'location'\nblocklist = ['1210997']",
+                "location-db = 'f'\nblocklist-source = [{ format = 'asn', source = 'f' }]",
+            ] {
+                build(Config::parse(&config(group, options)).unwrap()).unwrap();
+            }
+            let error = error(&config(group, "location-db = 'f'\nblocklist = ['::1']"));
+            assert!(error.contains("location-db only"), "{error}");
+        }
+        let mac = "blocklist-format = 'mac'\nblocklist = ['01:23:45:ab:cd:ef']";
+        let error = error(&config("response-blocklist-name", mac));
+        assert!(error.contains("no hardware addresses"), "{error}");
+    }
+
+    #[test]
+    fn rejects_inconsistent_bans_and_limits() {
+        const TCP: &str = "protocol = 'tcp'";
+        const PROXY: &str = "protocol = 'tcp'\nproxy-protocol = true";
+        let config = |tables: &str, listener: &str| {
+            format!(
+                "{tables}\n[listeners.a]\naddress = ':0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'drop'"
+            )
+        };
+        for (tables, listener, expected) in [
+            ("[bans]\nfile = 'f'\nrefresh = 0", TCP, "refresh"),
+            ("[connection-limits]", PROXY, "no effect"),
+            ("[connection-limits]", "protocol = 'udp'", "no effect"),
+            ("[connection-limits]\ntotal = 0", TCP, "total"),
+            (
+                "[connection-limits]\naddress = { open = 0, new = 1, window = 1 }",
+                TCP,
+                "address: open",
+            ),
+            (
+                "[connection-limits]\ntenant = { open = 1, new = 1, window = 0 }",
+                TCP,
+                "tenant: open",
+            ),
+        ] {
+            let error = error(&config(tables, listener));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (table, expected) in [
+            ("devices = 0", "must not be 0"),
+            ("ttl = 0", "must not be 0"),
+            ("reset-token = ''", "empty"),
+            ("reset-token = '${SURELY_NOT_SET}'", "SURELY_NOT_SET"),
+            ("", "without a listener with tenant-from-sni"),
+        ] {
+            let error = error(&config(&format!("[device-lock]\n{table}"), TCP));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        let example = include_str!("../../../examples/sni.toml");
+        let text = example.replace("[device-lock]", "[device-lock]\nreset-token = 'x'");
+        assert!(error(&text).contains("without an admin listener"));
+        for (tables, listener) in [
+            ("[connection-limits]", TCP),
+            ("[bans]\nfile = 'f'", PROXY),
+            ("[bans]\nfile = 'f'", "protocol = 'udp'"),
+        ] {
+            build(Config::parse(&config(tables, listener)).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_tenants() {
+        const TENANTS: &str = "[tenants]\nzone = 'z'\nmap = 'm'\nsuspended-map = 's'\n";
+        const TLS: &str = "server-crt = 'c'\nserver-key = 'k'";
+        const SNI: &str = "tenant-from-sni = true\ninactive-resolver = 'b'";
+        for (tenants, listener, expected) in [
+            ("", format!("protocol = 'doq'\n{TLS}\n{SNI}"), "[tenants]"),
+            (TENANTS, format!("protocol = 'doq'\n{TLS}"), "no effect"),
+            (
+                TENANTS,
+                format!("protocol = 'dot'\n{TLS}\ntenant-from-sni = true"),
+                "needs an inactive-resolver",
+            ),
+            (
+                TENANTS,
+                format!("protocol = 'dot'\n{TLS}\ninactive-resolver = 'b'"),
+                "without tenant-from-sni",
+            ),
+            (
+                TENANTS,
+                format!("protocol = 'doh'\nno-tls = true\n{SNI}"),
+                "needs TLS",
+            ),
+        ] {
+            let error = error(&format!(
+                "{tenants}[listeners.a]\naddress = ':0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'drop'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (key, value) in [("refresh", "0"), ("zone", "'.'")] {
+            let text = TENANTS.replace("zone = 'z'\n", "");
+            let zone = if key == "zone" { "" } else { "zone = 'z'\n" };
+            let error = error(&format!("{text}{zone}{key} = {value}"));
+            assert!(error.contains(key), "{key:?} not in {error:?}");
+        }
+        // They come over UDP or in the clear, without a server name.
+        for protocol in ["udp", "tcp"] {
+            let text = format!(
+                "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = '{protocol}'\n{SNI}"
+            );
+            assert!(Config::parse(&text).is_err(), "{protocol}");
+        }
+    }
+
+    #[test]
+    fn addresses_of_listeners() {
+        let parse = |text: &str| config::ListenAddress::try_from(text.to_owned());
+        for (text, expected) in [
+            ("192.0.2.1:54", "192.0.2.1:54"),
+            ("192.0.2.1", "192.0.2.1:53"),
+            ("[2001:db8::1]:54", "[2001:db8::1]:54"),
+            ("2001:db8::1", "[2001:db8::1]:53"),
+        ] {
+            let address = parse(text).unwrap().with_default(53);
+            let expected: std::net::SocketAddr = expected.parse().unwrap();
+            assert_eq!(address, expected, "{text}");
+        }
+        let every = parse(":54").unwrap().with_default(53);
+        assert!(every.ip().is_unspecified());
+        assert_eq!(every.port(), 54);
+        for text in ["", ":", ":x", "localhost:53", "192.0.2.1:x"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_listeners_and_resolvers() {
+        const TLS: &str = "server-crt = 'c'\nserver-key = 'k'";
+        for (listener, expected) in [
+            ("protocol = 'doh'".to_owned(), "or no-tls"),
+            (format!("protocol = 'doh'\nno-tls = true\n{TLS}"), "no-tls"),
+            (
+                "protocol = 'doh'\nno-tls = true\ntransport = 'quic'".into(),
+                "QUIC",
+            ),
+            (
+                format!("protocol = 'doh'\ntransport = 'quic'\nproxy-protocol = true\n{TLS}"),
+                "proxy-protocol",
+            ),
+            (
+                format!("protocol = 'dot'\nmutual-tls = true\n{TLS}"),
+                "mutual-tls",
+            ),
+            (format!("protocol = 'doq'\nca = 'ca'\n{TLS}"), "mutual-tls"),
+            (format!("protocol = 'dtls'\nca = 'ca'\n{TLS}"), "mutual-tls"),
+            (
+                format!("protocol = 'odoh'\nkey-seed = 'xy'\n{TLS}"),
+                "hexadecimal",
+            ),
+            (format!("protocol = 'odoh'\nkey-seed = '00'\n{TLS}"), "16"),
+            (
+                format!("protocol = 'odoh'\nodoh-mode = 'proxy'\nallow-doh = true\n{TLS}"),
+                "without a target",
+            ),
+            (
+                format!("protocol = 'odoh'\nodoh-targets = ['a.b']\n{TLS}"),
+                "without a proxy",
+            ),
+            (
+                format!("protocol = 'odoh'\nodoh-mode = 'dual'\nodoh-targets = []\n{TLS}"),
+                "odoh-targets",
+            ),
+        ] {
+            let error = error(&format!(
+                "[listeners.a]\naddress = '127.0.0.1:0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'static-responder'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (resolver, expected) in [
+            ("protocol = 'udp'\nserver-name = 'a'", "server-name"),
+            ("protocol = 'tcp'\nedns0-udp-size = 1", "edns0-udp-size"),
+            ("protocol = 'dot'\ndoh = {}", "doh"),
+            ("protocol = 'dot'\nclient-crt = 'c'", "client-key"),
+            ("protocol = 'dtls'\nca = '/missing'", "/missing"),
+            ("protocol = 'dtls'\nedns0-udp-size = 9000", "8000"),
+            ("protocol = 'dtls'\nenable-0rtt = true", "enable-0rtt"),
+            ("protocol = 'doh'\nenable-0rtt = true", "enable-0rtt"),
+            ("protocol = 'doh'", "invalid URL"),
+            ("protocol = 'doh'\ntarget = 'a'", "target"),
+            ("protocol = 'odoh'", "target is missing"),
+            (
+                "protocol = 'odoh'\ntarget = 'a'\ndoh = { method = 'GET' }",
+                "POST",
+            ),
+        ] {
+            let error = error(&format!(
+                "{LISTENER}\n[resolvers.b]\naddress = 'dns.test'\n{resolver}"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+    }
+
+    #[test]
     fn rejects_inconsistent_configuration() {
-        let listener = r#"
-            [listeners.a]
-            address = "127.0.0.1:0"
-            protocol = "tcp"
-            resolver = "b"
-        "#;
-        assert!(error("").contains("no listeners"));
-        assert!(error(listener).contains("doesn't exist"));
-        let group = "[groups.b]\ntype = \"static-responder\"\nrcode = 16";
-        assert!(error(&format!("{listener}\n{group}")).contains("rcode 16"));
+        assert!(error("").contains("no DNS listeners"));
+        assert!(error(LISTENER).contains("doesn't exist"));
+        for (group, expected) in [
+            ("type = 'static-responder'\nrcode = 16", "rcode 16"),
+            (
+                "type = 'rate-limiter'\nresolvers = ['c']\nrequests = 0",
+                "requests",
+            ),
+            (
+                "type = 'rate-limiter'\nresolvers = ['c']\nrequests = 1\nprefix4 = 33",
+                "prefix4",
+            ),
+            (
+                "type = 'tenant-rate-limiter'\nresolvers = ['c']\nrequests = 1\nwindow = 0",
+                "window",
+            ),
+            (
+                "type = 'ttl-modifier'\nresolvers = ['c']\nttl-min = 2\nttl-max = 1",
+                "ttl-min",
+            ),
+            ("type = 'fail-back'\nresolvers = []", "no resolvers"),
+            ("type = 'blocklist-v2'\nresolvers = ['c']", "no blocklist"),
+            (
+                "type = 'cache'\nresolvers = ['c']\ncache-rcode-max-ttl = { NXDOMAIN = 1 }",
+                "NXDOMAIN",
+            ),
+            ("type = 'fail-back'\nresolvers = ['c', 'd']", "b -> d -> b"),
+            ("type = 'random'\nresolvers = []", "no resolvers"),
+            (
+                "type = 'blocklist-v2'\nresolvers = ['c']\nblocklist = ['a']\n\
+                 blocklist-format = 'domain'\nallowlist-resolver = 'c'",
+                "no allowlist",
+            ),
+            (
+                "type = 'client-blocklist'\nresolvers = ['c']",
+                "no blocklist",
+            ),
+            (
+                "type = 'cache'\nresolvers = ['c']\ncache-size = 1\nbackend = { type = 'memory' }",
+                "cache-size",
+            ),
+            (
+                "type = 'cache'\nresolvers = ['c']\nbackend = { type = 'memory', save-interval = 1 }",
+                "save-interval",
+            ),
+            (
+                "type = 'prefetch'\nresolvers = ['c']\nprefetch-window = '-1h'",
+                "prefetch-window",
+            ),
+            (
+                "type = 'edns0-modifier'\nresolvers = ['c']\nedns0-op = 'delete'\n\
+                 edns0-code = 1\nedns0-data = [1]",
+                "edns0-data",
+            ),
+            (
+                "type = 'replace'\nresolvers = ['c']\nreplace = [{ from = '(', to = '' }]",
+                "(",
+            ),
+            (
+                "type = 'static-responder'\nanswer = ['IN A nonsense']",
+                "nonsense",
+            ),
+            ("type = 'lua'\nresolvers = ['c']", "lua-script"),
+            (
+                "type = 'lua'\nlua-script = 'function test() end'",
+                "function Resolve",
+            ),
+            ("type = 'lua'\nlua-script = 'x ='", "b:1:"),
+            (
+                "type = 'lua'\nlua-script-source = '/missing.lua'",
+                "/missing.lua",
+            ),
+            (
+                "type = 'lua'\nlua-script = 'function Resolve() end'\nlua-concurrency = 0",
+                "lua-concurrency",
+            ),
+            (
+                "type = 'static-template'\nanswer = ['{{ .Nonsense }}']",
+                "Nonsense",
+            ),
+            (
+                "type = 'syslog'\nresolvers = ['c']\nlog-request = true\naddress = 'a'",
+                "network",
+            ),
+            ("type = 'syslog'\nresolvers = ['c']", "log-request"),
+        ] {
+            let text = format!(
+                "{LISTENER}\n[groups.b]\n{group}\n[groups.c]\ntype = 'static-responder'\n\
+                 [groups.d]\ntype = 'ttl-modifier'\nresolvers = ['b']"
+            );
+            let error = error(&text);
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";
+        assert!(error(&format!("{LISTENER}\n{twice}")).contains("more than once"));
+    }
+
+    #[test]
+    fn rejects_invalid_routes() {
+        for (condition, expected) in [
+            ("type = 'NOTHING'", "NOTHING"),
+            ("class = 'XX'", "XX"),
+            ("name = '('", "regular expression"),
+            ("listener = '('", "regular expression"),
+            ("weekdays = ['monday']", "monday"),
+            ("after = '25:00'", "25:00"),
+            ("before = 'noon'", "noon"),
+        ] {
+            let error = error(&format!(
+                "{LISTENER}\n[routers.b]\nroutes = [{{ {condition}, resolver = 'c' }}]\n\
+                 [groups.c]\ntype = 'drop'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+    }
+
+    #[test]
+    fn password_from_the_environment() {
+        let read = |text: &str| {
+            from_environment(text.into(), |name| match name {
+                "SET" => Some("se$cret".into()),
+                "EMPTY" => Some(String::new()),
+                _ => None,
+            })
+        };
+        assert_eq!(read("${SET}").unwrap(), "se$cret");
+        assert_eq!(read("a${SET}").unwrap(), "a${SET}");
+        for missing in ["${EMPTY}", "${UNSET}"] {
+            let error = read(missing).unwrap_err().to_string();
+            assert!(error.contains("is not set"), "{error}");
+        }
+    }
+
+    #[test]
+    fn splits_addresses() {
+        for (address, expected) in [
+            ("8.8.8.8:53", Some(("8.8.8.8", 53))),
+            ("dns.example", Some(("dns.example", 853))),
+            ("dns.example:1", Some(("dns.example", 1))),
+            ("[::1]:53", Some(("::1", 53))),
+            ("[::1]", Some(("::1", 853))),
+            ("::1", Some(("::1", 853))),
+            ("dns.example:", None),
+            ("dns.example:0", None),
+            ("dns.example:x", None),
+            ("[::1]x", None),
+            (":53", None),
+            ("", None),
+        ] {
+            let result = split_address(address, 853).ok();
+            let expected = expected.map(|(host, port)| (host.to_owned(), port));
+            assert_eq!(result, expected, "{address:?}");
+        }
     }
 }

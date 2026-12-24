@@ -1,194 +1,179 @@
-//! DNS over plain TCP, optionally behind the PROXY protocol.
+//! Connections over TCP: the PROXY protocol, then TLS, then DNS or HTTP.
 
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{self, Cursor};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use hickory_proto::op::{Message, ResponseCode};
-use ipnet::IpNet;
-use rdns_core::{ClientInfo, Resolver, TenantId, reply};
+use rdns_core::{ClientInfo, TenantId};
 use rdns_proxy_protocol as proxy;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::ServerConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, join, split};
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
-use tracing::{debug, error, info, warn};
+use tracing::error;
+
+use crate::http::Http;
+use crate::listener::{Channel, Listener, Transport, accept};
+use crate::tls::{Seen, observe};
 
 /// PROXY protocol v2 TLV that carries the tenant code. HAProxy sets it with
 /// `set-proxy-v2-tlv-fmt(0xE1)`.
 pub const TENANT_TLV: u8 = 0xE1;
 
-const DNS_HEADER_LEN: usize = 12;
-
-#[derive(Debug, Clone)]
-pub struct Limits {
-    /// Time allowed for the complete PROXY header.
-    pub proxy_header: Duration,
-    /// Time allowed for the next complete query while none is being resolved.
-    pub idle: Duration,
-    /// Time allowed for writing one response.
-    pub write: Duration,
-    /// Queries resolved at the same time per connection. Beyond that, the
-    /// connection isn't read, so TCP slows the client down.
-    pub concurrent_queries: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            proxy_header: Duration::from_secs(5),
-            idle: Duration::from_secs(8),
-            write: Duration::from_secs(5),
-            concurrent_queries: 64,
+pub(crate) async fn connection(
+    listener: &Arc<Listener>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    tls: Option<Arc<ServerConfig>>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let Transport::Tcp {
+        proxy_protocol,
+        http,
+        ..
+    } = &listener.transport
+    else {
+        unreachable!("only called for TCP");
+    };
+    stream.set_nodelay(true)?;
+    let (read, write) = stream.into_split();
+    let mut input = Input::new(read);
+    let mut client = listener.client(peer.ip());
+    let handshake = listener.limits.handshake;
+    if *proxy_protocol {
+        let header = tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            header = timeout(handshake, input.proxy_header()) => header??,
+        };
+        if let Some(source) = header.source {
+            client.source_ip = source.ip().to_canonical();
         }
+        client.tenant = tenant(&header)?;
     }
-}
-
-#[derive(Clone)]
-pub struct TcpListener {
-    pub id: Arc<str>,
-    pub address: SocketAddr,
-    pub resolver: Arc<dyn Resolver>,
-    pub allowed_net: Vec<IpNet>,
-    pub proxy_protocol: bool,
-    pub limits: Limits,
-}
-
-impl TcpListener {
-    pub async fn bind(&self) -> io::Result<tokio::net::TcpListener> {
-        tokio::net::TcpListener::bind(self.address).await
+    if tls.is_none() && http.is_none() {
+        return queries(listener, input, write, client, Channel::Tcp, shutdown).await;
     }
 
-    /// Serves connections until `shutdown`, then lets the queries in progress
-    /// finish.
-    pub async fn serve(self, socket: tokio::net::TcpListener, shutdown: CancellationToken) {
-        info!(listener = %self.id, address = %self.address, proxy_protocol = self.proxy_protocol, "listening");
-        let listener = Arc::new(self);
-        let connections = TaskTracker::new();
-        loop {
-            let accepted = tokio::select! {
-                () = shutdown.cancelled() => break,
-                accepted = socket.accept() => accepted,
+    // What was read along with the PROXY header belongs to the next protocol.
+    let stream = join(Cursor::new(input.buf).chain(input.read), write);
+    match (tls, http) {
+        (None, _) => Http::connection(listener, stream, client, shutdown).await,
+        (Some(tls), http) => {
+            let (tls, seen) = if listener.device_lock.is_some() {
+                let (tls, seen) = observe(&tls);
+                (Arc::new(tls), seen)
+            } else {
+                (tls, Seen::default())
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    let listener = listener.clone();
-                    let shutdown = shutdown.clone();
-                    connections.spawn(async move {
-                        if let Err(error) = listener.connection(stream, peer, shutdown).await {
-                            debug!(listener = %listener.id, %peer, %error, "connection closed");
-                        }
-                    });
-                }
-                Err(error) => {
-                    // Usually out of file descriptors: retrying at once would
-                    // only burn CPU until some connections close.
-                    error!(listener = %listener.id, %error, "accept failed");
-                    sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        drop(socket);
-        connections.close();
-        connections.wait().await;
-    }
-
-    async fn connection(
-        &self,
-        stream: TcpStream,
-        peer: SocketAddr,
-        shutdown: CancellationToken,
-    ) -> io::Result<()> {
-        stream.set_nodelay(true)?;
-        let (read, mut write) = stream.into_split();
-        let mut input = Input {
-            read,
-            buf: Vec::new(),
-        };
-
-        let mut client = ClientInfo {
-            source_ip: peer.ip().to_canonical(),
-            tenant: None,
-            listener: self.id.clone(),
-        };
-        if self.proxy_protocol {
-            let header = tokio::select! {
+            let tls = TlsAcceptor::from(tls);
+            let stream = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
-                header = timeout(self.limits.proxy_header, input.proxy_header()) => header??,
+                stream = timeout(handshake, tls.accept(stream)) => stream??,
             };
-            if let Some(source) = header.source {
-                client.source_ip = source.ip();
+            let server_name = stream.get_ref().1.server_name().map(Into::into);
+            listener
+                .identify(&mut client, server_name)
+                .map_err(io::Error::other)?;
+            let shutdown = shutdown.child_token();
+            let _counted = listener
+                .count_for_tenant(&client, seen.get(), &shutdown)
+                .map_err(io::Error::other)?;
+            if http.is_some() {
+                return Http::connection(listener, stream, client, shutdown).await;
             }
-            client.tenant = tenant(&header)?;
+            let (read, write) = split(stream);
+            let input = Input::new(read);
+            queries(listener, input, write, client, Channel::Encrypted, shutdown).await
         }
-        let client = Arc::new(client);
-        let allowed = self.is_allowed(client.source_ip);
+    }
+}
 
-        let mut queries = JoinSet::new();
-        let (responses, mut outbox) = mpsc::channel::<Vec<u8>>(self.limits.concurrent_queries);
-        let mut deadline = Instant::now() + self.limits.idle;
-        // `None` once no more queries are read; the rest is still answered.
-        let mut responses = Some(responses);
-        loop {
-            let reading = queries.len() < self.limits.concurrent_queries;
-            tokio::select! {
-                () = shutdown.cancelled(), if responses.is_some() => responses = None,
-                Some(response) = outbox.recv() => {
-                    timeout(self.limits.write, write.write_all(&response)).await??;
+/// Answers length-prefixed queries, concurrently and as they finish.
+pub(crate) async fn queries(
+    listener: &Arc<Listener>,
+    mut input: Input<impl AsyncRead + Unpin>,
+    mut write: impl AsyncWrite + Unpin,
+    client: ClientInfo,
+    channel: Channel,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let limits = &listener.limits;
+    let idle = match channel {
+        Channel::Dtls => limits.session_idle,
+        _ => limits.idle,
+    };
+    let client = Arc::new(client);
+    let mut queries = JoinSet::new();
+    let (responses, mut outbox) = mpsc::channel::<Vec<u8>>(limits.concurrent_queries);
+    let mut deadline = Instant::now() + idle;
+    // `None` once no more queries are read; the rest is still answered.
+    let mut responses = Some(responses);
+    loop {
+        let reading = queries.len() < limits.concurrent_queries;
+        tokio::select! {
+            () = shutdown.cancelled(), if responses.is_some() => responses = None,
+            Some(response) = outbox.recv() => {
+                timeout(limits.write, async {
+                    write.write_all(&response).await?;
+                    write.flush().await
+                }).await??;
+            }
+            Some(done) = queries.join_next() => {
+                match done {
+                    Ok(true) => {}
+                    // The resolver asked to drop the client.
+                    Ok(false) => return Ok(()),
+                    Err(error) => error!(listener = %listener.id, %error, "query task failed"),
                 }
-                Some(done) = queries.join_next() => {
-                    match done {
-                        Ok(true) => {}
-                        // The resolver asked to drop the client.
-                        Ok(false) => return Ok(()),
-                        Err(error) => error!(listener = %self.id, %error, "query task failed"),
-                    }
-                    if queries.is_empty() {
-                        deadline = Instant::now() + self.limits.idle;
-                    }
+                if queries.is_empty() {
+                    deadline = Instant::now() + idle;
                 }
-                query = timeout_at(deadline, input.message()), if responses.is_some() && reading => {
-                    match query {
-                        Ok(Ok(Some(query))) => {
-                            deadline = Instant::now() + self.limits.idle;
-                            let resolver = self.resolver.clone();
-                            let client = client.clone();
-                            let responses = responses.clone().expect("checked above");
-                            queries.spawn(async move {
-                                match handle(&query, &*resolver, &client, allowed).await {
-                                    Outcome::Send(response) => {
-                                        // Fails only if the connection is gone.
-                                        let _ = responses.send(response).await;
-                                        true
+            }
+            query = timeout_at(deadline, input.message()), if responses.is_some() && reading => {
+                match query {
+                    Ok(Ok(Some(query))) => {
+                        deadline = Instant::now() + idle;
+                        let listener = listener.clone();
+                        let client = client.clone();
+                        let responses = responses.clone().expect("checked above");
+                        queries.spawn(async move {
+                            let response = match accept(&query) {
+                                Ok(query) => {
+                                    match listener.respond(&query, &client, channel).await {
+                                        Some(response) => response,
+                                        None => return false,
                                     }
-                                    Outcome::Ignore => true,
-                                    Outcome::Close => false,
                                 }
-                            });
-                        }
-                        Ok(Ok(None)) => responses = None,
-                        Ok(Err(error)) => return Err(error),
-                        // Not idle while the client waits for us.
-                        Err(_) if !queries.is_empty() => {
-                            deadline = Instant::now() + self.limits.idle;
-                        }
-                        Err(_) => responses = None,
+                                Err(Some(response)) => response,
+                                Err(None) => return true,
+                            };
+                            // Fails only if the connection is gone.
+                            let _ = responses.send(frame(&response)).await;
+                            true
+                        });
                     }
+                    Ok(Ok(None)) => responses = None,
+                    Ok(Err(error)) => return Err(error),
+                    // Not idle while the client waits for us.
+                    Err(_) if !queries.is_empty() => {
+                        deadline = Instant::now() + idle;
+                    }
+                    Err(_) => responses = None,
                 }
-                else => break,
             }
+            else => break,
         }
-        timeout(self.limits.write, write.shutdown()).await?
     }
+    timeout(limits.write, write.shutdown()).await?
+}
 
-    fn is_allowed(&self, ip: IpAddr) -> bool {
-        self.allowed_net.is_empty() || self.allowed_net.iter().any(|net| net.contains(&ip))
-    }
+/// Adds the length. Responses are never longer than it can say.
+pub(crate) fn frame(wire: &[u8]) -> Vec<u8> {
+    [&(wire.len() as u16).to_be_bytes(), wire].concat()
 }
 
 /// The tenant code in the header, if there is one. An unreadable code is an
@@ -202,12 +187,17 @@ fn tenant(header: &proxy::Header) -> io::Result<Option<TenantId>> {
 }
 
 /// Buffered input. Its methods can be cancelled without losing data.
-struct Input {
-    read: OwnedReadHalf,
+pub(crate) struct Input<R> {
+    read: R,
     buf: Vec<u8>,
 }
 
-impl Input {
+impl<R: AsyncRead + Unpin> Input<R> {
+    pub(crate) fn new(read: R) -> Self {
+        let buf = Vec::new();
+        Self { read, buf }
+    }
+
     async fn proxy_header(&mut self) -> io::Result<proxy::Header> {
         loop {
             if let Some((header, len)) = proxy::parse(&self.buf).map_err(io::Error::other)? {
@@ -240,85 +230,4 @@ impl Input {
             }
         }
     }
-}
-
-enum Outcome {
-    /// Send this response, which includes its length prefix.
-    Send(Vec<u8>),
-    Ignore,
-    Close,
-}
-
-async fn handle(
-    wire: &[u8],
-    resolver: &dyn Resolver,
-    client: &ClientInfo,
-    allowed: bool,
-) -> Outcome {
-    let query = match accept(wire) {
-        Ok(query) => query,
-        Err(outcome) => return outcome,
-    };
-    let mut response = if allowed {
-        match resolver.resolve(&query, client).await {
-            Ok(answer) => match answer.into_message() {
-                Some(message) => message,
-                None => return Outcome::Close,
-            },
-            Err(error) => {
-                warn!(resolver = resolver.id(), listener = %client.listener, %error, "failed to resolve");
-                reply(&query, ResponseCode::ServFail)
-            }
-        }
-    } else {
-        reply(&query, ResponseCode::Refused)
-    };
-    response.metadata.id = query.metadata.id;
-
-    let framed = encode(&response).or_else(|| encode(&reply(&query, ResponseCode::ServFail)));
-    framed.map_or(Outcome::Close, Outcome::Send)
-}
-
-fn encode(message: &Message) -> Option<Vec<u8>> {
-    let wire = message
-        .to_vec()
-        .inspect_err(|error| error!(%error, "can't encode response"))
-        .ok()?;
-    frame(&wire)
-}
-
-fn frame(wire: &[u8]) -> Option<Vec<u8>> {
-    let len = u16::try_from(wire.len()).ok()?;
-    Some([&len.to_be_bytes(), wire].concat())
-}
-
-/// Parses a query, or says what to do with a message that isn't a valid one.
-/// The rules are those of the Go DNS library that RouteDNS uses.
-fn accept(wire: &[u8]) -> Result<Message, Outcome> {
-    let Some(header) = wire.first_chunk::<DNS_HEADER_LEN>() else {
-        return Err(Outcome::Ignore);
-    };
-    let is_response = header[2] & 0x80 != 0;
-    if is_response {
-        return Err(Outcome::Ignore);
-    }
-    let opcode = (header[2] >> 3) & 0x0f;
-    if !matches!(opcode, 0 | 4) {
-        return Err(reject(header, ResponseCode::NotImp));
-    }
-    let count = |index: usize| u16::from_be_bytes([header[index], header[index + 1]]);
-    if count(4) != 1 || count(6) > 1 || count(8) > 1 || count(10) > 2 {
-        return Err(reject(header, ResponseCode::FormErr));
-    }
-    Message::from_vec(wire).map_err(|_| reject(header, ResponseCode::FormErr))
-}
-
-/// A response that is only a header, for a query that can't be parsed.
-fn reject(header: &[u8; DNS_HEADER_LEN], code: ResponseCode) -> Outcome {
-    let mut wire = [0; DNS_HEADER_LEN];
-    wire[..2].copy_from_slice(&header[..2]);
-    // Response flag, with the opcode and "recursion desired" of the query.
-    wire[2] = 0x80 | (header[2] & 0x79);
-    wire[3] = code.low();
-    frame(&wire).map_or(Outcome::Close, Outcome::Send)
 }

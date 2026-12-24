@@ -1,10 +1,21 @@
 # This project is proprietary: a GPL or AGPL dependency must fail the build.
+[graph]
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+
+# BSL-1.0 is the Boost licence, not the Business Source one.
 [licenses]
-allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "allow"
 
 [licenses.private]
 ignore = true
+
+[advisories]
+ignore = [
+  # dtls needs this version through x25519-dalek. It is only affected when built
+  # with a nightly compiler, and even then not in what X25519 uses.
+  { id = "RUSTSEC-2026-0620", reason = "built with stable Rust, only for X25519" },
+]
 
 [bans]
 wildcards = "deny"

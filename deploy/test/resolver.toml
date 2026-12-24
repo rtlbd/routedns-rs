@@ -1,0 +1,58 @@
+[tenants]
+zone = "dns.test"
+map = "/certs/tenants.map"
+suspended-map = "/certs/suspended.map"
+refresh = 1
+
+[bans]
+file = "/certs/bans.json"
+refresh = 1
+
+[connection-limits]
+address = { open = 3, new = 1000, window = 30 }
+
+[device-lock]
+devices = 1
+reset-token = "${INTERNAL_TOKEN}"
+
+[listeners]
+sni = { protocol = "dot", address = "0.0.0.0:8854", resolver = "query-log", tenant-from-sni = true, inactive-resolver = "bd-split-inactive", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+local-tcp = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "query-log", proxy-protocol = true }
+over-doh = { protocol = "udp", address = "0.0.0.0:5310", resolver = "self-doh" }
+over-doq = { protocol = "udp", address = "0.0.0.0:5311", resolver = "self-doq" }
+local-tcp-inactive = { protocol = "tcp", address = "0.0.0.0:5302", resolver = "bd-split-inactive", proxy-protocol = true }
+udp = { protocol = "udp", address = "0.0.0.0:5300", resolver = "global-cache" }
+dot = { protocol = "dot", address = "0.0.0.0:8853", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+doh = { protocol = "doh", address = "0.0.0.0:8443", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+doq = { protocol = "doq", address = "0.0.0.0:8853", resolver = "global-cache", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+admin = { protocol = "admin", address = "0.0.0.0:443", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
+
+[groups]
+query-log = { type = "query-log", resolvers = ["tenant-rate-limit"], output-format = "json" }
+tenant-rate-limit = { type = "tenant-rate-limiter", resolvers = ["adblock"], requests = 5, window = 86400 }
+adblock = { type = "blocklist-v2", resolvers = ["bd-split"], blocklist = ["0.0.0.0 ads.example"], blocklist-format = "hosts" }
+bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"], blocklist-format = "domain" }
+bd-split-inactive = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"], blocklist-format = "domain" }
+nxdomain = { type = "static-responder", rcode = 3 }
+global-cache = { type = "cache", resolvers = ["global-cache-valkey"] }
+bd-cache = { type = "cache", resolvers = ["bd-cache-valkey"] }
+bd-lb = { type = "fail-back", resolvers = ["bd1", "bd2"] }
+
+[groups.global-cache-valkey]
+type = "cache"
+resolvers = ["global"]
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-key-prefix = "global-", redis-sync-set = true }
+
+[groups.bd-cache-valkey]
+type = "cache"
+resolvers = ["bd-lb"]
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-key-prefix = "bd-", redis-db = 1, redis-sync-set = true }
+
+[resolvers]
+global = { protocol = "dot", address = "haproxy:854", server-name = "dns.test", ca = "/certs/ca.pem" }
+bd1 = { protocol = "tcp", address = "bd1:5302" }
+bd2 = { protocol = "tcp", address = "upstream:5302" }
+
+# Through this image's own listeners
+self-doh = { protocol = "doh", address = "https://dns.test:8443/dns-query", bootstrap-address = "127.0.0.1", ca = "/certs/ca.pem" }
+self-doq = { protocol = "doq", address = "127.0.0.1:8853", server-name = "dns.test", ca = "/certs/ca.pem" }

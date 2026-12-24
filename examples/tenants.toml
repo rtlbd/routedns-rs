@@ -1,0 +1,223 @@
+# The pipeline behind HAProxy for active and expired tenants. It follows
+# routedns/config.toml of routedns-core, and uses the same names, since
+# dashboards and alerts depend on them. The keys in Valkey have other prefixes:
+# RouteDNS stores answers in another format and couldn't share them.
+#
+# The environment has to contain VALKEY_PASSWORD.
+
+# Active tenants
+[listeners.local-tcp]
+address = "0.0.0.0:5301"
+protocol = "tcp"
+resolver = "query-log"
+allowed-net = ["0.0.0.0/0", "::/0"]
+proxy-protocol = true
+
+# Expired tenants: Bangladeshi names don't exist, all others work
+[listeners.local-tcp-inactive]
+address = "0.0.0.0:5302"
+protocol = "tcp"
+resolver = "query-log-inactive"
+allowed-net = ["0.0.0.0/0", "::/0"]
+proxy-protocol = true
+
+# Metrics at /routedns/vars
+[listeners.local-admin]
+address = "0.0.0.0:443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+
+# --- Active tenants ---
+
+[groups.query-log]
+type = "query-log"
+resolvers = ["per-ip-rate-limit"]
+output-format = "json"
+
+[groups.per-ip-rate-limit]
+type = "rate-limiter"
+resolvers = ["tenant-rate-limit"]
+limit-resolver = "refused"
+requests = 500
+window = 60
+prefix4 = 32
+prefix6 = 128
+
+[groups.tenant-rate-limit]
+type = "tenant-rate-limiter"
+resolvers = ["adblock"]
+limit-resolver = "refused"
+requests = 400
+window = 60
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+
+[groups.adblock]
+type = "blocklist-v2"
+resolvers = ["main-router"]
+blocklist-refresh = 86400
+blocklist-source = [
+  { format = "hosts", source = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", allow-failure = true },
+]
+
+[routers.main-router]
+routes = [
+  { type = "MX", resolver = "google-dot" },
+  { type = "TXT", resolver = "google-dot" },
+  { resolver = "bd-split" },
+]
+
+[groups.bd-split]
+type = "blocklist-v2"
+resolvers = ["nextdns-race"]
+blocklist-resolver = "bd-cache"
+blocklist-refresh = 3600
+blocklist-source = [
+  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
+]
+
+
+# --- Expired tenants ---
+
+[groups.query-log-inactive]
+type = "query-log"
+resolvers = ["per-ip-rate-limit-inactive"]
+output-format = "json"
+
+[groups.per-ip-rate-limit-inactive]
+type = "rate-limiter"
+resolvers = ["tenant-rate-limit-inactive"]
+limit-resolver = "refused"
+requests = 500
+window = 60
+prefix4 = 32
+prefix6 = 128
+
+[groups.tenant-rate-limit-inactive]
+type = "tenant-rate-limiter"
+resolvers = ["main-router-inactive"]
+limit-resolver = "refused"
+requests = 400
+window = 60
+
+[routers.main-router-inactive]
+routes = [
+  { types = ["MX", "TXT"], resolver = "google-dot" },
+  { resolver = "bd-split-inactive" },
+]
+
+[groups.bd-split-inactive]
+type = "blocklist-v2"
+resolvers = ["nextdns-race"]
+blocklist-resolver = "nxdomain"
+blocklist-refresh = 3600
+blocklist-source = [
+  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
+]
+
+[groups.nxdomain]
+type = "static-responder"
+rcode = 3
+
+
+# --- Global names: NextDNS, or Google while NextDNS fails ---
+
+[groups.nextdns-race]
+type = "fail-back"
+resolvers = ["nextdns-cache", "google-dot"]
+reset-after = 60
+
+[groups.nextdns-cache]
+type = "cache"
+resolvers = ["nextdns-cache-valkey"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "memory", size = 250000 }
+
+# Behind the one in memory, for answers to survive a restart
+[groups.nextdns-cache-valkey]
+type = "cache"
+resolvers = ["nextdns-privacy"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-db = 0, redis-key-prefix = "rdns-rs-nextdns-", redis-sync-set = true }
+
+[groups.nextdns-privacy]
+type = "ecs-modifier"
+resolvers = ["nextdns-ttl"]
+ecs-op = "privacy"
+ecs-prefix4 = 16
+ecs-prefix6 = 64
+
+[groups.nextdns-ttl]
+type = "ttl-modifier"
+resolvers = ["nextdns-doq"]
+ttl-min = 1800
+ttl-max = 14400
+
+[resolvers.nextdns-doq]
+address = "routedns-bf159b.dns.nextdns.io:853"
+protocol = "doq"
+enable-0rtt = true
+
+[resolvers.google-dot]
+address = "8.8.8.8:853"
+protocol = "dot"
+server-name = "dns.google"
+
+
+# --- Bangladeshi names ---
+
+[groups.bd-cache]
+type = "cache"
+resolvers = ["bd-cache-valkey"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "memory", size = 1000 }
+
+# Behind the one in memory, for answers to survive a restart
+[groups.bd-cache-valkey]
+type = "cache"
+resolvers = ["bd-ttl"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-db = 1, redis-key-prefix = "rdns-rs-bd-", redis-sync-set = true }
+
+[groups.bd-ttl]
+type = "ttl-modifier"
+resolvers = ["bd-tcp-lb"]
+ttl-min = 300
+ttl-max = 3600
+
+[groups.bd-tcp-lb]
+type = "fail-back"
+resolvers = ["bangladesh-tcp-1", "bangladesh-tcp-2", "bangladesh-tcp-3"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.bangladesh-tcp-1]
+address = "routeproxy-1.rtlbd.com:53"
+protocol = "tcp"
+query-timeout = 3
+
+[resolvers.bangladesh-tcp-2]
+address = "routeproxy-2.rtlbd.com:53"
+protocol = "tcp"
+query-timeout = 3
+
+[resolvers.bangladesh-tcp-3]
+address = "routeproxy-3.rtlbd.com:53"
+protocol = "tcp"
+query-timeout = 3

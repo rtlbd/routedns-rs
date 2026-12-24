@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ use anyhow::Context;
 use clap::Parser;
 use routedns_rs::config::Config;
 use routedns_rs::pipeline;
+use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -17,15 +19,26 @@ use tracing_subscriber::EnvFilter;
 /// kills a container 10 seconds after asking it to stop.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Set by the image build.
+const VERSION: &str = match option_env!("ROUTEDNS_RS_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Multi-tenant DNS resolver.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Args {
     /// Validate the configuration and exit.
     #[arg(long)]
     check: bool,
+    /// Check that a server accepts connections at this address, and exit.
+    #[arg(long, value_name = "ADDRESS", exclusive = true)]
+    probe: Option<SocketAddr>,
     /// Configuration file.
-    config: PathBuf,
+    #[arg(required_unless_present = "probe")]
+    config: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -42,9 +55,16 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let path = args.config.display();
-    let text = std::fs::read_to_string(&args.config).with_context(|| format!("reading {path}"))?;
-    let listeners = Config::parse(&text)
+    if let Some(address) = args.probe {
+        timeout(PROBE_TIMEOUT, TcpStream::connect(address))
+            .await
+            .context("connection timed out")??;
+        return Ok(());
+    }
+    let config = args.config.context("no configuration file")?;
+    let path = config.display();
+    let text = std::fs::read_to_string(&config).with_context(|| format!("reading {path}"))?;
+    let pipeline = Config::parse(&text)
         .and_then(pipeline::build)
         .with_context(|| path.to_string())?;
     if args.check {
@@ -52,21 +72,40 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    info!(version = VERSION, "starting");
     let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = CancellationToken::new();
-    let mut sockets = Vec::new();
     // Bind everything first: starting with only some listeners is worse than
     // not starting.
-    for listener in listeners {
-        let socket = listener
-            .bind()
-            .await
-            .with_context(|| format!("listener {:?} on {}", listener.id, listener.address))?;
-        sockets.push((listener, socket));
+    let mut admin = Vec::new();
+    for listener in pipeline.admin {
+        let context = format!("listener {:?} on {}", listener.id, listener.address);
+        admin.push(listener.bind().await.context(context)?);
+    }
+    let mut starting = JoinSet::new();
+    for service in &pipeline.services {
+        starting.spawn(service.clone().start());
+    }
+    tokio::select! {
+        result = async {
+            while let Some(result) = starting.join_next().await {
+                result??;
+            }
+            anyhow::Ok(())
+        } => result?,
+        _ = terminate.recv() => return Ok(()),
+    }
+    let mut listeners = Vec::new();
+    for listener in pipeline.listeners {
+        let context = format!("listener {:?} on {}", listener.id, listener.address);
+        listeners.push(listener.bind().await.context(context)?);
     }
     let mut running = JoinSet::new();
-    for (listener, socket) in sockets {
-        running.spawn(listener.serve(socket, shutdown.clone()));
+    for listener in admin {
+        running.spawn(listener.serve(shutdown.clone()));
+    }
+    for listener in listeners {
+        running.spawn(listener.serve(shutdown.clone()));
     }
 
     tokio::select! {
@@ -77,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
     shutdown.cancel();
     if timeout(DRAIN_TIMEOUT, running.join_all()).await.is_err() {
         warn!("some queries didn't finish in time");
+    }
+    for service in &pipeline.services {
+        service.stop().await;
     }
     Ok(())
 }

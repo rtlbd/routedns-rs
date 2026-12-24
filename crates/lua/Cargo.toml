@@ -1,0 +1,27 @@
+[package]
+name = "rdns-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hickory-proto.workspace = true
+mlua.workspace = true
+rand.workspace = true
+rdns-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# hickory-proto needs it for linking, but doesn't ask for it.
+once_cell = { version = "1", features = ["std"] }
+tokio = { workspace = true, features = ["macros", "time"] }

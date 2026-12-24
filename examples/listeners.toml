@@ -1,0 +1,94 @@
+# Every kind of listener and client that isn't in tenants.toml. Clients connect
+# directly, so there are no tenants: only the PROXY protocol says who they are.
+#
+# The number of connections isn't limited. On the internet, put a firewall or a
+# proxy in front.
+
+[listeners.udp]
+address = "127.0.0.1:5300"
+protocol = "udp"
+resolver = "upstream"
+allowed-net = ["127.0.0.0/8", "::1/128"]
+
+[listeners.tcp]
+address = "127.0.0.1:5300"
+protocol = "tcp"
+resolver = "upstream"
+
+[listeners.dot]
+address = "127.0.0.1:8853"
+protocol = "dot"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+
+# The key has to be one for ECDSA with P-256, or for Ed25519.
+[listeners.dtls]
+address = "127.0.0.1:8854"
+protocol = "dtls"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+
+[listeners.doq]
+address = "127.0.0.1:8853"
+protocol = "doq"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+
+# HTTP/1.1 and HTTP/2. Only clients with a certificate from this CA can use it.
+[listeners.doh]
+address = "127.0.0.1:8443"
+protocol = "doh"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+mutual-tls = true
+ca = "/etc/routedns-rs/clients.crt"
+
+# HTTP/3
+[listeners.doh3]
+address = "127.0.0.1:8443"
+protocol = "doh"
+transport = "quic"
+resolver = "upstream"
+server-crt = "/etc/routedns-rs/server.crt"
+server-key = "/etc/routedns-rs/server.key"
+
+# Behind a reverse proxy, which says in X-Forwarded-For who the client is
+[listeners.doh-behind-proxy]
+address = "127.0.0.1:8080"
+protocol = "doh"
+no-tls = true
+frontend = { trusted-proxy = "127.0.0.0/8" }
+resolver = "upstream"
+
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["google-doh", "google-doh3", "google-udp", "own-dtls"]
+
+[resolvers.google-doh]
+address = "https://dns.google/dns-query{?dns}"
+protocol = "doh"
+doh = { method = "GET", idle-timeout = 30 }
+bootstrap-address = "8.8.8.8"
+
+[resolvers.google-doh3]
+address = "https://dns.google/dns-query"
+protocol = "doh"
+transport = "quic"
+bootstrap-address = "8.8.4.4"
+
+# Long answers are fetched again over TCP.
+[resolvers.google-udp]
+address = "8.8.8.8:53"
+protocol = "udp"
+edns0-udp-size = 1232
+
+# Another RouteDNS, since public servers don't offer DTLS
+[resolvers.own-dtls]
+address = "dns.example:853"
+protocol = "dtls"
+bootstrap-address = "192.0.2.53"

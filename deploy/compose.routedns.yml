@@ -1,0 +1,21 @@
+# Runs routedns-rs in place of RouteDNS in the stack of routedns-core. HAProxy
+# and the metrics exporter need no change. In the folder of routedns-core:
+#
+#   export ROUTEDNS_RS_DIR=/path/to/routedns-rs
+#   docker compose -f docker-compose.yml -f $ROUTEDNS_RS_DIR/deploy/compose.routedns.yml up -d routedns
+#
+# To go back to RouteDNS, run the same without the second file.
+services:
+  routedns:
+    image: ${ROUTEDNS_RS_IMAGE:-ghcr.io/rtlbd/routedns-rs:latest}
+    environment:
+      - RUST_LOG=${ROUTEDNS_RS_LOG:-info}
+    volumes:
+      - type: bind
+        source: ${ROUTEDNS_RS_DIR:?Set it to the folder of routedns-rs}/examples/tenants.toml
+        target: /etc/routedns-rs/config.toml
+        read_only: true
+    healthcheck:
+      # The image of RouteDNS has nc, this one doesn't.
+      test: ["CMD", "/routedns-rs", "--probe", "127.0.0.1:5301"]
+      start_period: 90s
