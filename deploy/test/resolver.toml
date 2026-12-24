@@ -7,11 +7,22 @@ admin = { protocol = "admin", address = "0.0.0.0:443", server-crt = "/certs/cert
 query-log = { type = "query-log", resolvers = ["tenant-rate-limit"], output-format = "json" }
 tenant-rate-limit = { type = "tenant-rate-limiter", resolvers = ["adblock"], requests = 5, window = 86400 }
 adblock = { type = "blocklist-v2", resolvers = ["bd-split"], blocklist = ["0.0.0.0 ads.example"], blocklist-format = "hosts" }
-bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-lb", blocklist = [".bd"] }
+bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"] }
 bd-split-inactive = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"] }
 nxdomain = { type = "static-responder", rcode = 3 }
-global-cache = { type = "cache", resolvers = ["global"] }
+global-cache = { type = "cache", resolvers = ["global-cache-valkey"] }
+bd-cache = { type = "cache", resolvers = ["bd-cache-valkey"] }
 bd-lb = { type = "fail-back", resolvers = ["bd1", "bd2"] }
+
+[groups.global-cache-valkey]
+type = "cache"
+resolvers = ["global"]
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-key-prefix = "global-", redis-sync-set = true }
+
+[groups.bd-cache-valkey]
+type = "cache"
+resolvers = ["bd-lb"]
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-key-prefix = "bd-", redis-db = 1, redis-sync-set = true }
 
 [resolvers]
 global = { protocol = "dot", address = "haproxy:854", server-name = "dns.test", ca = "/certs/ca.pem" }

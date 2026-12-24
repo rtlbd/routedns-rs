@@ -103,9 +103,23 @@ def haproxy_sees_both_listeners():
     return states == ["UP", "UP"]
 
 
-def test():
+def wait_until_ready():
+    # Docker picks new ports when a container starts.
+    global DOT, STATS, ADMIN
+    DOT, STATS, ADMIN = port("haproxy", 853), port("haproxy", 8404), port("routedns", 443)
     wait_until("container is healthy", lambda: inspect("routedns", "{{.State.Health.Status}}") == "healthy")
     wait_until("HAProxy health checks pass", haproxy_sees_both_listeners)
+
+
+def read_metrics():
+    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+    context.check_hostname = False
+    with urllib.request.urlopen(f"https://127.0.0.1:{ADMIN}/routedns/vars", context=context, timeout=5) as response:
+        return json.load(response)
+
+
+def test():
+    wait_until_ready()
 
     expect("global name over DoT upstream", ask("acme", "www.example.com"), (NOERROR, 1))
     expect("Bangladeshi name", ask("acme", "www.gov.bd"), (NOERROR, 2))
@@ -117,10 +131,7 @@ def test():
     compose("stop", "bd1")
     expect("fail over to the next server", ask("other", "other.gov.bd"), (NOERROR, 2))
 
-    context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
-    context.check_hostname = False
-    with urllib.request.urlopen(f"https://127.0.0.1:{ADMIN}/routedns/vars", context=context, timeout=5) as response:
-        metrics = json.load(response)
+    metrics = read_metrics()
     expect("metrics per tenant", metrics["routedns.tenant.queries"], {"acme": 3, "busy": 5, "other": 1})
     expect("fail-over metric", metrics["routedns.router.bd-lb.failure"], {"bd1": 1})
 
@@ -134,12 +145,27 @@ def test():
     # The test connects through the gateway of the network.
     expect("client address, not that of HAProxy", {e["client_ip"] for e in events}, {haproxy[1]})
 
+    compose("stop", "upstream")
+    compose("start", "routedns")
+    # It only looks up addresses when it starts.
+    compose("restart", "-t", "1", "haproxy")
+    wait_until_ready()
+    expect("Valkey keeps answers over a restart", ask("acme", "www.example.com"), (NOERROR, 1))
+    expect("Valkey hit metric", read_metrics()["routedns.cache.global-cache-valkey.hit"], 1)
+
+    compose("start", "upstream")
+    wait_until("upstream is healthy", lambda: inspect("upstream", "{{.State.Health.Status}}") == "healthy")
+    compose("pause", "valkey")
+    started = time.monotonic()
+    expect("answers while Valkey hangs", ask("other", "other.gov.bd"), (NOERROR, 2))
+    expect("without a long delay", time.monotonic() - started < 1, True)
+    compose("unpause", "valkey")
+
 
 os.environ["IMAGE"] = sys.argv[1]
 make_certificates()
 try:
     compose("up", "-d")
-    DOT, STATS, ADMIN = port("haproxy", 853), port("haproxy", 8404), port("routedns", 443)
     test()
     print("all passed")
 except BaseException as error:

@@ -1,8 +1,9 @@
 # The pipeline behind HAProxy for active and expired tenants. It follows
-# routedns/config.toml of routedns-core, with these differences until phase 2:
-#   - no Valkey cache behind the memory cache, and no prefetch
-#   - NextDNS over TLS instead of QUIC, so its metrics are named nextdns-dot
-# Other names are the same, since dashboards and alerts depend on them.
+# routedns/config.toml of routedns-core, and uses the same names, since
+# dashboards and alerts depend on them. The keys in Valkey have other prefixes:
+# RouteDNS stores answers in another format and couldn't share them.
+#
+# The environment has to contain VALKEY_PASSWORD.
 
 # Active tenants
 [listeners.local-tcp]
@@ -132,10 +133,22 @@ reset-after = 60
 
 [groups.nextdns-cache]
 type = "cache"
-resolvers = ["nextdns-privacy"]
+resolvers = ["nextdns-cache-valkey"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
 cache-negative-ttl = 300
 cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
 backend = { type = "memory", size = 250000 }
+
+# Behind the one in memory, for answers to survive a restart
+[groups.nextdns-cache-valkey]
+type = "cache"
+resolvers = ["nextdns-privacy"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-db = 0, redis-key-prefix = "rdns-rs-nextdns-", redis-sync-set = true }
 
 [groups.nextdns-privacy]
 type = "ecs-modifier"
@@ -146,13 +159,14 @@ ecs-prefix6 = 64
 
 [groups.nextdns-ttl]
 type = "ttl-modifier"
-resolvers = ["nextdns-dot"]
+resolvers = ["nextdns-doq"]
 ttl-min = 1800
 ttl-max = 14400
 
-[resolvers.nextdns-dot]
+[resolvers.nextdns-doq]
 address = "routedns-bf159b.dns.nextdns.io:853"
-protocol = "dot"
+protocol = "doq"
+enable-0rtt = true
 
 [resolvers.google-dot]
 address = "8.8.8.8:853"
@@ -164,10 +178,22 @@ server-name = "dns.google"
 
 [groups.bd-cache]
 type = "cache"
-resolvers = ["bd-ttl"]
+resolvers = ["bd-cache-valkey"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
 cache-negative-ttl = 300
 cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
 backend = { type = "memory", size = 1000 }
+
+# Behind the one in memory, for answers to survive a restart
+[groups.bd-cache-valkey]
+type = "cache"
+resolvers = ["bd-ttl"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 10
+cache-negative-ttl = 300
+cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
+backend = { type = "redis", redis-address = "valkey:6379", redis-password = "${VALKEY_PASSWORD}", redis-db = 1, redis-key-prefix = "rdns-rs-bd-", redis-sync-set = true }
 
 [groups.bd-ttl]
 type = "ttl-modifier"

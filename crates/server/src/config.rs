@@ -62,6 +62,9 @@ pub struct Upstream {
     pub ca: Option<PathBuf>,
     /// In seconds.
     pub query_timeout: Option<u64>,
+    /// Send queries along with the handshake, if possible. Only for QUIC.
+    #[serde(default, rename = "enable-0rtt")]
+    pub enable_0rtt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -69,6 +72,7 @@ pub struct Upstream {
 pub enum UpstreamProtocol {
     Tcp,
     Dot,
+    Doq,
 }
 
 /// The `resolvers` of a group that uses exactly one.
@@ -137,6 +141,12 @@ pub enum Group {
         /// By number of the response code.
         #[serde(default)]
         cache_rcode_max_ttl: BTreeMap<String, u32>,
+        /// Refresh answers that are used when they have fewer seconds left.
+        #[serde(default)]
+        cache_prefetch_trigger: u32,
+        /// But not those that lasted no longer than this to begin with.
+        #[serde(default)]
+        cache_prefetch_eligible: u32,
         #[serde(default)]
         backend: CacheBackend,
     },
@@ -208,12 +218,30 @@ pub enum ListFormat {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
 pub enum CacheBackend {
     Memory {
         /// Number of answers. Zero means no limit.
         #[serde(default)]
         size: u64,
+    },
+    /// A Valkey or Redis server.
+    Redis {
+        redis_address: String,
+        redis_username: Option<String>,
+        /// `${NAME}` stands for the environment variable of that name.
+        redis_password: Option<String>,
+        #[serde(default)]
+        redis_db: u32,
+        #[serde(default)]
+        redis_key_prefix: String,
+        #[serde(default)]
+        redis_sync_set: bool,
     },
 }
 
@@ -275,6 +303,8 @@ mod tests {
             ("reset-after", "reset-aftr"),
             ("allow-failure = true", "allow-failur = true"),
             ("size = ", "sise = "),
+            ("redis-db", "redis-bd"),
+            ("enable-0rtt", "enable-0-rtt"),
             ("{ type = \"MX\"", "{ typ = \"MX\""),
             ("\"static-responder\"", "\"no-such-type\""),
             ("protocol = \"dot\"", "protocol = \"carrier-pigeon\""),

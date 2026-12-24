@@ -1,7 +1,9 @@
-//! Clients for upstream servers: DNS over TCP and over TLS.
+//! Clients for upstream servers: DNS over TCP, over TLS and over QUIC.
 //!
 //! All queries to a server share one connection, which is opened when needed
 //! and closed after a while without responses.
+
+mod quic;
 
 use std::collections::HashMap;
 use std::io;
@@ -25,6 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
+
+pub use quic::{QuicClient, QuicOptions};
 
 /// A connection is closed when nothing was received for this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,10 +83,43 @@ pub struct StreamClient {
 
 struct Shared {
     options: Options,
+    stats: Stats,
+}
+
+struct Stats {
     queries: Counter,
     responses: CounterMap,
     errors: CounterMap,
     max_queue: Counter,
+}
+
+impl Stats {
+    fn new(id: &str, metrics: &Metrics) -> Self {
+        Self {
+            queries: metrics.counter(&format!("client.{id}.query")),
+            responses: metrics.map(&format!("client.{id}.response")),
+            errors: metrics.map(&format!("client.{id}.error")),
+            max_queue: metrics.counter(&format!("client.{id}.maxqueue")),
+        }
+    }
+
+    /// Checks that this is a response to `query`.
+    fn response(&self, wire: &[u8], query: &Message) -> Result<Message, String> {
+        let mut response = Message::from_vec(wire).map_err(|e| {
+            self.errors.inc("read");
+            format!("unreadable response: {e}")
+        })?;
+        if response.metadata.message_type != MessageType::Response
+            || (!response.queries.is_empty() && response.queries != query.queries)
+        {
+            self.errors.inc("unexpected_a");
+            return Err("response doesn't match the query".into());
+        }
+        response.metadata.id = query.metadata.id;
+        self.responses
+            .inc(rcode_name(response.metadata.response_code));
+        Ok(response)
+    }
 }
 
 struct Request {
@@ -98,10 +135,7 @@ impl StreamClient {
         let id = id.into();
         let shared = Shared {
             options,
-            queries: metrics.counter(&format!("client.{id}.query")),
-            responses: metrics.map(&format!("client.{id}.response")),
-            errors: metrics.map(&format!("client.{id}.error")),
-            max_queue: metrics.counter(&format!("client.{id}.maxqueue")),
+            stats: Stats::new(&id, metrics),
         };
         Self {
             id,
@@ -162,24 +196,11 @@ impl Resolver for StreamClient {
         let wire = match timeout(self.shared.options.timeout, self.exchange(wire)).await {
             Ok(result) => result.map_err(|e| fail(e.0))?,
             Err(_) => {
-                self.shared.errors.inc("querytimeout");
+                self.shared.stats.errors.inc("querytimeout");
                 return Err(fail("query timed out".into()));
             }
         };
-        let mut response = Message::from_vec(&wire).map_err(|e| {
-            self.shared.errors.inc("read");
-            fail(format!("unreadable response: {e}"))
-        })?;
-        if response.metadata.message_type != MessageType::Response
-            || (!response.queries.is_empty() && response.queries != query.queries)
-        {
-            self.shared.errors.inc("unexpected_a");
-            return Err(fail("response doesn't match the query".into()));
-        }
-        response.metadata.id = query.metadata.id;
-        self.shared
-            .responses
-            .inc(rcode_name(response.metadata.response_code));
+        let response = self.shared.stats.response(&wire, query).map_err(fail)?;
         Ok(Answer::Upstream(UpstreamAnswer::new(response)))
     }
 }
@@ -209,7 +230,7 @@ impl Shared {
         let stream = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok(stream) => stream,
             Err(error) => {
-                self.errors.inc("open");
+                self.stats.errors.inc("open");
                 warn!(host, %error, "can't connect to upstream server");
                 requests.close();
                 while let Some(request) = requests.recv().await {
@@ -225,7 +246,7 @@ impl Shared {
         if let Err(error) = result
             && !pending.replies.is_empty()
         {
-            self.errors.inc("server_term");
+            self.stats.errors.inc("server_term");
             debug!(host, %error, "upstream connection failed");
         }
     }
@@ -256,8 +277,8 @@ impl Shared {
                     output.put_u16(wire.len() as u16);
                     output.put_slice(&wire);
                     unsent = true;
-                    self.queries.inc();
-                    self.max_queue.raise_to(pending.replies.len() as i64);
+                    self.stats.queries.inc();
+                    self.stats.max_queue.raise_to(pending.replies.len() as i64);
                 }
                 result = send(&mut write, &mut output), if unsent => {
                     result?;
@@ -283,7 +304,7 @@ impl Shared {
                                 // Fails if the query timed out in the meantime.
                                 let _ = reply.send(Ok(wire.to_vec()));
                             }
-                            None => self.errors.inc("unexpected_a"),
+                            None => self.stats.errors.inc("unexpected_a"),
                         }
                     }
                 }

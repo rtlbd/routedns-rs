@@ -11,11 +11,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+redis.workspace = true
 async-trait.workspace = true
 hickory-proto.workspace = true
 moka.workspace = true
 rdns-core.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

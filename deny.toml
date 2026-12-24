@@ -2,8 +2,9 @@
 [graph]
 targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 
+# BSL-1.0 is the Boost licence, not the Business Source one.
 [licenses]
-allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "allow"
 
 [licenses.private]

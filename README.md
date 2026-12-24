@@ -7,16 +7,15 @@ Proprietary: see [LICENSE](LICENSE).
 
 ## Status
 
-Phase 1. It resolves names and has everything that the production pipeline
-needs except what phase 2 lists. The image is tested behind HAProxy, but
-it hasn't run with the real upstream servers yet. Try it on staging first.
+Phase 2. It has everything that the production pipeline needs. The image is
+tested behind HAProxy and with Valkey, but it hasn't run with the real upstream servers yet. Try it on staging first.
 
 | Phase | Content | State |
 |---|---|---|
 | 0 | TCP listener, PROXY protocol, tenant TLV, `--check`, A/B tool | done |
 | 1 | Rate limits, adblock and BD lists, MX/TXT routing, memory cache, BD fail-back, DoT upstreams, TTL limits, ECS, query log, metrics, expired tenants | done |
-| 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | next |
-| 3 | Other listeners and clients: UDP, DoT, DoH, DoQ | |
+| 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | done |
+| 3 | Other listeners and clients: UDP, DoT, DoH, DoQ | next |
 | 4 | Other groups and modifiers | |
 | 5 | Other blocklist formats | |
 | 6 | ODoH, DTLS, Lua | |
@@ -28,8 +27,8 @@ cargo run --bin routedns-rs -- --check examples/static.toml   # validate only
 cargo run --bin routedns-rs -- examples/static.toml           # refuses everything
 ```
 
-[examples/tenants.toml](examples/tenants.toml) is the production pipeline as far
-as it is supported. `RUST_LOG=debug` shows why connections are closed.
+[examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
+needs the environment variable `VALKEY_PASSWORD`. `RUST_LOG=debug` shows why connections are closed.
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
@@ -52,7 +51,8 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   `routedns/config.toml`, by hand or through routedns-api, have no effect, and
   the API reports that a reload timed out.
 - A changed configuration needs a restart of the container.
-- The cache is empty after a restart, until there is a Valkey cache.
+- It uses the same Valkey server with its own keys, so the cache starts empty.
+  While both sets of keys exist they share the memory limit of the server.
 
 ## Compared with RouteDNS
 
@@ -65,6 +65,12 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   again on a new one instead of waiting for the timeout.
 - The cache ignores the case of names, and keeps answers with and without
   "checking disabled" apart.
+- Equal queries that miss the cache at the same time share one upstream query.
+  An answer is also cached when its client has left.
+- After a failure of Valkey, the cache does without it for a second at a time.
+  In RouteDNS every query waits for the timeout.
+- `${NAME}` as `redis-password` is read from the environment. It isn't replaced
+  anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty
@@ -84,8 +90,8 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 | `crates/proxy-protocol` | PROXY v1/v2 parser and encoder, no I/O |
 | `crates/core` | `Resolver` trait, client info, answers, simple resolvers |
 | `crates/groups` | Rate limits, lists, router, fail-back, TTL and ECS modifiers, query log |
-| `crates/cache` | Memory cache |
-| `crates/upstream` | Clients for DNS over TCP and TLS |
+| `crates/cache` | Memory and Valkey cache, shared queries, prefetch |
+| `crates/upstream` | Clients for DNS over TCP, TLS and QUIC |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `deploy` | Compose file for routedns-core, image test |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |

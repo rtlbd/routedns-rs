@@ -19,8 +19,14 @@ services:
       routedns: { condition: service_healthy }
       upstream: { condition: service_healthy }
 
+  valkey:
+    image: valkey/valkey:8-alpine3.23
+    command: [valkey-server, --requirepass, "pass$$word"]
+
   routedns:
     <<: *resolver
+    environment:
+      VALKEY_PASSWORD: "pass$$word"
     volumes:
       - ./resolver.toml:/etc/routedns-rs/config.toml:ro
       - ./generated:/certs:ro

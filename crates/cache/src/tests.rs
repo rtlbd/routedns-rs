@@ -14,6 +14,7 @@ type Respond = dyn Fn(&Message) -> Answer + Send + Sync;
 struct Upstream {
     queries: Mutex<usize>,
     respond: Box<Respond>,
+    delay: Duration,
 }
 
 #[async_trait]
@@ -24,6 +25,7 @@ impl Resolver for Upstream {
 
     async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
         *self.queries.lock().unwrap() += 1;
+        tokio::time::sleep(self.delay).await;
         Ok((self.respond)(query))
     }
 }
@@ -35,18 +37,28 @@ struct Setup {
 }
 
 fn setup(respond: impl Fn(&Message) -> Answer + Send + Sync + 'static) -> Setup {
+    slow_setup(Duration::ZERO, respond)
+}
+
+fn slow_setup(
+    delay: Duration,
+    respond: impl Fn(&Message) -> Answer + Send + Sync + 'static,
+) -> Setup {
     let upstream = Arc::new(Upstream {
         queries: Mutex::default(),
         respond: Box::new(respond),
+        delay,
     });
     let metrics = Metrics::default();
     let options = Options {
-        capacity: Some(100),
+        backend: Backend::Memory(Some(100)),
         negative_ttl: 300,
         rcode_max_ttl: [(ResponseCode::ServFail, 60), (ResponseCode::NXDomain, 300)].into(),
+        prefetch_trigger: 10,
+        prefetch_eligible: 10,
     };
     Setup {
-        cache: Cache::new("c", upstream.clone(), options, &metrics),
+        cache: Cache::new("c", upstream.clone(), options, &metrics).unwrap(),
         upstream,
         metrics,
     }
@@ -186,6 +198,112 @@ async fn respects_the_capacity() {
     for i in 0..1000 {
         s.ask(&query(&format!("n{i}."))).await;
     }
-    s.cache.entries.run_pending_tasks();
-    assert!(s.cache.entries.entry_count() <= 100);
+    let Store::Memory(entries) = &s.cache.inner.store else {
+        panic!("not in memory");
+    };
+    entries.run_pending_tasks();
+    assert!(entries.entry_count() <= 100);
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+#[tokio::test(start_paused = true)]
+async fn equal_queries_share_an_answer() {
+    let s = slow_setup(SECOND, |q| answer(q, ResponseCode::NoError, &[600]));
+    let mut other = query("A.example.");
+    other.metadata.id = 9;
+    let (first, second, different) = (query("a.example."), other, query("b.example."));
+    let (_, message, _) = tokio::join!(s.ask(&first), s.ask(&second), s.ask(&different));
+    assert_eq!(message.metadata.id, 9);
+    assert_eq!(message.queries, second.queries);
+    assert_eq!(message.answers.len(), 1);
+    assert_eq!(s.upstream_queries(), 2);
+    assert!(s.cache.inner.in_flight.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_answers_are_not_shared() {
+    let s = slow_setup(SECOND, |q| {
+        Answer::Policy(policy_reply(q, ResponseCode::Refused))
+    });
+    let query = query("a.");
+    tokio::join!(s.ask(&query), s.ask(&query), s.ask(&query));
+    assert_eq!(s.upstream_queries(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_kept_when_the_client_leaves() {
+    let s = slow_setup(SECOND, |q| answer(q, ResponseCode::NoError, &[600]));
+    let query = query("a.");
+    let asked = tokio::time::timeout(SECOND / 2, s.ask(&query)).await;
+    assert!(asked.is_err());
+    tokio::time::sleep(SECOND).await;
+    s.ask(&query).await;
+    assert_eq!(s.upstream_queries(), 1);
+    assert_eq!(s.metrics.counter("cache.c.hit").get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_does_not_block_the_name() {
+    let s = setup(|_| panic!("on purpose"));
+    let client = ClientInfo {
+        source_ip: "192.0.2.1".parse().unwrap(),
+        tenant: None,
+        listener: "test".into(),
+    };
+    for _ in 0..2 {
+        assert!(s.cache.resolve(&query("a."), &client).await.is_err());
+    }
+    assert_eq!(s.upstream_queries(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refreshes_popular_answers_before_they_expire() {
+    let s = slow_setup(SECOND, |q| answer(q, ResponseCode::NoError, &[100]));
+    let query = query("a.");
+    s.ask(&query).await;
+    advance(SECOND * 89).await;
+    s.ask(&query).await;
+    assert_eq!(s.upstream_queries(), 1);
+    advance(SECOND * 2).await;
+    // Both get the old answer at once, and only one query is sent.
+    for _ in 0..2 {
+        assert_eq!(s.ask(&query).await.answers[0].ttl, 9);
+    }
+    tokio::time::sleep(SECOND * 2).await;
+    assert_eq!(s.upstream_queries(), 2);
+    assert_eq!(s.metrics.counter("cache.c.prefetch").get(), 1);
+    assert_eq!(s.ask(&query).await.answers[0].ttl, 99);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_keeps_the_old_answer() {
+    let asked = Mutex::new(0);
+    let s = setup(move |q| {
+        let mut asked = asked.lock().unwrap();
+        *asked += 1;
+        match *asked {
+            1 => answer(q, ResponseCode::NoError, &[100]),
+            _ => answer(q, ResponseCode::ServFail, &[]),
+        }
+    });
+    let query = query("a.");
+    s.ask(&query).await;
+    advance(SECOND * 95).await;
+    s.ask(&query).await;
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(s.upstream_queries(), 2);
+    let message = s.ask(&query).await;
+    assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_answers_are_not_refreshed() {
+    let s = setup(|q| answer(q, ResponseCode::NoError, &[10]));
+    let query = query("a.");
+    s.ask(&query).await;
+    advance(SECOND * 5).await;
+    s.ask(&query).await;
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(s.upstream_queries(), 1);
 }

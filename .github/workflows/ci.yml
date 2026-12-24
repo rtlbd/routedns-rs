@@ -20,6 +20,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run --locked --bin routedns-rs -- --check examples/static.toml
       - run: cargo run --locked --bin routedns-rs -- --check examples/tenants.toml
+        env:
+          VALKEY_PASSWORD: unused
 
   dependencies:
     runs-on: ubuntu-latest

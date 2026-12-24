@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use hickory_proto::op::ResponseCode;
-use rdns_cache::Cache;
+use rdns_cache::{Backend, Cache, ValkeyOptions};
 use rdns_core::metrics::Metrics;
 use rdns_core::{Resolver, StaticResponder};
 use rdns_groups::rules::Format;
@@ -15,7 +15,7 @@ use rdns_groups::{
     Blocklist, EcsModifier, EcsOperation, FailBack, IpRateLimiter, Limit, Location, LogWriter,
     QueryLog, Route, Router, Source, TenantRateLimiter, TtlModifier,
 };
-use rdns_upstream::{StreamClient, Tls};
+use rdns_upstream::{QuicClient, QuicOptions, StreamClient, Tls};
 use rustls::pki_types::ServerName;
 
 use crate::admin::AdminListener;
@@ -181,32 +181,44 @@ impl Builder {
     fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
         let default_port = match upstream.protocol {
             UpstreamProtocol::Tcp => 53,
-            UpstreamProtocol::Dot => 853,
+            UpstreamProtocol::Dot | UpstreamProtocol::Doq => 853,
         };
         let (host, port) = split_address(&upstream.address, default_port)?;
-        let tls = match upstream.protocol {
-            UpstreamProtocol::Tcp => {
-                ensure!(
-                    upstream.server_name.is_none() && upstream.ca.is_none(),
-                    "server-name and ca have no effect with protocol \"tcp\""
-                );
-                None
-            }
-            UpstreamProtocol::Dot => {
-                let name = upstream.server_name.unwrap_or_else(|| host.clone());
-                let server_name = ServerName::try_from(name.clone())
-                    .with_context(|| format!("invalid server name {name:?}"))?;
-                let config = self.tls(upstream.ca.as_deref())?;
-                Some(Tls {
-                    server_name,
-                    config,
-                })
-            }
-        };
         let timeout = match upstream.query_timeout {
             Some(0) => bail!("query-timeout must not be 0"),
             Some(seconds) => Duration::from_secs(seconds),
             None => DEFAULT_QUERY_TIMEOUT,
+        };
+        ensure!(
+            !upstream.enable_0rtt || upstream.protocol == UpstreamProtocol::Doq,
+            "enable-0rtt only has an effect with protocol \"doq\""
+        );
+        let tls = if upstream.protocol == UpstreamProtocol::Tcp {
+            ensure!(
+                upstream.server_name.is_none() && upstream.ca.is_none(),
+                "server-name and ca have no effect with protocol \"tcp\""
+            );
+            None
+        } else {
+            let name = upstream.server_name.unwrap_or_else(|| host.clone());
+            let server_name = ServerName::try_from(name.clone())
+                .with_context(|| format!("invalid server name {name:?}"))?;
+            let config = self.tls(upstream.ca.as_deref())?;
+            if upstream.protocol == UpstreamProtocol::Doq {
+                let options = QuicOptions {
+                    host,
+                    port,
+                    timeout,
+                    server_name: name,
+                    tls: config,
+                    early_data: upstream.enable_0rtt,
+                };
+                return Ok(Arc::new(QuicClient::new(id, options, &self.metrics)?));
+            }
+            Some(Tls {
+                server_name,
+                config,
+            })
         };
         let options = rdns_upstream::Options {
             host,
@@ -331,7 +343,9 @@ impl Builder {
                 resolvers,
                 cache_negative_ttl,
                 cache_rcode_max_ttl,
-                backend: CacheBackend::Memory { size },
+                cache_prefetch_trigger,
+                cache_prefetch_eligible,
+                backend,
             } => {
                 let mut rcode_max_ttl = HashMap::new();
                 for (code, ttl) in cache_rcode_max_ttl {
@@ -341,12 +355,14 @@ impl Builder {
                     rcode_max_ttl.insert(response_code(number)?, ttl);
                 }
                 let options = rdns_cache::Options {
-                    capacity: (size > 0).then_some(size),
+                    backend: cache_backend(backend)?,
                     negative_ttl: cache_negative_ttl,
                     rcode_max_ttl,
+                    prefetch_trigger: cache_prefetch_trigger,
+                    prefetch_eligible: cache_prefetch_eligible,
                 };
                 let next = self.resolver(&resolvers.0)?;
-                Arc::new(Cache::new(id, next, options, &self.metrics))
+                Arc::new(Cache::new(id, next, options, &self.metrics)?)
             }
             Group::TtlModifier {
                 resolvers,
@@ -422,6 +438,46 @@ impl Builder {
     }
 }
 
+fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
+    Ok(match backend {
+        CacheBackend::Memory { size } => Backend::Memory((size > 0).then_some(size)),
+        CacheBackend::Redis {
+            redis_address,
+            redis_username,
+            redis_password,
+            redis_db,
+            redis_key_prefix,
+            redis_sync_set,
+        } => {
+            let (host, port) = split_address(&redis_address, 6379)?;
+            let password =
+                redis_password.map(|text| from_environment(text, |n| std::env::var(n).ok()));
+            Backend::Valkey(ValkeyOptions {
+                host,
+                port,
+                username: redis_username,
+                password: password.transpose().context("redis-password")?,
+                database: redis_db.into(),
+                key_prefix: redis_key_prefix,
+                sync_set: redis_sync_set,
+            })
+        }
+    })
+}
+
+/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
+/// secrets don't have to be in the configuration.
+fn from_environment(
+    text: String,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    let Some(name) = name else { return Ok(text) };
+    variable(name)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("environment variable {name} is not set"))
+}
+
 fn response_code(number: u8) -> anyhow::Result<ResponseCode> {
     // Higher codes only exist in EDNS, which isn't used here.
     ensure!(number <= 15, "rcode {number} is not between 0 and 15");
@@ -488,7 +544,8 @@ mod tests {
     #[test]
     fn example_is_valid() {
         let text = include_str!("../../../examples/tenants.toml");
-        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        let text = text.replace("${VALKEY_PASSWORD}", "secret");
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
         assert_eq!(pipeline.tcp.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
         assert_eq!(pipeline.blocklists.len(), 3);
@@ -533,6 +590,23 @@ mod tests {
         }
         let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";
         assert!(error(&format!("{LISTENER}\n{twice}")).contains("more than once"));
+    }
+
+    #[test]
+    fn password_from_the_environment() {
+        let read = |text: &str| {
+            from_environment(text.into(), |name| match name {
+                "SET" => Some("se$cret".into()),
+                "EMPTY" => Some(String::new()),
+                _ => None,
+            })
+        };
+        assert_eq!(read("${SET}").unwrap(), "se$cret");
+        assert_eq!(read("a${SET}").unwrap(), "a${SET}");
+        for missing in ["${EMPTY}", "${UNSET}"] {
+            let error = read(missing).unwrap_err().to_string();
+            assert!(error.contains("is not set"), "{error}");
+        }
     }
 
     #[test]
