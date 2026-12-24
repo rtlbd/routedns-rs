@@ -42,6 +42,7 @@ Complete configurations to start from:
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
+| [sni-proxy](examples/sni-proxy.toml) | Traffic for some names goes through other proxies, next to DoT, DoH and DoQ |
 
 One for each protocol, which takes queries with it and also asks the upstream
 server with it. To offer several, put their listeners into one file.
@@ -167,6 +168,37 @@ X-Internal-Token: <token>
 This also closes the connections of the tenant. The API only knows one address
 for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
 
+## SNI proxy
+
+A listener with `protocol = "sni-proxy"` forwards TLS connections to other
+servers, which depend on the server name that the client asks for. It isn't in
+RouteDNS. Nothing is decrypted, so it needs no certificate, and clients see that
+of the real site. DNS can only tell clients an address, not a port or a proxy,
+so let the names point to this server. See
+[examples/sni-proxy.toml](examples/sni-proxy.toml).
+
+The first of the `routes` that matches is used:
+
+- `names`: `a.example` is only this name, `.a.example` also all below it, and
+  `*.a.example` only those below it. A route without `names` is for all others,
+  also for clients that don't send a name. Without one, they are turned away.
+- `servers`: `ip:port` gets the connection as it is, such as another SNI proxy.
+  `http://ip:port` is an HTTP proxy, which is asked with `CONNECT <name>:443`,
+  and can have a login: `http://user:password@ip:port`. Only for given `names`,
+  or anyone could use it for any site.
+- `balance`: `fail-back` uses the first server that works, `round-robin` all in
+  turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
+  refuses the login, is only used for lack of others for 30 seconds.
+- `proxy-protocol = true` tells the servers the address of the client. This lets
+  a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
+  could claim any address.
+
+`[bans]`, `[connection-limits]` and `allowed-net` work as for DNS, but bans don't
+close open connections. Those are closed after 5 minutes without data. HTTP/3
+isn't forwarded, browsers use HTTP/2 instead. The metrics are
+`routedns.listener.<id>.session`, `.forward` and `.failure` for each server, and
+`.error`.
+
 ## Docker
 
 ```sh
@@ -233,8 +265,9 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   An answer is also cached when its client has left.
 - After a failure of Valkey, the cache does without it for a second at a time.
   In RouteDNS every query waits for the timeout.
-- `${NAME}` as `redis-password` is read from the environment. It isn't replaced
-  anywhere else.
+- `${NAME}` is read from the environment where a value can be secret:
+  `redis-password`, `reset-token`, `key-seed` and the `servers` of an SNI proxy.
+  It has to be the whole value, and isn't replaced anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty

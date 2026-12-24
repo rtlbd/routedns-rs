@@ -6,6 +6,7 @@ the server that was asked, and the client networks are parts of 127.0.0.0/8.
 """
 
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -240,6 +241,48 @@ def nextdns(lab, check):
     check("has another way", lambda: [it.ask("b.test"), it.ask("c.test")][1], "nextdns-doh")
 
 
+def sni_proxy(lab, check):
+    """DNS over HTTPS comes through the proxy, next to the other names."""
+    config = tomllib.loads((ROOT / "examples/sni-proxy.toml").read_text())
+    upstream = Upstream(["cloudflare"])
+    config["resolvers"]["cloudflare"] = {"protocol": "udp", "address": f"127.0.0.1:{upstream.ports['cloudflare']}"}
+    site = socket.create_server(("127.0.0.1", 0))
+    listeners = config["listeners"]
+    for number, listener in enumerate(listeners.values()):
+        listener["address"] = f"127.0.0.1:{5480 + number}"
+        if "server-crt" in listener:
+            listener |= {"server-crt": f"{lab.path}/cert.pem", "server-key": f"{lab.path}/key.pem"}
+    bank, _, doh = listeners["https"]["routes"]
+    bank["servers"] = [f"127.0.0.1:{site.getsockname()[1]}"]
+    doh["servers"] = [listeners["doh"]["address"]]
+    lab.resolver("sni-proxy", dump(config))
+    client = Example.__new__(Example)
+    client.port, client.upstream = 5485, upstream
+    lab.resolver(
+        "client-sni-proxy",
+        f'[listeners.l]\nprotocol = "udp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+        f'[listeners.ready]\nprotocol = "tcp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+        f'[resolvers.r]\nprotocol = "doh"\naddress = "https://localhost:5480/dns-query"\n'
+        f'ca = "{lab.ca}"\nbootstrap-address = "127.0.0.1"\n',
+    )
+    lab.wait_for(5480, client.port)
+    check("others have their own address", lambda: client.ask("a.test"), "cloudflare")
+    for name in ("bank.example", "www.bank.example", "WWW.shop.example"):
+        check(f"{name} is this server", lambda: client.ask(name), "198.51.100.1")
+    check("not similar names", lambda: client.ask("mybank.example"), "cloudflare")
+    check("has no IPv6 address", lambda: ask_tcp(client.port, "bank.example", kind=28), (NOERROR, 0))
+    hello = ssl.MemoryBIO()
+    tls = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), hello, server_hostname="www.bank.example")
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        hello = hello.read()
+    with socket.create_connection(("127.0.0.1", 5480)) as connection:
+        connection.send(hello)
+        site.settimeout(5)
+        check("forwards connections as they are", lambda: site.accept()[0].recv(len(hello), socket.MSG_WAITALL), hello)
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -293,7 +336,7 @@ def main():
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, protocols):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

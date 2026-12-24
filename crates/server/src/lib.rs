@@ -10,6 +10,7 @@ pub mod odoh;
 pub mod pipeline;
 mod quic;
 mod reload;
+pub mod sni_proxy;
 pub mod tcp;
 pub mod tenants;
 pub mod tls;

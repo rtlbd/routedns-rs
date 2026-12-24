@@ -104,12 +104,20 @@ async fn main() -> anyhow::Result<()> {
         let context = format!("listener {:?} on {}", listener.id, listener.address);
         listeners.push(listener.bind().await.context(context)?);
     }
+    let mut proxies = Vec::new();
+    for proxy in pipeline.proxies {
+        let context = format!("listener {:?} on {}", proxy.id, proxy.address);
+        proxies.push(proxy.bind().await.context(context)?);
+    }
     let mut running = JoinSet::new();
     for listener in admin {
         running.spawn(listener.serve(shutdown.clone()));
     }
     for listener in listeners {
         running.spawn(listener.serve(shutdown.clone()));
+    }
+    for proxy in proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
     }
 
     tokio::select! {

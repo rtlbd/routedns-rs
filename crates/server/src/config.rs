@@ -242,6 +242,15 @@ pub enum Listener {
         /// The only targets that the proxy forwards to.
         odoh_targets: Option<Vec<String>>,
     },
+    /// Forwards TLS connections by server name, without decrypting them.
+    SniProxy {
+        address: ListenAddress,
+        /// Clients that may connect. Empty means everyone.
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        /// The first one that matches is used.
+        routes: Vec<SniRoute>,
+    },
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
@@ -250,6 +259,30 @@ pub enum Listener {
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SniRoute {
+    /// As in lists of domains: `.example.com` is the domain and everything
+    /// below it. Without any, the route is for all names.
+    pub names: Option<Vec<String>>,
+    /// `ip:port`, or `http://user:password@ip:port` for an HTTP proxy.
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub balance: Balance,
+    /// Tell the servers the address of the client with the PROXY protocol.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Balance {
+    /// The first server that works.
+    #[default]
+    FailBack,
+    RoundRobin,
 }
 
 /// Such as `192.0.2.1:53`, `[2001:db8::1]:53`, or `:53` for every address of
