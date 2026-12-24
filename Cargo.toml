@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["fuzz", "third-party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -63,6 +64,10 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webrtc-util = { version = "0.17.4", default-features = false, features = ["conn"] }
+
+# See third-party/README.md.
+[patch.crates-io]
+dtls = { path = "third-party/dtls" }
 
 [profile.release]
 lto = "thin"

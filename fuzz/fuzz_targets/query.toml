@@ -1,0 +1,69 @@
+[listeners.fuzz]
+address = "127.0.0.1:0"
+protocol = "udp"
+resolver = "script"
+
+[groups.script]
+type = "lua"
+resolvers = ["cache"]
+lua-concurrency = 1
+lua-script = '''
+function Resolve(msg, ci)
+    -- Reads and writes every part.
+    msg.questions = msg.questions
+    msg.answer = msg.answer
+    msg.ns = msg.ns
+    msg.extra = msg.extra
+    return Resolvers[1]:resolve(msg, ci)
+end
+'''
+
+[groups.cache]
+type = "cache"
+resolvers = ["ecs"]
+backend = { type = "memory", size = 100 }
+cache-harden-below-nxdomain = true
+
+[groups.ecs]
+type = "ecs-modifier"
+resolvers = ["replace"]
+ecs-op = "add"
+ecs-prefix4 = 24
+ecs-prefix6 = 56
+
+[groups.replace]
+type = "replace"
+resolvers = ["blocked"]
+replace = [{ from = '^(.*)\.a\.$', to = '$1.b.' }]
+
+[groups.blocked]
+type = "blocklist-v2"
+resolvers = ["hosts"]
+blocklist-format = "adblock"
+blocklist = ["||ads.example^", "/^track[0-9]+\\./", "@@||good.ads.example^"]
+
+[groups.hosts]
+type = "blocklist-v2"
+resolvers = ["router"]
+blocklist-format = "hosts"
+blocklist = ["192.0.2.1 host.example", "::1 host.example", "0.0.0.0 bad.example"]
+
+[routers.router]
+routes = [
+  { types = ["MX", "TXT"], resolver = "refused" },
+  { name = '\.example\.$', resolver = "template" },
+  { resolver = "fixed" },
+]
+
+[groups.refused]
+type = "static-responder"
+rcode = 5
+
+[groups.template]
+type = "static-template"
+answer = ["{{ .Question }} 60 IN A 192.0.2.7"]
+edns0-ede = { code = 15, text = "{{ .Question }} is blocked" }
+
+[groups.fixed]
+type = "static-responder"
+answer = ["IN A 192.0.2.8", "IN AAAA 2001:db8::8"]

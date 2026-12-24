@@ -12,7 +12,7 @@ use bytes::{Buf, Bytes};
 use hickory_proto::op::Message;
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Request, Url};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -121,8 +121,11 @@ impl Server {
 
     pub(crate) fn post(&self, body: Vec<u8>, media_type: HeaderValue) -> Request {
         let mut request = Request::new(Method::POST, self.url.clone());
+        let len = body.len();
         *request.body_mut() = Some(body.into());
         let headers = request.headers_mut();
+        // Nothing else adds it for HTTP/3.
+        headers.insert(CONTENT_LENGTH, len.into());
         headers.insert(CONTENT_TYPE, media_type.clone());
         headers.insert(ACCEPT, media_type);
         request
@@ -332,6 +335,7 @@ mod tests {
             let request = post.request(vec![1, 2]);
             assert_eq!(request.url().as_str(), "https://dns.test/q");
             assert_eq!(request.headers()[CONTENT_TYPE], "application/dns-message");
+            assert_eq!(request.headers()[CONTENT_LENGTH], "2");
         }
     }
 

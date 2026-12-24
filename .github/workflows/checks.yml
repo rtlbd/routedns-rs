@@ -1,0 +1,57 @@
+# Slower checks, once for each pull request instead of each push to a branch.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Clients and servers of others, and a network that loses packets.
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the other programs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends knot-dnsutils
+          go install github.com/AdguardTeam/dnsproxy@v0.87.1
+          go install github.com/folbricht/routedns/cmd/routedns@v1.1.12
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: cargo build --locked --package routedns-rs
+      - run: python3 tests/interop.py
+      - run: sudo python3 tests/network.py
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FUZZ_TOOLCHAIN: nightly-2026-12-23
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - run: cargo install --locked cargo-fuzz@0.13.2
+      - run: tests/fuzz.sh 60
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup component add llvm-tools
+      - run: cargo install --locked cargo-llvm-cov@0.9.4
+      - run: cargo llvm-cov --workspace --locked --no-report
+      - name: Show which code the tests reach
+        run: |
+          cargo llvm-cov report --summary-only --ignore-filename-regex 'third-party|/tests?\.rs|/testing\.rs' > coverage.txt
+          { echo '## Coverage'; echo '```'; cat coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat coverage.txt

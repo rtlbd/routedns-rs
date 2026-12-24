@@ -335,6 +335,24 @@ the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `deploy` | Compose file for routedns-core, image test |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
+| `tests` | Tests with other programs, a bad network, load and public servers |
+| `fuzz` | Random data for the parsers |
+| `third-party` | Changed copies of other projects |
+
+## Tests
+
+| Test | When | What |
+|---|---|---|
+| `cargo test --workspace` | every push | Our client and server with every protocol, and each part on its own |
+| `deploy/test/run.py IMAGE` | every push | The image behind HAProxy and with Valkey, on x86-64 and ARM64 |
+| `tests/interop.py` | pull requests | kdig, curl, dnsproxy and RouteDNS with our server, and our client with theirs |
+| `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
+| `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |
+| `tests/load.py` | every night | Speed compared with RouteDNS, lost queries, memory. Needs a release build: `ROUTEDNS_RS=target/release/routedns-rs` |
+| `tests/upstreams.py` | every night | Google, Cloudflare, Quad9 and AdGuard with every protocol except DTLS |
+
+The nightly run also looks for new vulnerabilities in the crates. Coverage is in
+the summary of the "Checks" workflow. The scripts say which programs they need.
 
 ## A/B comparison
 

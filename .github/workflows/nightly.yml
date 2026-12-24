@@ -1,0 +1,57 @@
+# What takes long, or can fail without a change here. GitHub sends an email
+# when a scheduled run fails.
+name: Nightly
+
+on:
+  schedule:
+    - cron: '23 21 * * *' # 3:23 in Bangladesh
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - tests/load.py
+      - tests/upstreams.py
+
+permissions:
+  contents: read
+
+jobs:
+  # New vulnerabilities in the crates that are used
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
+  load-and-upstreams:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ROUTEDNS_RS: target/release/routedns-rs
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the other programs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends dnsperf nghttp2-client
+          go install github.com/folbricht/routedns/cmd/routedns@v1.1.12
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: cargo build --release --locked --package routedns-rs
+      - run: python3 tests/load.py --seconds 5 --rounds 6
+      - run: python3 tests/upstreams.py
+        if: ${{ !cancelled() }}
+
+  fuzz:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      FUZZ_TOOLCHAIN: nightly-2026-12-23
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - run: cargo install --locked cargo-fuzz@0.13.2
+      - run: tests/fuzz.sh 600

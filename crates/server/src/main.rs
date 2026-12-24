@@ -43,15 +43,19 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut filter = EnvFilter::builder()
+        .with_default_directive(tracing::Level::INFO.into())
+        .from_env()
+        .context("invalid RUST_LOG")?;
+    // The DTLS library warns about what clients send, so anyone could fill the
+    // log. Our own messages say why a connection was closed.
+    if !std::env::var("RUST_LOG").is_ok_and(|filter| filter.contains("dtls=")) {
+        filter = filter.add_directive("dtls=off".parse()?);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(
-            EnvFilter::builder()
-                .with_default_directive(tracing::Level::INFO.into())
-                .from_env()
-                .context("invalid RUST_LOG")?,
-        )
+        .with_env_filter(filter)
         .init();
 
     let args = Args::parse();

@@ -1,2 +1,6 @@
 /target
 /deploy/test/generated
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+__pycache__
