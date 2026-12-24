@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use hickory_proto::op::{Message, ResponseCode};
 use ipnet::IpNet;
-use rdns_core::{ClientInfo, Resolver, TenantId, reply};
+use rdns_core::metrics::{Counter, CounterMap, Metrics};
+use rdns_core::{ClientInfo, Resolver, TenantId, rcode_name, reply, strip_padding};
 use rdns_proxy_protocol as proxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -50,6 +51,25 @@ impl Default for Limits {
 }
 
 #[derive(Clone)]
+pub struct ListenerMetrics {
+    queries: Counter,
+    responses: CounterMap,
+    dropped: Counter,
+    errors: CounterMap,
+}
+
+impl ListenerMetrics {
+    pub fn new(id: &str, metrics: &Metrics) -> Self {
+        Self {
+            queries: metrics.counter(&format!("listener.{id}.query")),
+            responses: metrics.map(&format!("listener.{id}.response")),
+            dropped: metrics.counter(&format!("listener.{id}.drop")),
+            errors: metrics.map(&format!("listener.{id}.error")),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct TcpListener {
     pub id: Arc<str>,
     pub address: SocketAddr,
@@ -57,6 +77,7 @@ pub struct TcpListener {
     pub allowed_net: Vec<IpNet>,
     pub proxy_protocol: bool,
     pub limits: Limits,
+    pub metrics: ListenerMetrics,
 }
 
 impl TcpListener {
@@ -157,10 +178,11 @@ impl TcpListener {
                         Ok(Ok(Some(query))) => {
                             deadline = Instant::now() + self.limits.idle;
                             let resolver = self.resolver.clone();
+                            let metrics = self.metrics.clone();
                             let client = client.clone();
                             let responses = responses.clone().expect("checked above");
                             queries.spawn(async move {
-                                match handle(&query, &*resolver, &client, allowed).await {
+                                match handle(&query, &*resolver, &client, allowed, &metrics).await {
                                     Outcome::Send(response) => {
                                         // Fails only if the connection is gone.
                                         let _ = responses.send(response).await;
@@ -254,26 +276,41 @@ async fn handle(
     resolver: &dyn Resolver,
     client: &ClientInfo,
     allowed: bool,
+    metrics: &ListenerMetrics,
 ) -> Outcome {
     let query = match accept(wire) {
         Ok(query) => query,
         Err(outcome) => return outcome,
     };
+    metrics.queries.inc();
     let mut response = if allowed {
         match resolver.resolve(&query, client).await {
             Ok(answer) => match answer.into_message() {
                 Some(message) => message,
-                None => return Outcome::Close,
+                None => {
+                    metrics.dropped.inc();
+                    return Outcome::Close;
+                }
             },
             Err(error) => {
+                metrics.errors.inc("resolve");
                 warn!(resolver = resolver.id(), listener = %client.listener, %error, "failed to resolve");
                 reply(&query, ResponseCode::ServFail)
             }
         }
     } else {
+        metrics.errors.inc("acl");
         reply(&query, ResponseCode::Refused)
     };
     response.metadata.id = query.metadata.id;
+    strip_padding(&mut response);
+    if query.edns.is_none() {
+        // The answer may come from a cache that another client filled.
+        response.edns = None;
+    }
+    metrics
+        .responses
+        .inc(rcode_name(response.metadata.response_code));
 
     let framed = encode(&response).or_else(|| encode(&reply(&query, ResponseCode::ServFail)));
     framed.map_or(Outcome::Close, Outcome::Send)

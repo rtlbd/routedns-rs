@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let path = args.config.display();
     let text = std::fs::read_to_string(&args.config).with_context(|| format!("reading {path}"))?;
-    let listeners = Config::parse(&text)
+    let pipeline = Config::parse(&text)
         .and_then(pipeline::build)
         .with_context(|| path.to_string())?;
     if args.check {
@@ -54,18 +54,39 @@ async fn main() -> anyhow::Result<()> {
 
     let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = CancellationToken::new();
-    let mut sockets = Vec::new();
     // Bind everything first: starting with only some listeners is worse than
     // not starting.
-    for listener in listeners {
+    let mut admin = Vec::new();
+    for listener in pipeline.admin {
+        let context = format!("listener {:?} on {}", listener.id, listener.address);
+        admin.push(listener.bind().await.context(context)?);
+    }
+    let mut lists = JoinSet::new();
+    for list in pipeline.blocklists {
+        lists.spawn(async move { list.start().await });
+    }
+    tokio::select! {
+        result = async {
+            while let Some(result) = lists.join_next().await {
+                result??;
+            }
+            anyhow::Ok(())
+        } => result?,
+        _ = terminate.recv() => return Ok(()),
+    }
+    let mut tcp = Vec::new();
+    for listener in pipeline.tcp {
         let socket = listener
             .bind()
             .await
             .with_context(|| format!("listener {:?} on {}", listener.id, listener.address))?;
-        sockets.push((listener, socket));
+        tcp.push((listener, socket));
     }
     let mut running = JoinSet::new();
-    for (listener, socket) in sockets {
+    for listener in admin {
+        running.spawn(listener.serve(shutdown.clone()));
+    }
+    for (listener, socket) in tcp {
         running.spawn(listener.serve(socket, shutdown.clone()));
     }
 

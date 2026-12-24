@@ -1,0 +1,338 @@
+//! Clients for upstream servers: DNS over TCP and over TLS.
+//!
+//! All queries to a server share one connection, which is opened when needed
+//! and closed after a while without responses.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use bytes::{Buf, BufMut, BytesMut};
+use hickory_proto::op::{Message, MessageType};
+use rdns_core::metrics::{Counter, CounterMap, Metrics};
+use rdns_core::{
+    Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad, rcode_name, strip_padding,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_rustls::TlsConnector;
+use tracing::{debug, warn};
+
+/// A connection is closed when nothing was received for this long.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Queries over TLS are padded to a multiple of this (RFC 8467).
+const PADDING_BLOCK: usize = 128;
+
+pub struct Options {
+    pub host: String,
+    pub port: u16,
+    pub timeout: Duration,
+    /// Use DNS over TLS.
+    pub tls: Option<Tls>,
+}
+
+pub struct Tls {
+    pub server_name: ServerName<'static>,
+    pub config: Arc<rustls::ClientConfig>,
+}
+
+/// A TLS configuration that trusts the certificates in the file `ca`, or else
+/// those of the operating system.
+pub fn tls_config(ca: Option<&Path>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(path) = ca {
+        let read = || format!("reading certificates from {}", path.display());
+        for cert in CertificateDer::pem_file_iter(path).with_context(read)? {
+            roots.add(cert.with_context(read)?)?;
+        }
+    } else {
+        let native = rustls_native_certs::load_native_certs();
+        for error in &native.errors {
+            warn!(%error, "can't load a system certificate");
+        }
+        roots.add_parsable_certificates(native.certs);
+    }
+    anyhow::ensure!(!roots.is_empty(), "no trusted certificates were found");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// A resolver that forwards queries to one server.
+pub struct StreamClient {
+    id: String,
+    shared: Arc<Shared>,
+    /// Queue of the current connection, if there is one.
+    connection: Mutex<Option<mpsc::Sender<Request>>>,
+}
+
+struct Shared {
+    options: Options,
+    queries: Counter,
+    responses: CounterMap,
+    errors: CounterMap,
+    max_queue: Counter,
+}
+
+struct Request {
+    wire: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>, Failure>>,
+}
+
+#[derive(Debug, Clone)]
+struct Failure(String);
+
+impl StreamClient {
+    pub fn new(id: impl Into<String>, options: Options, metrics: &Metrics) -> Self {
+        let id = id.into();
+        let shared = Shared {
+            options,
+            queries: metrics.counter(&format!("client.{id}.query")),
+            responses: metrics.map(&format!("client.{id}.response")),
+            errors: metrics.map(&format!("client.{id}.error")),
+            max_queue: metrics.counter(&format!("client.{id}.maxqueue")),
+        };
+        Self {
+            id,
+            shared: Arc::new(shared),
+            connection: Mutex::new(None),
+        }
+    }
+
+    /// The queue of the current connection, or of a new one.
+    fn connection(&self) -> mpsc::Sender<Request> {
+        let mut current = self.connection.lock().unwrap();
+        if let Some(queue) = &*current
+            && !queue.is_closed()
+        {
+            return queue.clone();
+        }
+        let (queue, requests) = mpsc::channel(1024);
+        tokio::spawn(self.shared.clone().connection(requests));
+        *current = Some(queue.clone());
+        queue
+    }
+
+    async fn exchange(&self, wire: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        // The server may close a connection just as it is used again, so an
+        // unanswered query gets a second chance on a new connection.
+        for _ in 0..2 {
+            let (reply, response) = oneshot::channel();
+            let request = Request {
+                wire: wire.clone(),
+                reply,
+            };
+            if self.connection().send(request).await.is_ok()
+                && let Ok(result) = response.await
+            {
+                return result;
+            }
+        }
+        Err(Failure("connection closed without a response".into()))
+    }
+}
+
+#[async_trait]
+impl Resolver for StreamClient {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
+        let fail = |error: String| ResolveError(format!("{}: {error}", self.id));
+        let mut outgoing = query.clone();
+        if self.shared.options.tls.is_some() {
+            pad(&mut outgoing, PADDING_BLOCK);
+        } else {
+            strip_padding(&mut outgoing);
+        }
+        let wire = outgoing.to_vec().map_err(|e| fail(e.to_string()))?;
+
+        let wire = match timeout(self.shared.options.timeout, self.exchange(wire)).await {
+            Ok(result) => result.map_err(|e| fail(e.0))?,
+            Err(_) => {
+                self.shared.errors.inc("querytimeout");
+                return Err(fail("query timed out".into()));
+            }
+        };
+        let mut response = Message::from_vec(&wire).map_err(|e| {
+            self.shared.errors.inc("read");
+            fail(format!("unreadable response: {e}"))
+        })?;
+        if response.metadata.message_type != MessageType::Response
+            || (!response.queries.is_empty() && response.queries != query.queries)
+        {
+            self.shared.errors.inc("unexpected_a");
+            return Err(fail("response doesn't match the query".into()));
+        }
+        response.metadata.id = query.metadata.id;
+        self.shared
+            .responses
+            .inc(rcode_name(response.metadata.response_code));
+        Ok(Answer::Upstream(UpstreamAnswer::new(response)))
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+impl Shared {
+    async fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        let options = &self.options;
+        let stream = TcpStream::connect((options.host.as_str(), options.port)).await?;
+        stream.set_nodelay(true)?;
+        let Some(tls) = &options.tls else {
+            return Ok(Box::new(stream));
+        };
+        let stream = TlsConnector::from(tls.config.clone())
+            .connect(tls.server_name.clone(), stream)
+            .await?;
+        Ok(Box::new(stream))
+    }
+
+    /// Opens a connection and uses it for `requests` until it ends. Requests
+    /// that are dropped unanswered can be tried on another connection.
+    async fn connection(self: Arc<Self>, mut requests: mpsc::Receiver<Request>) {
+        let host = &self.options.host;
+        let connected = timeout(self.options.timeout, self.connect()).await;
+        let stream = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.errors.inc("open");
+                warn!(host, %error, "can't connect to upstream server");
+                requests.close();
+                while let Some(request) = requests.recv().await {
+                    let failure = Failure(format!("can't connect: {error}"));
+                    let _ = request.reply.send(Err(failure));
+                }
+                return;
+            }
+        };
+        let mut pending = Pending::default();
+        let result = self.exchange(stream, &mut requests, &mut pending).await;
+        pending.forget_abandoned();
+        if let Err(error) = result
+            && !pending.replies.is_empty()
+        {
+            self.errors.inc("server_term");
+            debug!(host, %error, "upstream connection failed");
+        }
+    }
+
+    async fn exchange(
+        &self,
+        stream: Box<dyn Stream>,
+        requests: &mut mpsc::Receiver<Request>,
+        pending: &mut Pending,
+    ) -> io::Result<()> {
+        let (mut read, mut write) = tokio::io::split(stream);
+        let mut input = BytesMut::new();
+        let mut output = BytesMut::new();
+        let mut unsent = false;
+        let mut deadline = Instant::now() + IDLE_TIMEOUT;
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    // `None` when the client itself is gone.
+                    let Some(request) = request else { return Ok(()) };
+                    if pending.replies.is_empty() {
+                        deadline = Instant::now() + IDLE_TIMEOUT;
+                    }
+                    let mut wire = request.wire;
+                    let id = pending.add(request.reply);
+                    wire[..2].copy_from_slice(&id.to_be_bytes());
+                    // Can't be longer: it comes from a message of that size.
+                    output.put_u16(wire.len() as u16);
+                    output.put_slice(&wire);
+                    unsent = true;
+                    self.queries.inc();
+                    self.max_queue.raise_to(pending.replies.len() as i64);
+                }
+                result = send(&mut write, &mut output), if unsent => {
+                    result?;
+                    unsent = false;
+                }
+                result = read.read_buf(&mut input) => {
+                    if result? == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    deadline = Instant::now() + IDLE_TIMEOUT;
+                    while let Some(len) = input.first_chunk::<2>() {
+                        let len = usize::from(u16::from_be_bytes(*len));
+                        if input.len() < 2 + len {
+                            break;
+                        }
+                        input.advance(2);
+                        let wire = input.split_to(len);
+                        let reply = wire
+                            .first_chunk::<2>()
+                            .and_then(|id| pending.replies.remove(&u16::from_be_bytes(*id)));
+                        match reply {
+                            Some(reply) => {
+                                // Fails if the query timed out in the meantime.
+                                let _ = reply.send(Ok(wire.to_vec()));
+                            }
+                            None => self.errors.inc("unexpected_a"),
+                        }
+                    }
+                }
+                () = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
+            }
+        }
+    }
+}
+
+/// Sends everything in `output`. Can be cancelled and called again.
+async fn send(write: &mut (impl AsyncWrite + Unpin), output: &mut BytesMut) -> io::Result<()> {
+    while !output.is_empty() {
+        write.write_buf(output).await?;
+    }
+    write.flush().await
+}
+
+/// Queries sent and not answered yet, by message ID.
+#[derive(Default)]
+struct Pending {
+    replies: HashMap<u16, oneshot::Sender<Result<Vec<u8>, Failure>>>,
+    last_id: u16,
+    /// Size at which to look for queries that timed out.
+    clean_at: usize,
+}
+
+impl Pending {
+    fn add(&mut self, reply: oneshot::Sender<Result<Vec<u8>, Failure>>) -> u16 {
+        if self.replies.len() >= self.clean_at.max(1024) {
+            self.forget_abandoned();
+            self.clean_at = self.replies.len() * 2;
+        }
+        if self.replies.len() > usize::from(u16::MAX) {
+            // Every ID is taken. Reusing one drops the oldest query.
+            self.replies.remove(&self.last_id.wrapping_add(1));
+        }
+        loop {
+            self.last_id = self.last_id.wrapping_add(1);
+            if !self.replies.contains_key(&self.last_id) {
+                self.replies.insert(self.last_id, reply);
+                return self.last_id;
+            }
+        }
+    }
+
+    fn forget_abandoned(&mut self) {
+        self.replies.retain(|_, reply| !reply.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod tests;

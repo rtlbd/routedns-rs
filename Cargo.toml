@@ -16,14 +16,29 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 rdns-proxy-protocol = { path = "crates/proxy-protocol" }
 rdns-core = { path = "crates/core" }
+rdns-cache = { path = "crates/cache" }
+rdns-groups = { path = "crates/groups" }
+rdns-upstream = { path = "crates/upstream" }
 anyhow = "1"
 async-trait = "0.1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+jiff = "0.2"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = { version = "2", features = ["serde"] }
+moka = { version = "0.12", features = ["sync"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"

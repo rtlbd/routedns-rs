@@ -7,14 +7,16 @@ Proprietary: see [LICENSE](LICENSE).
 
 ## Status
 
-Phase 0. It can't resolve names yet, so it can't replace anything.
+Phase 1. It resolves names and has everything that the production pipeline
+needs except what phase 2 lists. It hasn't run behind HAProxy or with the real
+upstream servers yet, so try it with a small share of the traffic first.
 
 | Phase | Content | State |
 |---|---|---|
 | 0 | TCP listener, PROXY protocol, tenant TLV, `--check`, A/B tool | done |
-| 1 | Rate limits, adblock and BD lists, MX/TXT routing, memory cache, BD fail-back, DoT upstreams, TTL limits, ECS, query log, metrics | next |
-| 2 | Valkey cache, request coalescing, prefetch, DoQ upstream, inactive-tenant pipeline | |
-| 3 | Other listeners and clients: UDP, DoT, DoH, DoQ, admin | |
+| 1 | Rate limits, adblock and BD lists, MX/TXT routing, memory cache, BD fail-back, DoT upstreams, TTL limits, ECS, query log, metrics, expired tenants | done |
+| 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | next |
+| 3 | Other listeners and clients: UDP, DoT, DoH, DoQ | |
 | 4 | Other groups and modifiers | |
 | 5 | Other blocklist formats | |
 | 6 | ODoH, DTLS, Lua | |
@@ -23,10 +25,15 @@ Phase 0. It can't resolve names yet, so it can't replace anything.
 
 ```sh
 cargo run --bin routedns-rs -- --check examples/static.toml   # validate only
-cargo run --bin routedns-rs -- examples/static.toml
+cargo run --bin routedns-rs -- examples/static.toml           # refuses everything
 ```
 
-`RUST_LOG=debug` shows why connections are closed.
+[examples/tenants.toml](examples/tenants.toml) is the production pipeline as far
+as it is supported. `RUST_LOG=debug` shows why connections are closed.
+
+An `admin` listener serves the metrics at `/routedns/vars` under the names that
+RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
+are.
 
 ## Compared with RouteDNS
 
@@ -35,6 +42,19 @@ cargo run --bin routedns-rs -- examples/static.toml
   as they finish. A slow name doesn't hold up the others.
 - A connection isn't closed after 128 queries.
 - A tenant code that isn't valid UTF-8 closes the connection.
+- When an upstream server closes the connection, unanswered queries are sent
+  again on a new one instead of waiting for the timeout.
+- The cache ignores the case of names, and keeps answers with and without
+  "checking disabled" apart.
+- `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
+  for a name stops working if there is also one for a name below it.
+- An invalid line in a list is skipped instead of failing the list. An empty
+  download is a failure. After a failure the next try is a minute later, not
+  after the whole refresh period.
+- The `available` metric of a fail-back group is the number of resolvers from
+  the active one on. In RouteDNS it drifts, even below zero.
+- The query log never delays answers. If it can't be written fast enough, lines
+  are dropped and counted in `routedns.router.<id>.lost`.
 - The type of an answer says whether it came from an upstream server. Only
   those can be cached, so a refusal for one client never reaches another.
 
@@ -44,6 +64,9 @@ cargo run --bin routedns-rs -- examples/static.toml
 |---|---|
 | `crates/proxy-protocol` | PROXY v1/v2 parser and encoder, no I/O |
 | `crates/core` | `Resolver` trait, client info, answers, simple resolvers |
+| `crates/groups` | Rate limits, lists, router, fail-back, TTL and ECS modifiers, query log |
+| `crates/cache` | Memory cache |
+| `crates/upstream` | Clients for DNS over TCP and TLS |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
 

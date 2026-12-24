@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use hickory_proto::op::{Message, ResponseCode};
 
-use crate::{Answer, ClientInfo, ResolveError, Resolver, reply};
+use crate::{Answer, ClientInfo, ResolveError, Resolver, policy_reply};
 
 /// Answers every query with the same response code and no records.
 pub struct StaticResponder {
@@ -25,8 +25,6 @@ impl Resolver for StaticResponder {
     }
 
     async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
-        let mut message = reply(query, self.code);
-        message.metadata.recursion_available = query.metadata.recursion_desired;
-        Ok(Answer::Policy(message))
+        Ok(Answer::Policy(policy_reply(query, self.code)))
     }
 }

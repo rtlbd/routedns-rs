@@ -2,7 +2,8 @@
 //! type that isn't supported is an error instead of being silently ignored.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use ipnet::IpNet;
@@ -14,36 +15,243 @@ pub struct Config {
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
+    pub resolvers: BTreeMap<String, Upstream>,
+    #[serde(default)]
     pub groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    pub routers: BTreeMap<String, Router>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "protocol",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Listener {
+    Tcp {
+        address: SocketAddr,
+        resolver: String,
+        /// Clients that may send queries. Empty means everyone.
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        /// Require a PROXY protocol header on every connection.
+        #[serde(default)]
+        proxy_protocol: bool,
+    },
+    /// Metrics over HTTP, or HTTPS if there is a certificate.
+    Admin {
+        address: SocketAddr,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: Option<PathBuf>,
+        server_key: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Listener {
-    pub address: SocketAddr,
-    pub protocol: Protocol,
-    pub resolver: String,
-    /// Clients that may send queries. Empty means everyone.
-    #[serde(default)]
-    pub allowed_net: Vec<IpNet>,
-    /// Require a PROXY protocol header on every connection.
-    #[serde(default)]
-    pub proxy_protocol: bool,
+pub struct Upstream {
+    /// Host and optional port.
+    pub address: String,
+    pub protocol: UpstreamProtocol,
+    /// Name to verify in the certificate, if it isn't the host.
+    pub server_name: Option<String>,
+    /// Certificates to trust instead of those of the system.
+    pub ca: Option<PathBuf>,
+    /// In seconds.
+    pub query_timeout: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Protocol {
+pub enum UpstreamProtocol {
     Tcp,
+    Dot,
+}
+
+/// The `resolvers` of a group that uses exactly one.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct Next(pub String);
+
+impl TryFrom<Vec<String>> for Next {
+    type Error = &'static str;
+
+    fn try_from(resolvers: Vec<String>) -> Result<Self, Self::Error> {
+        let [resolver] = <[String; 1]>::try_from(resolvers)
+            .map_err(|_| "resolvers must contain exactly one resolver")?;
+        Ok(Self(resolver))
+    }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
 pub enum Group {
     StaticResponder {
         #[serde(default)]
         rcode: u8,
     },
+    RateLimiter {
+        resolvers: Next,
+        limit_resolver: Option<String>,
+        requests: u32,
+        #[serde(default = "default_ip_window")]
+        window: u64,
+        #[serde(default = "default_ip_prefix4")]
+        prefix4: u8,
+        #[serde(default = "default_ip_prefix6")]
+        prefix6: u8,
+    },
+    TenantRateLimiter {
+        resolvers: Next,
+        limit_resolver: Option<String>,
+        requests: u32,
+        #[serde(default = "default_tenant_window")]
+        window: u64,
+    },
+    #[serde(rename = "blocklist-v2")]
+    Blocklist {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<List>,
+        /// Rules in the configuration itself.
+        #[serde(default)]
+        blocklist: Vec<String>,
+        #[serde(default)]
+        blocklist_format: ListFormat,
+    },
+    Cache {
+        resolvers: Next,
+        #[serde(default = "default_negative_ttl")]
+        cache_negative_ttl: u32,
+        /// By number of the response code.
+        #[serde(default)]
+        cache_rcode_max_ttl: BTreeMap<String, u32>,
+        #[serde(default)]
+        backend: CacheBackend,
+    },
+    TtlModifier {
+        resolvers: Next,
+        #[serde(default)]
+        ttl_min: u32,
+        #[serde(default)]
+        ttl_max: u32,
+    },
+    EcsModifier {
+        resolvers: Next,
+        ecs_op: EcsOp,
+        ecs_address: Option<IpAddr>,
+        #[serde(default)]
+        ecs_prefix4: u8,
+        #[serde(default)]
+        ecs_prefix6: u8,
+    },
+    FailBack {
+        resolvers: Vec<String>,
+        #[serde(default = "default_reset_after")]
+        reset_after: u64,
+        #[serde(default)]
+        servfail_error: bool,
+    },
+    QueryLog {
+        resolvers: Next,
+        output_format: LogFormat,
+        output_file: Option<PathBuf>,
+    },
+}
+
+fn default_ip_window() -> u64 {
+    60
+}
+fn default_ip_prefix4() -> u8 {
+    24
+}
+fn default_ip_prefix6() -> u8 {
+    56
+}
+fn default_tenant_window() -> u64 {
+    1
+}
+fn default_negative_ttl() -> u32 {
+    60
+}
+fn default_reset_after() -> u64 {
+    60
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct List {
+    pub format: ListFormat,
+    /// URL or path of a file.
+    pub source: String,
+    #[serde(default)]
+    pub allow_failure: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListFormat {
+    #[default]
+    Domain,
+    Hosts,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum CacheBackend {
+    Memory {
+        /// Number of answers. Zero means no limit.
+        #[serde(default)]
+        size: u64,
+    },
+}
+
+impl Default for CacheBackend {
+    fn default() -> Self {
+        Self::Memory { size: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EcsOp {
+    Add,
+    Privacy,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogFormat {
+    Json,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Router {
+    pub routes: Vec<Route>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// The same as `types` with one element.
+    #[serde(rename = "type")]
+    pub record_type: Option<String>,
+    #[serde(default)]
+    pub types: Vec<String>,
+    pub resolver: String,
 }
 
 impl Config {
@@ -56,40 +264,27 @@ impl Config {
 mod tests {
     use super::*;
 
-    const VALID: &str = r#"
-        [listeners.local-tcp]
-        address = "0.0.0.0:5301"
-        protocol = "tcp"
-        resolver = "refused"
-        allowed-net = ["0.0.0.0/0", "::/0"]
-        proxy-protocol = true
-
-        [groups.refused]
-        type = "static-responder"
-        rcode = 5
-    "#;
-
-    #[test]
-    fn accepts_routedns_layout() {
-        let config = Config::parse(VALID).unwrap();
-        assert!(config.listeners["local-tcp"].proxy_protocol);
-        assert!(matches!(
-            config.groups["refused"],
-            Group::StaticResponder { rcode: 5 }
-        ));
-    }
-
     #[test]
     fn rejects_unknown_keys_everywhere() {
+        let valid = include_str!("../../../examples/tenants.toml");
+        Config::parse(valid).unwrap();
         for (from, to) in [
-            ("[groups.refused]", "[unknown]\n[groups.refused]"),
+            ("[groups.adblock]", "[unknown]\n[groups.adblock]"),
             ("proxy-protocol", "proxy-protocl"),
-            ("rcode = 5", "rcode = 5\nrcod = 5"),
-            ("static-responder", "no-such-type"),
-            ("\"tcp\"", "\"carrier-pigeon\""),
+            ("query-timeout", "query-timeot"),
+            ("reset-after", "reset-aftr"),
+            ("allow-failure = true", "allow-failur = true"),
+            ("size = ", "sise = "),
+            ("{ type = \"MX\"", "{ typ = \"MX\""),
+            ("\"static-responder\"", "\"no-such-type\""),
+            ("protocol = \"dot\"", "protocol = \"carrier-pigeon\""),
+            (
+                "[\"bangladesh-ttl\"]",
+                "[\"bangladesh-ttl\", \"google-dot\"]",
+            ),
         ] {
-            let text = VALID.replacen(from, to, 1);
-            assert_ne!(text, VALID);
+            let text = valid.replacen(from, to, 1);
+            assert_ne!(text, valid, "{from:?} isn't in the example");
             assert!(Config::parse(&text).is_err(), "accepted {to:?}");
         }
     }

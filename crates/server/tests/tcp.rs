@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
+use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, reply};
 use rdns_proxy_protocol::{Tlv, encode_v2};
-use routedns_rs::tcp::{Limits, TENANT_TLV, TcpListener};
+use routedns_rs::tcp::{Limits, ListenerMetrics, TENANT_TLV, TcpListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -60,6 +61,7 @@ async fn start(edit: impl FnOnce(&mut TcpListener)) -> Server {
             idle: Duration::from_millis(200),
             ..Limits::default()
         },
+        metrics: ListenerMetrics::new("test", &Metrics::default()),
     };
     edit(&mut listener);
     let socket = listener.bind().await.unwrap();
