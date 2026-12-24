@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hickory_proto::op::{Edns, Message};
@@ -110,6 +110,7 @@ impl Resolver for UdpClient {
     }
 
     async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
+        let started = Instant::now();
         let mut outgoing = query.clone();
         strip_padding(&mut outgoing);
         if let Some(payload) = self.options.payload {
@@ -130,6 +131,7 @@ impl Resolver for UdpClient {
         if response.metadata.truncation {
             return self.tcp.resolve(query, client).await;
         }
+        client.trace.upstream(&self.id, started.elapsed());
         Ok(Answer::Upstream(UpstreamAnswer::new(response)))
     }
 }
@@ -212,6 +214,7 @@ mod tests {
             listener: "test".into(),
             server_name: None,
             http_path: None,
+            trace: Default::default(),
         };
         for (name, sent) in [("a.", 1), ("lost.", 2), ("forged.", 1), ("long.", 2)] {
             let mut query = Message::query();

@@ -34,7 +34,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 http = "1"
-http-body-util = "0.1"
+http-body-util = { version = "0.1", features = ["channel"] }
 jiff = "1.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }

@@ -35,6 +35,7 @@ use rustls::pki_types::ServerName;
 use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
+use crate::api::{Api, Endpoint};
 use crate::bans::Bans;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
@@ -42,6 +43,7 @@ use crate::config::{
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
+use crate::history::History;
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
@@ -51,6 +53,8 @@ use crate::tls::TlsFiles;
 /// Like RouteDNS.
 const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
+const MIN_TOKEN_LENGTH: usize = 32;
+const MAX_HISTORY: usize = 100_000;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
@@ -77,6 +81,8 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         connections: None,
         device_lock: None,
         reset: None,
+        history: None,
+        upstreams: Vec::new(),
     };
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
@@ -105,6 +111,21 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             });
         }
         builder.device_lock = Some(devices);
+    }
+    let mut token = None;
+    if let Some(api) = config.api {
+        let text =
+            from_environment(api.token, |name| std::env::var(name).ok()).context("api: token")?;
+        ensure!(
+            text.len() >= MIN_TOKEN_LENGTH,
+            "api: token has less than {MIN_TOKEN_LENGTH} characters"
+        );
+        ensure!(
+            (1..=MAX_HISTORY).contains(&api.history),
+            "api: history must be 1 to {MAX_HISTORY}"
+        );
+        token = Some(text);
+        builder.history = Some(Arc::new(History::new(api.history)));
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
@@ -153,6 +174,22 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.reset.is_none() || !admin.is_empty(),
         "device-lock: reset-token has no effect without an admin listener"
     );
+    if let (Some(token), Some(history)) = (token, builder.history) {
+        ensure!(
+            !admin.is_empty(),
+            "[api] has no effect without an admin listener"
+        );
+        let endpoints = listeners.iter().map(|listener| Endpoint {
+            id: listener.id.to_string(),
+            protocol: listener.transport.name(),
+            address: listener.address.to_string(),
+        });
+        let (listeners, upstreams) = (endpoints.collect(), builder.upstreams);
+        let api = Arc::new(Api::new(token, history, metrics, listeners, upstreams));
+        for listener in &mut admin {
+            listener.api = Some(api.clone());
+        }
+    }
     let connects_directly = |transport: &Transport| match transport {
         Transport::Udp => false,
         Transport::Tcp { proxy_protocol, .. } => !proxy_protocol,
@@ -359,6 +396,7 @@ fn add_listener(
                 tls,
                 metrics,
                 reset: builder.reset.clone(),
+                api: None,
             });
             return Ok(());
         }
@@ -382,6 +420,7 @@ fn add_listener(
         device_lock: builder.device_lock.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
+        history: builder.history.clone(),
         id: id.into(),
         address,
         allowed_net,
@@ -481,6 +520,9 @@ struct Builder {
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
     reset: Option<DeviceReset>,
+    history: Option<Arc<History>>,
+    /// For the API.
+    upstreams: Vec<Endpoint>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -555,6 +597,14 @@ impl Builder {
             protocol == Odoh || !upstream.address.is_empty(),
             "address is missing"
         );
+        self.upstreams.push(Endpoint {
+            id: id.to_owned(),
+            protocol: protocol.name(),
+            address: match &upstream.target {
+                Some(target) if upstream.address.is_empty() => target.clone(),
+                _ => upstream.address.clone(),
+            },
+        });
         let timeout = match upstream.query_timeout {
             Some(0) => bail!("query-timeout must not be 0"),
             Some(seconds) => Duration::from_secs(seconds),
@@ -1675,6 +1725,17 @@ mod tests {
             ("", "without a listener with tenant-from-sni"),
         ] {
             let error = error(&config(&format!("[device-lock]\n{table}"), TCP));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        let token = "token = '0123456789abcdef0123456789abcdef'";
+        for (table, expected) in [
+            ("token = 'short'", "less than 32"),
+            ("token = '${SURELY_NOT_SET}'", "SURELY_NOT_SET"),
+            (&format!("{token}\nhistory = 0"), "history"),
+            (&format!("{token}\nhistory = 1000000"), "history"),
+            (token, "without an admin listener"),
+        ] {
+            let error = error(&config(&format!("[api]\n{table}"), TCP));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
         let example = include_str!("../../../examples/sni.toml");

@@ -167,6 +167,46 @@ X-Internal-Token: <token>
 This also closes the connections of the tenant. The API only knows one address
 for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
 
+## API
+
+With `[api]`, admin listeners also tell a dashboard what the server does. It can
+only read.
+
+```toml
+[api]
+token = "${ROUTEDNS_API_TOKEN}"   # at least 32 characters: openssl rand -hex 32
+history = 10000                   # queries to keep in memory, the default
+
+[listeners.admin]
+address = "127.0.0.1:8080"
+protocol = "admin"
+```
+
+Requests need the header `Authorization: Bearer <token>`. The answers show who
+asked for what, so keep the listener away from the internet: use a tunnel or a
+reverse proxy with HTTPS, or give it a certificate and `allowed-net`.
+
+| `GET /api/v1/...` | Answer | Parameters |
+|---|---|---|
+| `status` | Version, start, listeners | |
+| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists and upstream servers | `hours` (1 to 24, default 24), `top` (up to 100, default 10) |
+| `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
+| `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
+| `upstreams` | Queries, response codes and errors of each upstream server since the start | |
+
+- `status` of a query is `allowed`, `blocked`, `rate_limited` or `error`. A name
+  is blocked if this server says that it doesn't exist or refuses it, or if the
+  only addresses are `0.0.0.0` or `::`, also when an upstream server says so. A
+  name that doesn't exist according to an upstream server is `allowed`.
+- `rule` has the group, list and rule that decided last. For an allowed query it
+  is the one that sent it to another resolver, or gave the answer.
+- `cached` is `null` if the query didn't get to a cache.
+- Statistics are for periods of 10 minutes, for up to 24 hours. If there are
+  more than 500 different values in a period, rare ones may be left out.
+- Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
+  in there. The metrics count them.
+- Everything is in memory, so it starts empty after a restart.
+
 ## Docker
 
 ```sh
@@ -242,6 +282,10 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   after the whole refresh period.
 - The `available` metric of a fail-back group is the number of resolvers from
   the active one on. In RouteDNS it drifts, even below zero.
+- In the query log, `status` follows the [rules of the API](#api). In RouteDNS
+  every name that doesn't exist is `blocked`, and every refusal `rate_limited`.
+  `cache` is `hit` or `miss`, and there are the fields `list`, `rule` and
+  `upstream` if they are known.
 - The query log never delays answers. If it can't be written fast enough, lines
   are dropped and counted in `routedns.router.<id>.lost`.
 - The type of an answer says whether it came from an upstream server. Only
@@ -384,7 +428,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `crates/cache` | Memory and Valkey cache, cache file, shared queries, prefetch |
 | `crates/dtls` | DNS messages over DTLS, for the server and the client |
 | `crates/upstream` | Clients for DNS over UDP, TCP, TLS, DTLS, HTTPS and QUIC, and for ODoH |
-| `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
+| `crates/server` | Configuration, pipeline, listeners, API, the `routedns-rs` binary |
 | `deploy` | Compose files, image test, `release.py` for the version |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
 | `tests` | Tests with other programs, a bad network, load and public servers |

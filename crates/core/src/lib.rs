@@ -1,6 +1,7 @@
 //! Types shared by every part of the resolver pipeline.
 
 pub mod metrics;
+mod trace;
 
 use std::fmt;
 use std::net::IpAddr;
@@ -10,6 +11,8 @@ use async_trait::async_trait;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+
+pub use trace::{Notes, Rule, Status, Trace, Upstream};
 
 /// A tenant code in its normalised form. Codes come from an SNI label, which
 /// is case-insensitive, so `ACME` and `acme` must be the same tenant.
@@ -45,6 +48,18 @@ pub struct ClientInfo {
     pub server_name: Option<Arc<str>>,
     /// Path of the request, if the query came over HTTPS.
     pub http_path: Option<Arc<str>>,
+    /// What happens with the query.
+    pub trace: Trace,
+}
+
+impl ClientInfo {
+    /// The same client with a trace of its own, for another query.
+    pub fn for_query(&self) -> Self {
+        Self {
+            trace: Trace::default(),
+            ..self.clone()
+        }
+    }
 }
 
 /// A response that came from an upstream server. This is the only kind of

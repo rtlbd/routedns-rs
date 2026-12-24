@@ -106,6 +106,7 @@ impl Resolver for IpRateLimiter {
             return self.next.resolve(query, client).await;
         }
         self.exceeded.inc();
+        client.trace.limited();
         match &self.over_limit {
             Some(resolver) => resolver.resolve(query, client).await,
             None => {
@@ -195,6 +196,7 @@ impl Resolver for TenantRateLimiter {
             return Ok(answer);
         }
         self.exceeded.inc();
+        client.trace.limited();
         count(&self.tenant_exceeded);
         if let Some(resolver) = &self.over_limit {
             return resolver.resolve(query, client).await;

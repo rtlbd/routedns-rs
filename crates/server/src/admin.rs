@@ -1,13 +1,12 @@
-//! Serves the metrics, where RouteDNS has them: `/routedns/vars`. It can also
-//! reset the device lock, like the control port of HAProxy.
+//! Serves the metrics, where RouteDNS has them: `/routedns/vars`, and the API.
+//! It can also reset the device lock, like the control port of HAProxy.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::Full;
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Incoming;
 use hyper::header::CONTENT_TYPE;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -23,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+use crate::api::{self, Api, Body};
 use crate::device_lock::DeviceLock;
 use crate::listener::accept_stream;
 use crate::tls::TlsFiles;
@@ -38,6 +38,7 @@ pub struct AdminListener {
     pub tls: Option<TlsFiles>,
     pub metrics: Arc<Metrics>,
     pub reset: Option<DeviceReset>,
+    pub api: Option<Arc<Api>>,
 }
 
 /// Lets those who know the token free the devices of a tenant.
@@ -79,9 +80,14 @@ impl Bound {
             allowed_net,
             metrics,
             reset,
+            api,
             ..
         } = self.listener;
-        let state = Arc::new((metrics, reset));
+        let state = Arc::new(State {
+            metrics,
+            reset,
+            api,
+        });
         info!(listener = %id, %address, tls = self.tls.is_some(), "serving metrics");
         while let Some((stream, peer)) = accept_stream(&id, &self.socket, &shutdown).await {
             let ip = peer.ip().to_canonical();
@@ -99,7 +105,11 @@ impl Bound {
     }
 }
 
-type State = (Arc<Metrics>, Option<DeviceReset>);
+struct State {
+    metrics: Arc<Metrics>,
+    reset: Option<DeviceReset>,
+    api: Option<Arc<Api>>,
+}
 
 async fn connection(
     stream: TcpStream,
@@ -120,8 +130,8 @@ async fn http(
     state: Arc<State>,
 ) -> anyhow::Result<()> {
     let service = service_fn(|request| {
-        let response = respond(&request, &state);
-        async { Ok::<_, Infallible>(response) }
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(respond(&request, &state).await) }
     });
     hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -131,14 +141,20 @@ async fn http(
     Ok(())
 }
 
-fn respond(request: &Request<Incoming>, (metrics, reset): &State) -> Response<Full<Bytes>> {
-    if let Some(reset) = reset
+async fn respond(request: &Request<Incoming>, state: &State) -> Response<Body> {
+    if let Some(api) = &state.api {
+        let (method, uri) = (request.method(), request.uri());
+        if let Some(response) = api.respond(method, uri, request.headers()).await {
+            return response;
+        }
+    }
+    if let Some(reset) = &state.reset
         && let Some(tenant) = reset_path(request.uri().path())
     {
         return reset.respond(request, tenant);
     }
     let error = |status| {
-        let mut response = Response::new(Full::default());
+        let mut response = Response::new(api::full(String::new()));
         *response.status_mut() = status;
         response
     };
@@ -148,11 +164,11 @@ fn respond(request: &Request<Incoming>, (metrics, reset): &State) -> Response<Fu
     if request.method() != Method::GET {
         return error(StatusCode::METHOD_NOT_ALLOWED);
     }
-    json(StatusCode::OK, &metrics.to_json())
+    json(StatusCode::OK, &state.metrics.to_json())
 }
 
-fn json(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::from(body.to_string()));
+pub(crate) fn json(status: StatusCode, body: &Value) -> Response<Body> {
+    let mut response = Response::new(api::full(body.to_string()));
     let json = hyper::header::HeaderValue::from_static("application/json; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, json);
     *response.status_mut() = status;
@@ -167,7 +183,7 @@ fn reset_path(path: &str) -> Option<&str> {
 
 impl DeviceReset {
     /// The same answers as from HAProxy.
-    fn respond(&self, request: &Request<Incoming>, tenant: &str) -> Response<Full<Bytes>> {
+    fn respond(&self, request: &Request<Incoming>, tenant: &str) -> Response<Body> {
         let error = |status, text: &str| json(status, &json!({ "error": text }));
         if request.method() != Method::POST {
             return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -195,6 +211,6 @@ impl DeviceReset {
 }
 
 /// Takes the same time wherever the first difference is.
-fn is_same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn is_same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }

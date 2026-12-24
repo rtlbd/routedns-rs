@@ -21,6 +21,7 @@ pub struct Config {
     pub connection_limits: Option<ConnectionLimits>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
+    pub api: Option<Api>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -58,6 +59,21 @@ pub struct Bans {
 
 fn default_file_refresh() -> u64 {
     5
+}
+
+/// Lets a dashboard see queries and statistics through the admin listeners.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Api {
+    /// What clients have to know.
+    pub token: String,
+    /// How many of the last queries to keep in memory.
+    #[serde(default = "default_history")]
+    pub history: usize,
+}
+
+fn default_history() -> usize {
+    10_000
 }
 
 /// For clients that connect directly, over all listeners together. The
@@ -381,6 +397,20 @@ pub enum UpstreamProtocol {
     Doh,
     Odoh,
     Doq,
+}
+
+impl UpstreamProtocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Dot => "dot",
+            Self::Dtls => "dtls",
+            Self::Doh => "doh",
+            Self::Odoh => "odoh",
+            Self::Doq => "doq",
+        }
+    }
 }
 
 /// The `resolvers` of a group that uses exactly one.

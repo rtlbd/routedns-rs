@@ -289,3 +289,143 @@ async fn combines_groups() {
     let after = a.queries.load(Ordering::SeqCst) + b.queries.load(Ordering::SeqCst);
     assert_eq!(after, before, "it came from the file");
 }
+
+/// What a dashboard sees of the queries.
+#[tokio::test]
+async fn api_explains_queries() {
+    let up = upstream(1).await;
+    let token = "0123456789abcdef0123456789abcdef";
+    let text = format!(
+        r#"
+        [api]
+        token = "{token}"
+
+        [listeners]
+        tcp = {{ protocol = "tcp", address = "127.0.0.1:0", resolver = "limit", proxy-protocol = true }}
+        admin = {{ protocol = "admin", address = "127.0.0.1:0" }}
+
+        [resolvers]
+        up = {{ protocol = "tcp", address = "{}" }}
+
+        [groups]
+        limit = {{ type = "tenant-rate-limiter", resolvers = ["ads"], requests = 4, window = 86400 }}
+        ads = {{ type = "blocklist-v2", resolvers = ["cache"], blocklist-format = "domain", blocklist = [".ads.example"] }}
+        cache = {{ type = "cache", resolvers = ["up"] }}
+        "#,
+        up.address
+    );
+    let mut pipeline = pipeline::build(Config::parse(&text).unwrap()).unwrap();
+    let (addresses, shutdown) = serve(&mut pipeline).await;
+    let admin = pipeline.admin.into_iter().next().unwrap();
+    let admin = admin.bind().await.unwrap();
+    let url = format!("http://{}/api/v1/", admin.local_addr().unwrap());
+    tokio::spawn(admin.serve(shutdown.clone()));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = async |path: &str| {
+        let request = http.get(format!("{url}{path}")).bearer_auth(token);
+        request.send().await.unwrap()
+    };
+    let json = async |path: &str| -> serde_json::Value {
+        let text = get(path).await.text().await.unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    for (request, status) in [
+        (http.get(format!("{url}status")), 401),
+        (http.get(format!("{url}status")).bearer_auth("wrong"), 401),
+        (http.get(format!("{url}other")), 401),
+        (http.get(format!("{url}other")).bearer_auth(token), 404),
+        (http.post(format!("{url}stats")).bearer_auth(token), 405),
+        (http.get(format!("{url}stats?a=b")).bearer_auth(token), 400),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status, "{}", response.url());
+    }
+
+    let mut live = get("queries/live?status=blocked").await;
+    assert_eq!(live.headers()["content-type"], "text/event-stream");
+    let first = live.chunk().await.unwrap().unwrap();
+    assert_eq!(first, ": connected\n\n");
+
+    let names = ["a.example.", "a.example.", "x.ads.example.", "nx.example."];
+    for name in names {
+        if name.starts_with("nx") {
+            up.rcode.store(3, Ordering::SeqCst);
+        }
+        ask(addresses[0], "203.0.113.1", "t", name, RecordType::A).await;
+    }
+    ask(
+        addresses[0],
+        "203.0.113.2",
+        "t",
+        "a.example.",
+        RecordType::A,
+    )
+    .await;
+
+    let queries = json("queries").await;
+    let queries = queries["queries"].as_array().unwrap();
+    let seen: Vec<_> = queries
+        .iter()
+        .rev()
+        .map(|q| {
+            let field = |name: &str| q[name].as_str().unwrap().to_owned();
+            let details = (q["cached"].as_bool(), q["upstream"]["id"].as_str());
+            (field("name"), field("status"), field("rcode"), details)
+        })
+        .collect();
+    let expected = [
+        ("a.example", "allowed", "NOERROR", (Some(false), Some("up"))),
+        ("a.example", "allowed", "NOERROR", (Some(true), None)),
+        ("x.ads.example", "blocked", "NXDOMAIN", (None, None)),
+        (
+            "nx.example",
+            "allowed",
+            "NXDOMAIN",
+            (Some(false), Some("up")),
+        ),
+        ("a.example", "rate_limited", "REFUSED", (None, None)),
+    ];
+    let expected = expected.map(|(a, b, c, d)| (a.to_owned(), b.to_owned(), c.to_owned(), d));
+    assert_eq!(seen, expected);
+    assert_eq!(queries[2]["rule"]["group"], "ads");
+    assert_eq!(queries[2]["rule"]["rule"], ".ads.example");
+    assert_eq!(queries[4]["answers"][0], "192.0.2.1");
+
+    let event = live.chunk().await.unwrap().unwrap();
+    let event = std::str::from_utf8(&event).unwrap();
+    let data = event.strip_prefix("id: 3\ndata: ").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data, queries[2]);
+
+    let page = json("queries?limit=2").await;
+    assert_eq!(page["next"], 4);
+    let page = json("queries?limit=3&before=4").await;
+    assert_eq!(page["queries"].as_array().unwrap().len(), 3);
+    assert_eq!(page["next"], serde_json::Value::Null);
+
+    let statistics = json("stats?hours=1&top=1").await;
+    let total = &statistics["total"];
+    for (field, expected) in [
+        ("queries", 5),
+        ("blocked", 1),
+        ("rate_limited", 1),
+        ("cached", 1),
+    ] {
+        assert_eq!(total[field], expected, "{field}");
+    }
+    assert_eq!(
+        statistics["top"]["blocked_names"][0]["value"],
+        "x.ads.example"
+    );
+    assert_eq!(statistics["top"]["clients"][0]["count"], 4);
+
+    let upstreams = json("upstreams").await;
+    let upstream = &upstreams["upstreams"][0];
+    assert_eq!(upstream["protocol"], "tcp");
+    assert_eq!(upstream["queries"], 2);
+    assert_eq!(upstream["responses"]["NXDOMAIN"], 1);
+    let status = json("status").await;
+    assert_eq!(status["listeners"][0]["id"], "tcp");
+    assert_eq!(status["history"], 10_000);
+}

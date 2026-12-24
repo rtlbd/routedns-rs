@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
@@ -283,7 +283,8 @@ impl Resolver for HttpsClient {
         &self.id
     }
 
-    async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
+    async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
+        let started = Instant::now();
         let fail = |error: String| ResolveError(format!("{}: {error}", self.id));
         let mut outgoing = query.clone();
         // Requests tell queries apart, and equal ones should look the same.
@@ -303,6 +304,7 @@ impl Resolver for HttpsClient {
             }
         };
         let response = self.stats.response(&wire, query).map_err(fail)?;
+        client.trace.upstream(&self.id, started.elapsed());
         Ok(Answer::Upstream(UpstreamAnswer::new(response)))
     }
 }

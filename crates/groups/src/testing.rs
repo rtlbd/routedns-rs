@@ -88,6 +88,7 @@ pub fn client(ip: &str, tenant: &str) -> ClientInfo {
         listener: "local-tcp".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     }
 }
 

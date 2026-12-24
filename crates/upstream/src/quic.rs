@@ -346,7 +346,8 @@ impl Resolver for QuicClient {
         &self.id
     }
 
-    async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
+    async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
+        let started = Instant::now();
         let fail = |error: String| ResolveError(format!("{}: {error}", self.id));
         let mut outgoing = query.clone();
         // Streams tell queries apart, and the ID has to be zero.
@@ -388,6 +389,7 @@ impl Resolver for QuicClient {
             }
             return Err(fail("server sent a TCP keepalive option".into()));
         }
+        client.trace.upstream(&self.id, started.elapsed());
         Ok(Answer::Upstream(UpstreamAnswer::new(response)))
     }
 }

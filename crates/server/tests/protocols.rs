@@ -197,6 +197,7 @@ fn listener(
         device_lock: None,
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", metrics),
+        history: None,
         transport,
     }
 }
@@ -324,6 +325,7 @@ async fn ask(client: &dyn Resolver, name: &str) -> Result<Message, ResolveError>
         listener: "none".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     };
     let answer = client.resolve(&query(name), &info).await?;
     let message = answer.into_message().unwrap();
@@ -542,6 +544,7 @@ async fn closes_idle_http_connections() {
         device_lock: None,
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
+        history: None,
         transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
     };
     let listener = listener.bind().await.unwrap();
@@ -865,6 +868,7 @@ async fn limits_the_devices_of_a_tenant() {
                 lock: lock.clone(),
                 token: "secret".into(),
             }),
+            api: None,
         };
         let admin = admin.bind().await.unwrap();
         let url = format!(

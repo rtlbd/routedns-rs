@@ -81,6 +81,7 @@ impl Resolver for Blocklist {
             return self.next.resolve(query, client).await;
         };
         self.denied.inc();
+        client.trace.rule(&self.id, list, &rule);
         let record = |data| Record::from_rdata(question.name().clone(), SPOOFED_TTL, data);
         let on_match = &self.options.on_match;
         let answers: Vec<Record> = match found {
@@ -158,11 +159,12 @@ impl Resolver for ClientBlocklist {
     async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
         let subnet = client_subnet(query).filter(|_| self.use_ecs);
         let address = subnet.map_or(client.source_ip, |subnet| subnet.addr());
-        if self.lists.find(|list| list.find(address)).is_none() {
+        let Some((list, rule)) = self.lists.find(|list| list.find(address)) else {
             self.allowed.inc();
             return self.next.resolve(query, client).await;
-        }
+        };
         self.denied.inc();
+        client.trace.rule(&self.id, list, &rule);
         match &self.on_match {
             Some(resolver) => resolver.resolve(query, client).await,
             None => Ok(blocked(query, ResponseCode::Refused, None, None)),
@@ -287,6 +289,8 @@ impl Resolver for ResponseBlocklist {
             }
         }
         debug!(group = %self.id, ?found, "answer blocked");
+        let (list, rule) = found.as_ref().map_or(("", ""), |f| (&f.list, &f.rule));
+        client.trace.rule(&self.id, list, rule);
         if let Some(resolver) = &self.options.on_match {
             return resolver.resolve(query, client).await;
         }

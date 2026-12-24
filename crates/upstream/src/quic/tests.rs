@@ -185,6 +185,7 @@ async fn ask(client: &QuicClient, name: &str) -> Result<Message, ResolveError> {
         listener: "test".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     };
     let message = client.resolve(&query, &info).await?.into_message().unwrap();
     assert_eq!(message.metadata.id, 7);

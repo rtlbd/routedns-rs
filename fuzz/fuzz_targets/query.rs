@@ -32,6 +32,7 @@ fuzz_target!(|data: &[u8]| {
         listener: "fuzz".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     };
     let (runtime, resolver) = &*RESOLVER;
     // An error is an answer as well: the client gets SERVFAIL.
