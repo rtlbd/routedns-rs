@@ -72,6 +72,7 @@ Complete configurations to start from:
 | [office](examples/office.toml) | Internal names, guests, logs |
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
+| [tenant-server](examples/tenant-server.toml) | Customers with their own names, from the API of your database, without HAProxy |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
 | [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
@@ -125,6 +126,28 @@ For the second way, `[tenants]` names the files that HAProxy uses as well:
 - `map` is `tenants.map`. An active tenant (`1`) is served by `resolver`, an
   expired one (`0`) by `inactive-resolver`, and others can't connect.
 - `suspended-map` is `suspended.map`. Its tenants can't connect.
+
+With `[tenants.source]`, the server writes `map` itself, with the tenants from
+the API of the customer database. This replaces the `tenant-updater` of
+routedns-core, and asks the same API. See
+[examples/tenant-server.toml](examples/tenant-server.toml).
+
+- `url` and `key` are its `MAP_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- `interval`: how often to ask, 60 seconds by default. The new list is used at
+  once, and written to `map`. A tenant whose `expires_at` is over becomes
+  inactive in time, even if the API doesn't work.
+- If the API doesn't work, the previous list stays, also after a restart. Keep
+  `map` on a volume for that. In the image, `/data` is meant for it.
+- `max-shrink`: an empty list, or one with more than 50% fewer tenants, is
+  refused. 100 allows everything.
+- `time-zone`, for times without one, is `Asia/Dhaka` by default.
+- Metrics: `routedns.tenants.status` has the number of tenants,
+  `routedns.tenants.source.updated` the time when the list was last
+  up to date, and `routedns.tenants.source.failure` counts failures. Set an alert
+  for an old `updated`.
+- Don't use it for a file that `tenant-updater` writes as well. With HAProxy, use
+  that: it also changes the map in the memory of HAProxy, and removes the
+  addresses of expired tenants from RouteProxy. This server does neither.
 
 The files are read every 5 seconds (`refresh`). Changes also apply to open
 connections. If a file can't be read, the previous tenants stay, and at the

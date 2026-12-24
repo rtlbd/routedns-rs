@@ -5,6 +5,7 @@ Instead of the real upstream servers there is one that answers with the name of
 the server that was asked, and the client networks are parts of 127.0.0.0/8.
 """
 
+import json
 import socket
 import ssl
 import struct
@@ -12,6 +13,8 @@ import subprocess
 import threading
 import time
 import tomllib
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common import LONG, NOERROR, NXDOMAIN, ROOT, SEED, Lab, Report, ask_tcp, ask_udp, binary, clients, front_ports
 from common import make_query, ports, servers
@@ -326,6 +329,128 @@ def renewal(lab, check):
     check("has the new one without a restart", lambda: renewed(second[0]), second[0].decode().strip())
 
 
+class Customers:
+    """The API of the customer database."""
+
+    def __init__(self):
+        self.answer = None
+        self.requests = []
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                api.requests.append((self.path, self.headers["X-API-Key"]))
+                status, body = api.answer
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{server.server_port}/api.php"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def set(self, success=True, **tenants):
+        """Until when they are active, in seconds from now, or `None`."""
+
+        def tenant(code, seconds):
+            # In Bangladesh
+            time_there = time.gmtime(time.time() + 6 * 3600 + (seconds or 0))
+            expires = time.strftime("%Y-%m-%d %H:%M:%S", time_there)
+            return {"code": code, "is_active": int(seconds is not None), "expires_at": expires}
+
+        entries = [tenant(code, seconds) for code, seconds in tenants.items()]
+        self.answer = 200, json.dumps({"success": success, "tenants": entries})
+
+
+def tenant_source(lab, check):
+    """Not an example: tenants from an API."""
+    api = Customers()
+    config = (
+        f'[tenants]\nzone = "dns.test"\nmap = "{lab.path}/api.map"\nsuspended-map = "{lab.path}/suspended.map"\n'
+        '[tenants.source]\nurl = "${MAP_BASE_URL}"\nkey = "${API_KEY}"\ninterval = 1\n'
+        '[listeners.dot]\nprotocol = "dot"\naddress = "127.0.0.1:5495"\nresolver = "active"\n'
+        f'tenant-from-sni = true\ninactive-resolver = "expired"\n{lab.tls}'
+        '[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5496"\n'
+        '[groups.active]\ntype = "static-responder"\n[groups.expired]\ntype = "static-responder"\nrcode = 3\n'
+    )
+    context = ssl.create_default_context(cafile=lab.ca)
+    names = {NOERROR: "active", NXDOMAIN: "expired"}
+
+    def start():
+        server = lab.resolver("tenant-source", config, env={"MAP_BASE_URL": api.url, "API_KEY": "s3cret-key"})
+        lab.wait_for(5495)
+        return server
+
+    def state(tenant):
+        query = make_query("a.test")
+        try:
+            with socket.create_connection(("127.0.0.1", 5495), 5) as plain:
+                with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
+                    stream.sendall(struct.pack("!H", len(query)) + query)
+                    return names[stream.recv(4096)[2 + 3] & 15]
+        except (OSError, IndexError):
+            return "refused"
+
+    def soon(tenant, expected, seconds=12):
+        deadline = time.monotonic() + seconds
+        while (now := state(tenant)) != expected and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return now
+
+    def metrics():
+        with urllib.request.urlopen("http://127.0.0.1:5496/routedns/vars", timeout=5) as response:
+            return json.load(response)
+
+    others = {"a": 9999, "b": 9999}
+    api.set(acme=9999, old=None, past=-60, **others)
+    server = start()
+    check("active", lambda: state("acme"), "active")
+    check("disabled", lambda: state("old"), "expired")
+    check("expired", lambda: state("past"), "expired")
+    check("unknown", lambda: state("nobody"), "refused")
+    check("request", lambda: api.requests[0], ("/api.php?action=get_all_tenants", "s3cret-key"))
+    api.set(acme=9999, new=9999, past=9999, **others)
+    check("a new one", lambda: soon("new", "active"), "active")
+    check("one that has paid", lambda: state("past"), "active")
+    check("one that was removed", lambda: state("old"), "refused")
+    (lab.path / "suspended.map").write_text("new 1\n")
+    check("suspended", lambda: soon("new", "refused"), "refused")
+
+    end = time.time() + 6
+    api.set(acme=9999, past=6, new=9999, **others)
+    time.sleep(2.5)
+    for answer in ((500, "oops"), (200, "<html>"), (200, '{"success": false, "tenants": []}')):
+        api.answer = answer
+        asked = len(api.requests)
+        while len(api.requests) < asked + 2:
+            time.sleep(0.05)
+        check(f"stays with {answer}", lambda: state("acme"), "active")
+    check("ends in time without the API", lambda: (soon("past", "expired"), time.time() - end < 7), ("expired", True))
+    api.set()
+    time.sleep(1.5)
+    check("stays with an empty list", lambda: state("acme"), "active")
+    api.set(new=9999, other=9999)
+    time.sleep(1.5)
+    check("stays with a short list", lambda: (state("acme"), state("other")), ("active", "refused"))
+    check("counts", lambda: metrics()["routedns.tenants.status"], {"active": 3, "inactive": 1, "suspended": 1})
+    check("counts failures", lambda: metrics()["routedns.tenants.source.failure"] >= 5, True)
+    check("knows when it worked", lambda: 3 < time.time() - metrics()["routedns.tenants.source.updated"] < 60, True)
+
+    api.answer = (500, "oops")
+    server.terminate()
+    server.wait(10)
+    start()
+    check("starts without the API", lambda: (state("acme"), state("past")), ("active", "expired"))
+    api.set(acme=None, back=9999, past=9999, **others)
+    check("continues with the API", lambda: (soon("back", "active"), soon("acme", "expired")), ("active", "expired"))
+    log = (lab.path / "tenant-source.log").read_text()
+    check("says each problem once", lambda: log.count("can't update the list of tenants"), 2)
+    check("doesn't log the key or the URL", lambda: "s3cret" in log or "api.php" in log, False)
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -375,11 +500,12 @@ def behind_tcp(at):
 def main():
     report = Report()
     environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
+    environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key"}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

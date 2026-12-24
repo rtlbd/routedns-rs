@@ -642,7 +642,14 @@ async fn tenant_server_with(
     std::fs::write(&map, "acme 1\nold 0\nbad 1\n").unwrap();
     std::fs::write(&suspended, "bad 1\n").unwrap();
     let refresh = Duration::from_millis(20);
-    let tenants = Arc::new(Tenants::new("dns.test", map, suspended, refresh));
+    let tenants = Arc::new(Tenants::new(
+        "dns.test",
+        map,
+        suspended,
+        refresh,
+        None,
+        &Metrics::default(),
+    ));
     tenants.clone().start().await.unwrap();
     let inactive = Arc::new(Probe::default());
     let access = TenantAccess {

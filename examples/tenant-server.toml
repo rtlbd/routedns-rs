@@ -1,0 +1,110 @@
+# A server for customers without HAProxy. Each has an own name, such as
+# "acme.dns.example.com", and the API of the customer database says who may use
+# it. For Android, that name is the "Private DNS provider hostname".
+#
+# It needs:
+# - a DNS record for *.dns.example.com with the address of this server
+# - a certificate for *.dns.example.com. Let's Encrypt only gives one after a
+#   check by DNS (DNS-01), so "certbot --standalone" doesn't work.
+# - open ports 853 and 443, for TCP and UDP
+# - a volume for /data, where the user with ID 1000 can write
+#
+#   docker run -d --name dns --restart unless-stopped \
+#     -p 0.0.0.0:853:853/tcp -p 0.0.0.0:853:853/udp \
+#     -p 0.0.0.0:443:443/tcp -p 0.0.0.0:443:443/udp \
+#     -e MAP_BASE_URL -e API_KEY -v dns-data:/data -v "$PWD/certs:/certs:ro" \
+#     -v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro" \
+#     --health-cmd "/routedns-rs --probe 127.0.0.1:853" \
+#     ghcr.io/rtlbd/routedns-rs:latest
+
+[tenants]
+zone = "dns.example.com"
+# Written by this server. It is used after a restart if the API doesn't work.
+map = "/data/tenants.map"
+# Lines with a tenant and 1. These can't connect. The file can be missing.
+suspended-map = "/data/suspended.map"
+
+[tenants.source]
+url = "${MAP_BASE_URL}"
+key = "${API_KEY}"
+interval = 60
+
+[connection-limits]
+total = 5000
+address = { open = 200, new = 1000, window = 30 }
+tenant = { open = 30, new = 240, window = 60 }
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh]
+address = ":443"
+protocol = "doh"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh3]
+address = ":443"
+protocol = "doh"
+transport = "quic"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.active]
+type = "tenant-rate-limiter"
+resolvers = ["cache"]
+requests = 1000
+window = 60
+
+# Those who haven't paid stay online, but without Bangladeshi names.
+[groups.expired]
+type = "blocklist-v2"
+resolvers = ["active"]
+blocklist-format = "domain"
+blocklist = [".bd"]
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 250000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

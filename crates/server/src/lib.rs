@@ -15,6 +15,7 @@ mod quic;
 mod reload;
 pub mod sni_proxy;
 pub mod tcp;
+pub mod tenant_source;
 pub mod tenants;
 pub mod tls;
 mod udp;

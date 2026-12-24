@@ -7,10 +7,12 @@ Docker. While this runs, this machine can't reach 1.1.1.1 and 8.8.8.8.
 Usage: deploy/test/default.py IMAGE
 """
 
+import io
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -100,6 +102,10 @@ def test(folder):
             expect(f"answers over {protocol}", server.ask(protocol), (0, False, cloudflare))
             expect(f"refuses ANY over {protocol}", server.ask(protocol, kind=ANY), (5, False, None))
         expect("runs as", run("docker", "inspect", "-f", "{{.Config.User}}", NAME), "1000:1000")
+        archive = subprocess.run(["docker", "cp", f"{NAME}:/data", "-"], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+            owner = files.next().uid
+        expect("can write to /data, and to volumes there", owner, 1000)
         run("docker", "stop", "-t", "2", f"{NAME}-cloudflare")
         expect("uses the other server", server.ask("udp", "second.example.com"), (0, False, google))
         expect("answers from the cache", server.ask("udp"), (0, False, cloudflare))

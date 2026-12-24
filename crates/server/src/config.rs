@@ -56,6 +56,38 @@ pub struct Tenants {
     /// How often to read them, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+    /// Writes `map` with the tenants from there.
+    pub source: Option<TenantSource>,
+}
+
+/// The API of the customer database, which the tenant-updater asks as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TenantSource {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How often to ask it, in seconds.
+    #[serde(default = "default_source_interval")]
+    pub interval: u64,
+    /// The new list is refused if more tenants are missing, in percent.
+    #[serde(default = "default_max_shrink")]
+    pub max_shrink: u8,
+    /// Of expiry times that don't name one.
+    #[serde(default = "default_time_zone")]
+    pub time_zone: String,
+}
+
+fn default_source_interval() -> u64 {
+    60
+}
+
+fn default_max_shrink() -> u8 {
+    50
+}
+
+fn default_time_zone() -> String {
+    "Asia/Dhaka".into()
 }
 
 /// Addresses that don't get answers from any listener.

@@ -49,6 +49,7 @@ use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sni_proxy::{self, SniProxy};
+use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
@@ -136,7 +137,20 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         );
         let refresh = Duration::from_secs(tenants.refresh);
         let (map, suspended) = (tenants.map, tenants.suspended_map);
-        let tenants = Arc::new(Tenants::new(&tenants.zone, map, suspended, refresh));
+        let source = tenants.source.map(|source| {
+            let options = tenant_source::Options {
+                url: from_environment(source.url, |name| std::env::var(name).ok())?,
+                key: from_environment(source.key, |name| std::env::var(name).ok())?,
+                interval: Duration::from_secs(source.interval),
+                max_shrink: source.max_shrink,
+                time_zone: source.time_zone,
+            };
+            tenant_source::Source::new(options, &metrics)
+        });
+        let source = source.transpose().context("tenants.source")?;
+        let zone = &tenants.zone;
+        let tenants = Tenants::new(zone, map, suspended, refresh, source, &metrics);
+        let tenants = Arc::new(tenants);
         builder.services.push(tenants.clone());
         builder.tenants = Some(tenants);
     }
