@@ -262,10 +262,15 @@ mod tests {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/list", socket.local_addr().unwrap());
         tokio::spawn(async move {
-            for index in 0.. {
+            let mut bodies = bodies.iter().peekable();
+            loop {
                 let (mut stream, _) = socket.accept().await.unwrap();
                 let _ = stream.read(&mut [0; 4096]).await;
-                let response = match bodies[index.min(bodies.len() - 1)] {
+                let body = match bodies.len() {
+                    1 => bodies.peek().copied(),
+                    _ => bodies.next(),
+                };
+                let response = match body.expect("there is always a last one") {
                     Some(body) => format!(
                         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
