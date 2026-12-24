@@ -25,6 +25,7 @@ use rdns_groups::{
     StaticResponder, Syslog, SyslogOptions, SyslogServer, Template, TenantRateLimiter,
     TruncateRetry, TtlModifier, TtlSelect,
 };
+use rdns_lua::{Script, ScriptOptions};
 use rdns_upstream::{
     HttpMethod, HttpsClient, HttpsOptions, OdohClient, OdohForwarder, OdohOptions, QuicClient,
     QuicOptions, StreamClient, Tls, UdpClient, UdpOptions,
@@ -1147,6 +1148,28 @@ impl Builder {
                 let next = self.resolver(&resolvers.0)?;
                 Arc::new(Syslog::new(id, next, options, &self.metrics)?)
             }
+            Group::Lua {
+                resolvers,
+                lua_script,
+                lua_script_source,
+                lua_concurrency,
+                lua_no_sandbox,
+            } => {
+                let script = match (lua_script, lua_script_source) {
+                    (Some(script), None) => script,
+                    (None, Some(path)) => std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?,
+                    _ => bail!("either lua-script or lua-script-source is needed"),
+                };
+                let options = ScriptOptions {
+                    script,
+                    concurrency: lua_concurrency,
+                    sandbox: !lua_no_sandbox,
+                };
+                let resolvers = resolvers.iter().map(|id| self.resolver(id));
+                let resolvers = resolvers.collect::<anyhow::Result<_>>()?;
+                Arc::new(Script::new(id, options, resolvers)?)
+            }
         })
     }
 
@@ -1826,6 +1849,20 @@ mod tests {
             (
                 "type = 'static-responder'\nanswer = ['IN A nonsense']",
                 "nonsense",
+            ),
+            ("type = 'lua'\nresolvers = ['c']", "lua-script"),
+            (
+                "type = 'lua'\nlua-script = 'function test() end'",
+                "function Resolve",
+            ),
+            ("type = 'lua'\nlua-script = 'x ='", "b:1:"),
+            (
+                "type = 'lua'\nlua-script-source = '/missing.lua'",
+                "/missing.lua",
+            ),
+            (
+                "type = 'lua'\nlua-script = 'function Resolve() end'\nlua-concurrency = 0",
+                "lua-concurrency",
             ),
             (
                 "type = 'static-template'\nanswer = ['{{ .Nonsense }}']",

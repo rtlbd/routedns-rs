@@ -269,6 +269,28 @@ the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
 - `prefetch` and `request-dedup` only act on answers from upstream servers.
   When `prefetch-max-items` is reached, no more names are added.
 
+### Lua
+
+`lua` runs scripts for RouteDNS as they are. See
+[examples/lua.toml](examples/lua.toml). The differences:
+
+- `--check` loads the script, so it finds mistakes in the syntax and a missing
+  `Resolve`.
+- A script has 1 second for a query, without the time that it waits for
+  resolvers, and 64 MB of memory in each of the `lua-concurrency` instances.
+  RouteDNS has no limits. If 1000 queries wait for a script, others fail.
+- An answer that a script returns unchanged can be cached. Others are taken as
+  made for this client: a `cache` in front of the group doesn't keep them.
+- `(nil, nil)` drops the query, as `drop` does.
+- `ci.tenant` is new.
+- Numbers that don't fit are errors, where RouteDNS cuts them off. So are both
+  `lua-script` and `lua-script-source` in one group.
+- Types without fields of their own have `rdata`, in hexadecimal: `HIP`,
+  `IPSECKEY`, `AMTRELAY`, `APL`, `TKEY` and unknown ones. `SVCB` and `HTTPS`
+  have their parameters in `value`, in the binary form.
+- A message only has one OPT record, which is always the last one in `extra`.
+- `lua-no-sandbox` allows files and programs, but not the `debug` library.
+
 ### Cache
 
 - `cache-flush-query` also works with Valkey, where RouteDNS deletes nothing.
@@ -286,6 +308,7 @@ the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
 | `crates/proxy-protocol` | PROXY v1/v2 parser and encoder, no I/O |
 | `crates/core` | `Resolver` and `Service` traits, client info, answers, metrics |
 | `crates/groups` | Rate limits, lists, router, choice of resolvers, modifiers, static answers, logs |
+| `crates/lua` | The `lua` group: runs scripts, DNS messages in Lua |
 | `crates/cache` | Memory and Valkey cache, cache file, shared queries, prefetch |
 | `crates/upstream` | Clients for DNS over UDP, TCP, TLS, HTTPS and QUIC |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |

@@ -19,6 +19,7 @@ rdns-core = { path = "crates/core" }
 rdns-cache = { path = "crates/cache" }
 rdns-groups = { path = "crates/groups" }
 rdns-upstream = { path = "crates/upstream" }
+rdns-lua = { path = "crates/lua" }
 anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
@@ -36,6 +37,7 @@ hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
 maxminddb = "0.34"
+mlua = { version = "0.12", features = ["lua51", "vendored"] }
 moka = { version = "0.12", features = ["sync"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 odoh-rs = "1"

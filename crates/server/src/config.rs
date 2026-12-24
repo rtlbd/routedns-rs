@@ -649,6 +649,18 @@ pub enum Group {
         #[serde(default)]
         verbose: bool,
     },
+    Lua {
+        /// The script finds them in `Resolvers`, in this order.
+        #[serde(default)]
+        resolvers: Vec<String>,
+        lua_script: Option<String>,
+        /// A file with the script.
+        lua_script_source: Option<PathBuf>,
+        #[serde(default = "default_lua_concurrency")]
+        lua_concurrency: usize,
+        #[serde(default)]
+        lua_no_sandbox: bool,
+    },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -693,6 +705,9 @@ fn default_prefetch_threshold() -> u64 {
 }
 fn default_probe_port() -> u16 {
     443
+}
+fn default_lua_concurrency() -> usize {
+    4
 }
 fn default_tag() -> String {
     "routedns-rs".into()

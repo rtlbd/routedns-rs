@@ -1,0 +1,59 @@
+# A script that answers some queries itself and chooses the resolver for others.
+
+[listeners.udp]
+address = "127.0.0.1:5300"
+protocol = "udp"
+resolver = "script"
+
+[groups.script]
+type = "lua"
+# Resolvers[1] and Resolvers[2]
+resolvers = ["cloudflare", "google"]
+# Or a file:
+# lua-script-source = "/config/script.lua"
+lua-script = '''
+function Resolve(msg, ci)
+    local question = msg.questions[1]
+    local name = question.name:lower()
+
+    if name == "router.lan." and question.qtype == TypeA then
+        local answer = Message.new():set_reply(msg)
+        answer.answer = {
+            RR.new({ rtype = TypeA, name = question.name, class = ClassIN, ttl = 300, a = "192.168.1.1" }),
+        }
+        return answer
+    end
+
+    -- Only clients that use EDNS can read the reason
+    if name == "blocked.example.com." then
+        local answer = Message.new():set_reply(msg)
+        answer.rcode = RcodeNXDOMAIN
+        if msg:is_edns0() then
+            answer:set_edns0(1232, false)
+            answer:is_edns0().option = { EDNS0_EDE.new(15, "blocked for " .. ci.source_ip) }
+        end
+        return answer
+    end
+
+    -- The second one is only asked if the first one fails
+    local first, second = Resolvers[1], Resolvers[2]
+    if name:find("google%.com%.$") then
+        first, second = second, first
+    end
+    local answer, err = first:resolve(msg, ci)
+    if err then
+        return second:resolve(msg, ci)
+    end
+    return answer
+end
+'''
+# Queries at the same time
+lua-concurrency = 8
+
+[resolvers.cloudflare]
+address = "1.1.1.1:853"
+protocol = "dot"
+
+[resolvers.google]
+address = "8.8.8.8:853"
+protocol = "dot"
