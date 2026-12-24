@@ -82,13 +82,13 @@ async fn main() -> anyhow::Result<()> {
         let context = format!("listener {:?} on {}", listener.id, listener.address);
         admin.push(listener.bind().await.context(context)?);
     }
-    let mut lists = JoinSet::new();
-    for list in pipeline.blocklists {
-        lists.spawn(async move { list.start().await });
+    let mut starting = JoinSet::new();
+    for service in &pipeline.services {
+        starting.spawn(service.clone().start());
     }
     tokio::select! {
         result = async {
-            while let Some(result) = lists.join_next().await {
+            while let Some(result) = starting.join_next().await {
                 result??;
             }
             anyhow::Ok(())
@@ -116,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
     shutdown.cancel();
     if timeout(DRAIN_TIMEOUT, running.join_all()).await.is_err() {
         warn!("some queries didn't finish in time");
+    }
+    for service in &pipeline.services {
+        service.stop().await;
     }
     Ok(())
 }

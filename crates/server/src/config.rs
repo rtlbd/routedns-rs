@@ -2,7 +2,7 @@
 //! type that isn't supported is an error instead of being silently ignored.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -12,6 +12,8 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Only for the reader of the file.
+    pub title: Option<String>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -31,13 +33,13 @@ pub struct Config {
 )]
 pub enum Listener {
     Udp {
-        address: SocketAddr,
+        address: ListenAddress,
         resolver: String,
         #[serde(default)]
         allowed_net: Vec<IpNet>,
     },
     Tcp {
-        address: SocketAddr,
+        address: ListenAddress,
         resolver: String,
         /// Clients that may send queries. Empty means everyone.
         #[serde(default)]
@@ -47,7 +49,7 @@ pub enum Listener {
         proxy_protocol: bool,
     },
     Dot {
-        address: SocketAddr,
+        address: ListenAddress,
         resolver: String,
         #[serde(default)]
         allowed_net: Vec<IpNet>,
@@ -61,7 +63,7 @@ pub enum Listener {
         ca: Option<PathBuf>,
     },
     Doh {
-        address: SocketAddr,
+        address: ListenAddress,
         resolver: String,
         #[serde(default)]
         allowed_net: Vec<IpNet>,
@@ -82,7 +84,7 @@ pub enum Listener {
         frontend: Frontend,
     },
     Doq {
-        address: SocketAddr,
+        address: ListenAddress,
         resolver: String,
         #[serde(default)]
         allowed_net: Vec<IpNet>,
@@ -94,12 +96,57 @@ pub enum Listener {
     },
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
-        address: SocketAddr,
+        address: ListenAddress,
         #[serde(default)]
         allowed_net: Vec<IpNet>,
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
     },
+}
+
+/// Such as `192.0.2.1:53`, `[2001:db8::1]:53`, or `:53` for every address of
+/// this machine. The port can be left out.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ListenAddress {
+    ip: Option<IpAddr>,
+    port: Option<u16>,
+}
+
+impl TryFrom<String> for ListenAddress {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> anyhow::Result<Self> {
+        let port = text.strip_prefix(':').and_then(|port| port.parse().ok());
+        let bare = text.trim_start_matches('[').trim_end_matches(']');
+        let (ip, port) = if let Some(port) = port {
+            (None, Some(port))
+        } else if let Ok(address) = text.parse::<SocketAddr>() {
+            (Some(address.ip()), Some(address.port()))
+        } else if let Ok(ip) = bare.parse() {
+            (Some(ip), None)
+        } else {
+            anyhow::bail!(
+                "invalid address {text:?}: an IP address, a port like \":53\", or both are needed"
+            );
+        };
+        Ok(Self { ip, port })
+    }
+}
+
+impl ListenAddress {
+    pub fn with_default(self, port: u16) -> SocketAddr {
+        let ip = self.ip.unwrap_or_else(|| {
+            // A socket for all IPv6 addresses accepts IPv4 as well.
+            let has_ipv6 = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok();
+            if has_ipv6 {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                Ipv4Addr::UNSPECIFIED.into()
+            }
+        });
+        SocketAddr::new(ip, self.port.unwrap_or(port))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -194,10 +241,11 @@ impl TryFrom<Vec<String>> for Next {
     deny_unknown_fields
 )]
 pub enum Group {
-    StaticResponder {
-        #[serde(default)]
-        rcode: u8,
-    },
+    StaticResponder(StaticAnswer),
+    /// Like a static responder, with templates in the records.
+    StaticTemplate(StaticAnswer),
+    /// Never answers.
+    Drop {},
     RateLimiter {
         resolvers: Next,
         limit_resolver: Option<String>,
@@ -227,8 +275,79 @@ pub enum Group {
         /// Rules in the configuration itself.
         #[serde(default)]
         blocklist: Vec<String>,
+        blocklist_format: Option<ListFormat>,
+        /// Exceptions from the blocklist, with the same options.
+        allowlist_resolver: Option<String>,
         #[serde(default)]
-        blocklist_format: ListFormat,
+        allowlist_refresh: u64,
+        #[serde(default)]
+        allowlist_source: Vec<List>,
+        #[serde(default)]
+        allowlist: Vec<String>,
+        allowlist_format: Option<ListFormat>,
+        edns0_ede: Option<ExtendedError>,
+    },
+    /// An older form of it, with a single list.
+    #[serde(rename = "blocklist")]
+    OldBlocklist {
+        resolvers: Next,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        source: Option<String>,
+        format: Option<ListFormat>,
+        #[serde(default)]
+        refresh: u64,
+    },
+    /// Blocks answers with addresses from a list.
+    #[serde(alias = "response-blocklist-cidr")]
+    ResponseBlocklistIp {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<NetworkList>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        #[serde(default)]
+        blocklist_format: NetworkFormat,
+        /// Remove the records instead of blocking the answer.
+        #[serde(default)]
+        filter: bool,
+        /// Block everything that is not on the list.
+        #[serde(default)]
+        inverted: bool,
+        edns0_ede: Option<ExtendedError>,
+    },
+    /// Blocks answers with names or texts from a list.
+    ResponseBlocklistName {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<List>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        blocklist_format: Option<ListFormat>,
+        #[serde(default)]
+        inverted: bool,
+        edns0_ede: Option<ExtendedError>,
+    },
+    ClientBlocklist {
+        resolvers: Next,
+        blocklist_resolver: Option<String>,
+        #[serde(default)]
+        blocklist_refresh: u64,
+        #[serde(default)]
+        blocklist_source: Vec<NetworkList>,
+        #[serde(default)]
+        blocklist: Vec<String>,
+        #[serde(default)]
+        blocklist_format: NetworkFormat,
+        /// Look at the address in the query, if there is one.
+        #[serde(default)]
+        use_ecs: bool,
     },
     Cache {
         resolvers: Next,
@@ -243,11 +362,34 @@ pub enum Group {
         /// But not those that lasted no longer than this to begin with.
         #[serde(default)]
         cache_prefetch_eligible: u32,
+        cache_answer_shuffle: Option<Shuffle>,
         #[serde(default)]
-        backend: CacheBackend,
+        cache_harden_below_nxdomain: bool,
+        /// A query for this name empties the cache.
+        cache_flush_query: Option<String>,
+        /// An older way to set the size of a cache in memory.
+        cache_size: Option<u64>,
+        backend: Option<CacheBackend>,
+    },
+    /// Repeats popular queries, to keep the cache behind it filled.
+    Prefetch {
+        resolvers: Next,
+        /// Such as `1h` or `15m`.
+        #[serde(default = "default_prefetch_window")]
+        prefetch_window: String,
+        #[serde(default = "default_prefetch_threshold")]
+        prefetch_threshold: u64,
+        prefetch_cache_size: Option<u64>,
+        /// Zero means no limit.
+        #[serde(default)]
+        prefetch_max_items: u32,
+    },
+    RequestDedup {
+        resolvers: Next,
     },
     TtlModifier {
         resolvers: Next,
+        ttl_select: Option<TtlSelect>,
         #[serde(default)]
         ttl_min: u32,
         #[serde(default)]
@@ -262,20 +404,142 @@ pub enum Group {
         #[serde(default)]
         ecs_prefix6: u8,
     },
+    #[serde(rename = "edns0-modifier")]
+    EdnsModifier {
+        resolvers: Next,
+        edns0_op: EdnsOp,
+        edns0_code: u16,
+        #[serde(default)]
+        edns0_data: Vec<u8>,
+    },
+    /// Changes names in queries by regular expressions.
+    Replace {
+        resolvers: Next,
+        replace: Vec<Replacement>,
+    },
+    ResponseMinimize {
+        resolvers: Next,
+    },
+    ResponseCollapse {
+        resolvers: Next,
+        /// Response code if no records are left.
+        #[serde(default)]
+        null_rcode: u8,
+    },
+    TruncateRetry {
+        resolvers: Next,
+        retry_resolver: String,
+    },
+    FastestTcp {
+        resolvers: Next,
+        #[serde(default = "default_probe_port")]
+        port: u16,
+        #[serde(default)]
+        wait_all: bool,
+        #[serde(default)]
+        success_ttl_min: u32,
+    },
+    RoundRobin {
+        resolvers: Vec<String>,
+    },
+    Fastest {
+        resolvers: Vec<String>,
+    },
+    Random {
+        resolvers: Vec<String>,
+        #[serde(default = "default_reset_after")]
+        reset_after: u64,
+        #[serde(default)]
+        servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
+    },
+    FailRotate {
+        resolvers: Vec<String>,
+        #[serde(default)]
+        servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
+    },
     FailBack {
         resolvers: Vec<String>,
         #[serde(default = "default_reset_after")]
         reset_after: u64,
         #[serde(default)]
         servfail_error: bool,
+        #[serde(default)]
+        empty_error: bool,
     },
     QueryLog {
         resolvers: Next,
+        #[serde(default)]
         output_format: LogFormat,
         output_file: Option<PathBuf>,
     },
+    Syslog {
+        resolvers: Next,
+        /// The server of this machine if there is no network.
+        network: Option<SyslogNetwork>,
+        address: Option<String>,
+        #[serde(default)]
+        priority: Severity,
+        #[serde(default = "default_tag")]
+        tag: String,
+        #[serde(default)]
+        log_request: bool,
+        #[serde(default)]
+        log_response: bool,
+        #[serde(default)]
+        verbose: bool,
+    },
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct StaticAnswer {
+    #[serde(default)]
+    pub rcode: u8,
+    /// Records as in a zone file.
+    #[serde(default)]
+    pub answer: Vec<String>,
+    #[serde(default)]
+    pub ns: Vec<String>,
+    #[serde(default)]
+    pub extra: Vec<String>,
+    #[serde(default)]
+    pub truncate: bool,
+    pub edns0_ede: Option<ExtendedError>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendedError {
+    /// As defined in RFC 8914.
+    pub code: u16,
+    /// A template.
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    pub from: String,
+    pub to: String,
+}
+
+fn default_prefetch_window() -> String {
+    "1h".into()
+}
+fn default_prefetch_threshold() -> u64 {
+    5
+}
+fn default_probe_port() -> u16 {
+    443
+}
+fn default_tag() -> String {
+    "routedns-rs".into()
+}
 fn default_ip_window() -> u64 {
     60
 }
@@ -298,6 +562,8 @@ fn default_reset_after() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct List {
+    /// For messages. Without it, the source is the name.
+    pub name: Option<String>,
     pub format: ListFormat,
     /// URL or path of a file.
     pub source: String,
@@ -305,12 +571,71 @@ pub struct List {
     pub allow_failure: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+/// Which formats a list of names can have.
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ListFormat {
-    #[default]
     Domain,
     Hosts,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkList {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub format: NetworkFormat,
+    pub source: String,
+    #[serde(default)]
+    pub allow_failure: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkFormat {
+    #[default]
+    Cidr,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Shuffle {
+    Random,
+    RoundRobin,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TtlSelect {
+    Lowest,
+    Highest,
+    Average,
+    First,
+    Last,
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyslogNetwork {
+    Udp,
+    Tcp,
+    Unix,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Severity {
+    /// Like RouteDNS.
+    #[default]
+    Emergency,
+    Alert,
+    Critical,
+    Error,
+    Warning,
+    Notice,
+    Info,
+    Debug,
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,9 +650,17 @@ pub enum CacheBackend {
         /// Number of answers. Zero means no limit.
         #[serde(default)]
         size: u64,
+        /// Where to keep the answers while the server doesn't run.
+        filename: Option<PathBuf>,
+        /// How often to write this file, in seconds, besides at the end.
+        #[serde(default)]
+        save_interval: u64,
     },
     /// A Valkey or Redis server.
     Redis {
+        #[serde(default)]
+        redis_network: RedisNetwork,
+        /// Host and port, or the path of a socket.
         redis_address: String,
         redis_username: Option<String>,
         /// `${NAME}` stands for the environment variable of that name.
@@ -341,23 +674,35 @@ pub enum CacheBackend {
     },
 }
 
-impl Default for CacheBackend {
-    fn default() -> Self {
-        Self::Memory { size: 0 }
-    }
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedisNetwork {
+    #[default]
+    Tcp,
+    Unix,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EcsOp {
     Add,
+    AddIfMissing,
     Privacy,
     Delete,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EdnsOp {
+    Add,
+    Delete,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogFormat {
+    #[default]
+    Text,
     Json,
 }
 
@@ -367,14 +712,37 @@ pub struct Router {
     pub routes: Vec<Route>,
 }
 
+/// A route is taken if all conditions that it has are met.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Route {
     /// The same as `types` with one element.
     #[serde(rename = "type")]
     pub record_type: Option<String>,
     #[serde(default)]
     pub types: Vec<String>,
+    pub class: Option<String>,
+    /// A regular expression, like those below.
+    pub name: Option<String>,
+    /// Network of the client.
+    pub source: Option<IpNet>,
+    /// Network of the address in the query.
+    pub ecs_source: Option<IpNet>,
+    /// `mon` to `sun`, in local time.
+    #[serde(default)]
+    pub weekdays: Vec<String>,
+    /// Such as `14:30`.
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub doh_path: Option<String>,
+    /// For the ID of the listener.
+    pub listener: Option<String>,
+    /// For the name that the client asked for in TLS.
+    #[serde(rename = "servername")]
+    pub server_name: Option<String>,
+    /// Take the route if the conditions are not met.
+    #[serde(default)]
+    pub invert: bool,
     pub resolver: String,
 }
 

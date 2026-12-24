@@ -1,9 +1,5 @@
-use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::path::Path;
+use std::fmt::Write;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -11,96 +7,39 @@ use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RData;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use jiff::Timestamp;
-use rdns_core::metrics::{Counter, Metrics};
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, rcode_name};
 use serde_json::{Value, json};
-use tracing::error;
 
-/// Lines waiting to be written. When there are more, lines are lost: a slow
-/// disk or log collector must not slow down answers.
-const QUEUE: usize = 65_536;
+use crate::LogWriter;
 
-/// Writes lines in its own thread. Dropping it waits for the queued lines.
-pub struct LogWriter {
-    queue: Option<SyncSender<String>>,
-    thread: Option<JoinHandle<()>>,
-    lost: Counter,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Fields as `name=value`.
+    Text,
+    /// An object on each line.
+    Json,
 }
 
-impl LogWriter {
-    /// Appends to a file, or writes to standard output.
-    pub fn new(id: &str, file: Option<&Path>, metrics: &Metrics) -> io::Result<Self> {
-        let output: Box<dyn Write + Send> = match file {
-            Some(path) => Box::new(OpenOptions::new().append(true).create(true).open(path)?),
-            None => Box::new(io::stdout()),
-        };
-        let (queue, lines) = sync_channel(QUEUE);
-        let thread = std::thread::Builder::new()
-            .name("query-log".into())
-            .spawn(move || write_lines(output, &lines))?;
-        Ok(Self {
-            queue: Some(queue),
-            thread: Some(thread),
-            lost: metrics.counter(&format!("router.{id}.lost")),
-        })
-    }
-
-    fn write(&self, line: String) {
-        if let Some(queue) = &self.queue
-            && queue.try_send(line).is_err()
-        {
-            self.lost.inc();
-        }
-    }
-}
-
-fn write_lines(mut output: Box<dyn Write + Send>, lines: &Receiver<String>) {
-    let mut failing = false;
-    while let Ok(line) = lines.recv() {
-        // One write for everything that is waiting. It ends with a whole line,
-        // so that lines of several logs on standard output don't mix.
-        let mut batch = line;
-        batch.push('\n');
-        while batch.len() < 65_536
-            && let Ok(line) = lines.try_recv()
-        {
-            batch += &line;
-            batch.push('\n');
-        }
-        let result = output
-            .write_all(batch.as_bytes())
-            .and_then(|()| output.flush());
-        if let Err(error) = &result
-            && !failing
-        {
-            error!(%error, "can't write the query log");
-        }
-        failing = result.is_err();
-    }
-}
-
-impl Drop for LogWriter {
-    fn drop(&mut self) {
-        self.queue = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Logs every query with its answer as a line of JSON. The fields are those
-/// that the log pipeline and the API already read.
+/// Logs every query with its answer as a line. The fields are those that the
+/// log pipeline and the API already read.
 pub struct QueryLog {
     id: String,
     next: Arc<dyn Resolver>,
+    format: LogFormat,
     writer: LogWriter,
 }
 
 impl QueryLog {
-    pub fn new(id: impl Into<String>, next: Arc<dyn Resolver>, writer: LogWriter) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        next: Arc<dyn Resolver>,
+        format: LogFormat,
+        writer: LogWriter,
+    ) -> Self {
         Self {
             id: id.into(),
             next,
+            format,
             writer,
         }
     }
@@ -117,8 +56,11 @@ impl Resolver for QueryLog {
         let started = Instant::now();
         let result = self.next.resolve(query, client).await;
         let elapsed = started.elapsed().as_micros() as f64 / 1000.0;
-        self.writer
-            .write(event(query, client, &result, time, elapsed).to_string());
+        let event = event(query, client, &result, time, elapsed);
+        self.writer.write(match self.format {
+            LogFormat::Json => Value::from_iter(event).to_string(),
+            LogFormat::Text => text(event),
+        });
         result
     }
 }
@@ -129,7 +71,7 @@ fn event(
     result: &Result<Answer, ResolveError>,
     time: Timestamp,
     elapsed_ms: f64,
-) -> Value {
+) -> Vec<(&'static str, Value)> {
     let (rcode, status, answers) = match result.as_ref().map(Answer::message) {
         Ok(Some(message)) => {
             let code = message.metadata.response_code;
@@ -162,36 +104,60 @@ fn event(
     let time = format!("{time:.6}");
     let tenant = client.tenant.as_ref().map_or("", |t| t.as_str());
     let client_ip = client.source_ip.to_string();
-    let mut event = json!({
-        "time": time,
-        "event": "dns_query",
-        "ts": time,
-        "tenant": tenant,
-        "client_ip": client_ip,
-        "protocol": protocol,
-        "qname": qname,
-        "qtype": qtype,
-        "qclass": qclass,
-        "rcode": rcode,
-        "status": status,
-        "elapsed_ms": elapsed_ms,
-        "answers": answers,
-        "route": "pipeline",
-        "cache": "-",
+    let mut event = vec![
+        ("time", json!(time)),
+        ("event", json!("dns_query")),
+        ("ts", json!(time)),
+        ("tenant", json!(tenant)),
+        ("client_ip", json!(client_ip)),
+        ("protocol", json!(protocol)),
+        ("qname", json!(qname)),
+        ("qtype", json!(qtype)),
+        ("qclass", json!(qclass)),
+        ("rcode", json!(rcode)),
+        ("status", json!(status)),
+        ("elapsed_ms", json!(elapsed_ms)),
+        ("answers", json!(answers)),
+        ("route", json!("pipeline")),
+        ("cache", json!("-")),
         // Older names of the same fields.
-        "source-ip": client_ip,
-        "question-name": qname,
-        "question-type": qtype,
-        "question-class": qclass,
-    });
+        ("source-ip", json!(client_ip)),
+        ("question-name", json!(qname)),
+        ("question-type", json!(qtype)),
+        ("question-class", json!(qclass)),
+    ];
     if !tenant.is_empty() {
-        event["tenant_tag"] = format!("tenant:{tenant}").into();
+        event.push(("tenant_tag", json!(format!("tenant:{tenant}"))));
     }
     let edns = query.edns.as_ref();
     if let Some(EdnsOption::Subnet(subnet)) = edns.and_then(|e| e.option(EdnsCode::Subnet)) {
-        event["ecs-addr"] = subnet.addr().to_string().into();
+        event.push(("ecs-addr", json!(subnet.addr())));
     }
     event
+}
+
+/// Values are in quotes where it would be unclear without them.
+fn text(event: Vec<(&str, Value)>) -> String {
+    let mut line = String::new();
+    for (name, value) in event {
+        let value = match value {
+            Value::String(text) => text,
+            Value::Array(values) => {
+                let texts = values.iter().filter_map(Value::as_str);
+                format!("[{}]", texts.collect::<Vec<_>>().join(" "))
+            }
+            other => other.to_string(),
+        };
+        let unclear = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '=' | '"');
+        let separator = if line.is_empty() { "" } else { " " };
+        let result = if value.is_empty() || value.contains(unclear) {
+            write!(line, "{separator}{name}={}", Value::from(value))
+        } else {
+            write!(line, "{separator}{name}={value}")
+        };
+        result.expect("strings accept everything");
+    }
+    line
 }
 
 fn answer_data(data: &RData) -> String {
@@ -213,6 +179,7 @@ fn answer_data(data: &RData) -> String {
 mod tests {
     use hickory_proto::rr::rdata::{A, MX, TXT};
     use hickory_proto::rr::{Name, Record, RecordType};
+    use rdns_core::metrics::Metrics;
     use rdns_core::reply;
 
     use super::*;
@@ -236,7 +203,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("rdns-test-log-{}", std::process::id()));
         let metrics = Metrics::default();
         let writer = LogWriter::new("log", Some(&path), &metrics).unwrap();
-        let log = QueryLog::new("log", next.clone(), writer);
+        let log = QueryLog::new("log", next.clone(), LogFormat::Json, writer);
         let question = query("Example.COM.", RecordType::MX);
         let client = client("203.0.113.9", "ACME");
         log.resolve(&question, &client).await.unwrap();
@@ -272,5 +239,27 @@ mod tests {
         }
         assert_eq!(events[1]["rcode"], "ERROR");
         assert_eq!(events[2]["status"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn text_has_quotes_where_needed() {
+        let next = Fake::new("next");
+        let client = client("203.0.113.9", "a \"b\"");
+        let question = query("example.", RecordType::A);
+        let result = next.resolve(&question, &client).await;
+        let line = text(event(
+            &question,
+            &client,
+            &result,
+            Timestamp::UNIX_EPOCH,
+            0.25,
+        ));
+        for expected in [
+            "time=1970-01-01T00:00:00.000000Z event=dns_query ts=",
+            " tenant=\"a \\\"b\\\"\" client_ip=203.0.113.9 ",
+            " elapsed_ms=0.25 answers=[] route=pipeline ",
+        ] {
+            assert!(line.contains(expected), "{expected} not in {line}");
+        }
     }
 }

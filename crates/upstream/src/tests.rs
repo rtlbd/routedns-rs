@@ -105,6 +105,8 @@ async fn ask(client: &StreamClient, id: u16, name: &str) -> Result<Message, Reso
         source_ip: "192.0.2.1".parse().unwrap(),
         tenant: None,
         listener: "test".into(),
+        server_name: None,
+        http_path: None,
     };
     let answer = client.resolve(&query, &info).await?;
     assert!(matches!(answer, Answer::Upstream(_)));

@@ -1,7 +1,6 @@
 //! Types shared by every part of the resolver pipeline.
 
 pub mod metrics;
-mod static_responder;
 
 use std::fmt;
 use std::net::IpAddr;
@@ -11,8 +10,6 @@ use async_trait::async_trait;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
-
-pub use static_responder::StaticResponder;
 
 /// A tenant code in its normalised form. Codes come from an SNI label, which
 /// is case-insensitive, so `ACME` and `acme` must be the same tenant.
@@ -44,6 +41,10 @@ pub struct ClientInfo {
     pub tenant: Option<TenantId>,
     /// ID of the listener that received the query.
     pub listener: Arc<str>,
+    /// The name of the server that the client asked for in TLS.
+    pub server_name: Option<Arc<str>>,
+    /// Path of the request, if the query came over HTTPS.
+    pub http_path: Option<Arc<str>>,
 }
 
 /// A response that came from an upstream server. This is the only kind of
@@ -112,6 +113,16 @@ pub trait Resolver: Send + Sync {
     fn id(&self) -> &str;
 
     async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError>;
+}
+
+/// Parts of the pipeline that do something besides answering queries.
+#[async_trait]
+pub trait Service: Send + Sync {
+    /// Called once, before any query.
+    async fn start(self: Arc<Self>) -> anyhow::Result<()>;
+
+    /// Called when no more queries come.
+    async fn stop(&self) {}
 }
 
 /// An empty response to `query` with this response code.

@@ -174,6 +174,8 @@ async fn ask(client: &QuicClient, name: &str) -> Result<Message, ResolveError> {
         source_ip: "192.0.2.1".parse().unwrap(),
         tenant: None,
         listener: "test".into(),
+        server_name: None,
+        http_path: None,
     };
     let message = client.resolve(&query, &info).await?.into_message().unwrap();
     assert_eq!(message.metadata.id, 7);

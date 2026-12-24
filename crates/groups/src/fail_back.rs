@@ -2,21 +2,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::Message;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::Failures;
+
 /// Uses the first resolver. If it fails, the next one takes over for all
-/// queries, until there was no failure for `reset_after`.
+/// queries, until there was no failure for `reset_after`, or for good.
 pub struct FailBack {
     id: String,
     resolvers: Vec<Arc<dyn Resolver>>,
-    /// If zero, every query starts with the first resolver.
-    reset_after: Duration,
-    /// Treat a SERVFAIL response as a failure.
-    servfail_error: bool,
+    /// If zero, every query starts with the first resolver. Without it, only
+    /// another failure changes the resolver.
+    reset_after: Option<Duration>,
+    criteria: Failures,
     state: Mutex<State>,
     routes: CounterMap,
     failures: CounterMap,
@@ -33,8 +35,8 @@ impl FailBack {
     pub fn new(
         id: impl Into<String>,
         resolvers: Vec<Arc<dyn Resolver>>,
-        reset_after: Duration,
-        servfail_error: bool,
+        reset_after: Option<Duration>,
+        criteria: Failures,
         metrics: &Metrics,
     ) -> Self {
         assert!(!resolvers.is_empty());
@@ -53,13 +55,16 @@ impl FailBack {
             id,
             resolvers,
             reset_after,
-            servfail_error,
+            criteria,
         }
     }
 
     fn active(&self) -> usize {
         let mut state = self.state.lock().unwrap();
-        if state.active != 0 && state.last_failure.elapsed() >= self.reset_after {
+        if state.active != 0
+            && let Some(reset_after) = self.reset_after
+            && state.last_failure.elapsed() >= reset_after
+        {
             info!(group = %self.id, resolver = self.resolvers[0].id(), "failing back");
             self.activate(&mut state, 0);
         }
@@ -68,7 +73,7 @@ impl FailBack {
 
     fn failed(&self, index: usize) {
         self.failures.inc(self.resolvers[index].id());
-        if self.reset_after.is_zero() {
+        if self.reset_after == Some(Duration::ZERO) {
             return;
         }
         let mut state = self.state.lock().unwrap();
@@ -86,18 +91,6 @@ impl FailBack {
         state.active = index;
         self.available.set((self.resolvers.len() - index) as i64);
     }
-
-    fn is_failure(&self, result: &Result<Answer, ResolveError>) -> bool {
-        match result {
-            Err(_) => true,
-            Ok(answer) => {
-                self.servfail_error
-                    && answer
-                        .message()
-                        .is_some_and(|m| m.metadata.response_code == ResponseCode::ServFail)
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -114,7 +107,7 @@ impl Resolver for FailBack {
             let resolver = &self.resolvers[index];
             self.routes.inc(resolver.id());
             last = resolver.resolve(query, client).await;
-            if !self.is_failure(&last) {
+            if !self.criteria.is_failure(&last) {
                 break;
             }
             self.failed(index);
@@ -125,6 +118,10 @@ impl Resolver for FailBack {
 
 #[cfg(test)]
 mod tests {
+    use hickory_proto::op::{Edns, ResponseCode};
+    use hickory_proto::rr::rdata::opt::EdnsOption;
+    use rdns_core::reply;
+
     use super::*;
     use crate::testing::{Fake, a, client, code};
 
@@ -134,15 +131,18 @@ mod tests {
         metrics: Metrics,
     }
 
-    fn setup(reset_after: u64, servfail_error: bool) -> Setup {
+    fn setup(reset_after: impl Into<Option<u64>>, servfail: bool) -> Setup {
         let metrics = Metrics::default();
         let fakes: Vec<_> = ["one", "two", "three"].map(Fake::new).into();
         let resolvers = fakes.iter().map(|f| f.clone() as Arc<dyn Resolver>);
         let group = FailBack::new(
             "g",
             resolvers.collect(),
-            Duration::from_secs(reset_after),
-            servfail_error,
+            reset_after.into().map(Duration::from_secs),
+            Failures {
+                servfail,
+                empty: false,
+            },
             &metrics,
         );
         Setup {
@@ -218,5 +218,42 @@ mod tests {
         s.ask().await.unwrap();
         s.ask().await.unwrap();
         assert_eq!(s.seen(), [2, 2, 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stays_with_the_next_one_without_reset() {
+        let s = setup(None, false);
+        s.fakes[0].fail();
+        s.ask().await.unwrap();
+        s.fakes[0].code(ResponseCode::NoError);
+        tokio::time::advance(Duration::from_secs(100_000)).await;
+        s.ask().await.unwrap();
+        assert_eq!(s.seen(), [1, 2, 0]);
+        s.fakes[1].fail();
+        s.fakes[2].fail();
+        s.ask().await.unwrap();
+        s.ask().await.unwrap();
+        assert_eq!(s.seen(), [2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn empty_answers_can_be_failures() {
+        let mut s = setup(0, false);
+        s.group.criteria.empty = true;
+        s.ask().await.unwrap();
+        assert_eq!(s.seen(), [1, 1, 1]);
+        // Unless the server says that it blocked the name.
+        for (code, seen) in [(15, [1, 0, 0]), (3, [1, 1, 1])] {
+            s.fakes[0].respond(move |query| {
+                let mut message = reply(query, ResponseCode::NoError);
+                let mut edns = Edns::new();
+                edns.options_mut()
+                    .insert(EdnsOption::Unknown(15, vec![0, code, b'x']));
+                message.set_edns(edns);
+                Ok(Message::from_vec(&message.to_vec().unwrap()).unwrap())
+            });
+            s.ask().await.unwrap();
+            assert_eq!(s.seen(), seen);
+        }
     }
 }

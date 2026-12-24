@@ -7,24 +7,35 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use hickory_proto::op::ResponseCode;
-use rdns_cache::{Backend, Cache, ValkeyOptions};
+use hickory_proto::rr::Name;
+use jiff::SignedDuration;
+use jiff::civil::{Time, Weekday};
+use rdns_cache::{
+    Backend, Cache, CacheFile, Prefetch, PrefetchOptions, RequestDedup, Shuffle, ValkeyOptions,
+    ValkeyServer,
+};
 use rdns_core::metrics::Metrics;
-use rdns_core::{Resolver, StaticResponder};
-use rdns_groups::rules::Format;
+use rdns_core::{Resolver, Service};
 use rdns_groups::{
-    Blocklist, EcsModifier, EcsOperation, FailBack, IpRateLimiter, Limit, Location, LogWriter,
-    QueryLog, Route, Router, Source, TenantRateLimiter, TtlModifier,
+    Blocklist, BlocklistOptions, ClientBlocklist, Conditions, DropAll, EcsModifier, EcsOperation,
+    EdnsModifier, ExtendedError, FailBack, Failures, Fastest, FastestTcp, Format, IpRateLimiter,
+    Limit, List, Lists, Location, LogFormat, LogWriter, NameLists, NetworkFormat, NetworkLists,
+    QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions, ResponseCollapse,
+    ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source, StaticOptions,
+    StaticResponder, Syslog, SyslogOptions, SyslogServer, Template, TenantRateLimiter,
+    TruncateRetry, TtlModifier, TtlSelect,
 };
 use rdns_upstream::{
     HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
     UdpOptions,
 };
+use regex::Regex;
 use rustls::pki_types::ServerName;
 
 use crate::admin::AdminListener;
 use crate::config::{
-    self, CacheBackend, Config, EcsOp, Group, HttpTransport, ListFormat, LogFormat, Upstream,
-    UpstreamProtocol,
+    self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next,
+    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
 };
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
@@ -36,8 +47,9 @@ const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Pipeline {
     pub listeners: Vec<Listener>,
     pub admin: Vec<AdminListener>,
-    /// They have to be started before queries are answered.
-    pub blocklists: Vec<Arc<Blocklist>>,
+    /// They have to be started before queries are answered, and stopped at the
+    /// end.
+    pub services: Vec<Arc<dyn Service>>,
 }
 
 /// Validates the configuration and builds everything it describes, without
@@ -48,7 +60,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         nodes: BTreeMap::new(),
         built: HashMap::new(),
         path: Vec::new(),
-        blocklists: Vec::new(),
+        services: Vec::new(),
         metrics: metrics.clone(),
         system_tls: None,
     };
@@ -78,7 +90,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     Ok(Pipeline {
         listeners,
         admin,
-        blocklists: builder.blocklists,
+        services: builder.services,
     })
 }
 
@@ -95,7 +107,12 @@ fn add_listener(
             address,
             resolver,
             allowed_net,
-        } => (address, resolver, allowed_net, Transport::Udp),
+        } => (
+            address.with_default(53),
+            resolver,
+            allowed_net,
+            Transport::Udp,
+        ),
         config::Listener::Tcp {
             address,
             resolver,
@@ -107,7 +124,7 @@ fn add_listener(
                 tls: None,
                 http: None,
             };
-            (address, resolver, allowed_net, transport)
+            (address.with_default(53), resolver, allowed_net, transport)
         }
         config::Listener::Dot {
             address,
@@ -124,7 +141,7 @@ fn add_listener(
                 tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: None,
             };
-            (address, resolver, allowed_net, transport)
+            (address.with_default(853), resolver, allowed_net, transport)
         }
         config::Listener::Doq {
             address,
@@ -139,7 +156,7 @@ fn add_listener(
                 tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
                 http: None,
             };
-            (address, resolver, allowed_net, transport)
+            (address.with_default(853), resolver, allowed_net, transport)
         }
         config::Listener::Doh {
             address,
@@ -173,7 +190,7 @@ fn add_listener(
                 }
                 (HttpTransport::Quic, None) => bail!("no-tls doesn't work over QUIC"),
             };
-            (address, resolver, allowed_net, transport)
+            (address.with_default(443), resolver, allowed_net, transport)
         }
         config::Listener::Admin {
             address,
@@ -188,7 +205,7 @@ fn add_listener(
             };
             admin.push(AdminListener {
                 id,
-                address,
+                address: address.with_default(443),
                 allowed_net,
                 tls,
                 metrics,
@@ -255,7 +272,7 @@ struct Builder {
     built: HashMap<String, Arc<dyn Resolver>>,
     /// What is being built, outermost first.
     path: Vec<String>,
-    blocklists: Vec<Arc<Blocklist>>,
+    services: Vec<Arc<dyn Service>>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -419,17 +436,10 @@ impl Builder {
         ensure!(!router.routes.is_empty(), "there are no routes");
         let mut routes = Vec::new();
         for route in router.routes {
-            let names = route.record_type.into_iter().chain(route.types);
-            let types = names
-                .map(|name| {
-                    name.to_uppercase()
-                        .parse()
-                        .with_context(|| format!("invalid record type {name:?}"))
-                })
-                .collect::<anyhow::Result<_>>()?;
+            let resolver = self.resolver(&route.resolver)?;
             routes.push(Route {
-                types,
-                resolver: self.resolver(&route.resolver)?,
+                conditions: conditions(route)?,
+                resolver,
             });
         }
         Ok(Arc::new(Router::new(id, routes, &self.metrics)))
@@ -437,9 +447,14 @@ impl Builder {
 
     fn group(&mut self, id: &str, group: Group) -> anyhow::Result<Arc<dyn Resolver>> {
         Ok(match group {
-            Group::StaticResponder { rcode } => {
-                Arc::new(StaticResponder::new(id, response_code(rcode)?))
+            Group::StaticResponder(answer) => {
+                Arc::new(StaticResponder::new(id, static_options(answer)?)?)
             }
+            Group::StaticTemplate(answer) => Arc::new(StaticResponder::from_templates(
+                id,
+                static_options(answer)?,
+            )?),
+            Group::Drop {} => Arc::new(DropAll::new(id)),
             Group::RateLimiter {
                 resolvers,
                 limit_resolver,
@@ -478,42 +493,121 @@ impl Builder {
                 blocklist_source,
                 blocklist,
                 blocklist_format,
+                allowlist_resolver,
+                allowlist_refresh,
+                allowlist_source,
+                allowlist,
+                allowlist_format,
+                edns0_ede,
             } => {
-                let mut sources = Vec::new();
-                if !blocklist.is_empty() {
-                    sources.push(Source {
-                        location: Location::Inline(blocklist),
-                        format: list_format(blocklist_format),
-                        allow_failure: false,
-                    });
+                let sources = name_sources(id, blocklist, blocklist_format, blocklist_source)
+                    .context("blocklist")?;
+                let allowed = name_sources(id, allowlist, allowlist_format, allowlist_source)
+                    .context("allowlist")?;
+                ensure!(
+                    !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
+                    "there is no allowlist"
+                );
+                let mut allowlist = None;
+                if !allowed.is_empty() {
+                    allowlist = Some(self.lists(id, allowed, allowlist_refresh)?);
                 }
-                for list in blocklist_source {
-                    let is_url = ["http://", "https://"]
-                        .iter()
-                        .any(|scheme| list.source.starts_with(scheme));
-                    sources.push(Source {
-                        location: if is_url {
-                            Location::Http(list.source)
-                        } else {
-                            Location::File(list.source.into())
-                        },
-                        format: list_format(list.format),
-                        allow_failure: list.allow_failure,
-                    });
-                }
-                ensure!(!sources.is_empty(), "there is no blocklist");
-                let refresh =
-                    (blocklist_refresh > 0).then(|| Duration::from_secs(blocklist_refresh));
-                let blocklist = Arc::new(Blocklist::new(
+                let options = BlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    allowlist,
+                    on_allowed: self.optional(allowlist_resolver)?,
+                    error: extended_error(edns0_ede)?,
+                };
+                self.blocklist(id, &resolvers, sources, blocklist_refresh, options)?
+            }
+            Group::OldBlocklist {
+                resolvers,
+                blocklist,
+                source,
+                format,
+                refresh,
+            } => {
+                let format = format.context("format is needed")?;
+                let source = source.map(|source| config::List {
+                    name: Some(id.to_owned()),
+                    format,
+                    source,
+                    allow_failure: false,
+                });
+                let source = source.into_iter().collect();
+                let sources = name_sources(id, blocklist, Some(format), source)?;
+                let options = BlocklistOptions::default();
+                self.blocklist(id, &resolvers, sources, refresh, options)?
+            }
+            Group::ResponseBlocklistIp {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                filter,
+                inverted,
+                edns0_ede,
+            } => {
+                let sources = network_sources(id, blocklist, blocklist_format, blocklist_source);
+                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh)?;
+                let options = ResponseBlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    filter,
+                    inverted,
+                    error: extended_error(edns0_ede)?,
+                };
+                Arc::new(ResponseBlocklist::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    ResponseLists::Networks(lists),
+                    options,
+                ))
+            }
+            Group::ResponseBlocklistName {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                inverted,
+                edns0_ede,
+            } => {
+                let sources = name_sources(id, blocklist, blocklist_format, blocklist_source)?;
+                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
+                let options = ResponseBlocklistOptions {
+                    on_match: self.optional(blocklist_resolver)?,
+                    filter: false,
+                    inverted,
+                    error: extended_error(edns0_ede)?,
+                };
+                Arc::new(ResponseBlocklist::new(
+                    id,
+                    self.resolver(&resolvers.0)?,
+                    ResponseLists::Names(lists),
+                    options,
+                ))
+            }
+            Group::ClientBlocklist {
+                resolvers,
+                blocklist_resolver,
+                blocklist_refresh,
+                blocklist_source,
+                blocklist,
+                blocklist_format,
+                use_ecs,
+            } => {
+                let sources = network_sources(id, blocklist, blocklist_format, blocklist_source);
+                Arc::new(ClientBlocklist::new(
                     id,
                     self.resolver(&resolvers.0)?,
                     self.optional(blocklist_resolver)?,
-                    sources,
-                    refresh,
+                    self.lists(id, sources, blocklist_refresh)?,
+                    use_ecs,
                     &self.metrics,
-                ));
-                self.blocklists.push(blocklist.clone());
-                blocklist
+                ))
             }
             Group::Cache {
                 resolvers,
@@ -521,8 +615,27 @@ impl Builder {
                 cache_rcode_max_ttl,
                 cache_prefetch_trigger,
                 cache_prefetch_eligible,
+                cache_answer_shuffle,
+                cache_harden_below_nxdomain,
+                cache_flush_query,
+                cache_size,
                 backend,
             } => {
+                ensure!(
+                    cache_size.is_none() || backend.is_none(),
+                    "cache-size has no effect with a backend"
+                );
+                let backend = backend.unwrap_or(CacheBackend::Memory {
+                    size: cache_size.unwrap_or_default(),
+                    filename: None,
+                    save_interval: 0,
+                });
+                let flush_query = cache_flush_query.map(|name| {
+                    let parsed = Name::from_ascii(&name);
+                    let mut parsed = parsed.with_context(|| format!("invalid name {name:?}"))?;
+                    parsed.set_fqdn(true);
+                    anyhow::Ok(parsed)
+                });
                 let mut rcode_max_ttl = HashMap::new();
                 for (code, ttl) in cache_rcode_max_ttl {
                     let number = code.parse().with_context(|| {
@@ -536,12 +649,46 @@ impl Builder {
                     rcode_max_ttl,
                     prefetch_trigger: cache_prefetch_trigger,
                     prefetch_eligible: cache_prefetch_eligible,
+                    shuffle: cache_answer_shuffle.map(|shuffle| match shuffle {
+                        config::Shuffle::Random => Shuffle::Random,
+                        config::Shuffle::RoundRobin => Shuffle::RoundRobin,
+                    }),
+                    harden_below_nxdomain: cache_harden_below_nxdomain,
+                    flush_query: flush_query.transpose()?,
                 };
                 let next = self.resolver(&resolvers.0)?;
-                Arc::new(Cache::new(id, next, options, &self.metrics)?)
+                let cache = Arc::new(Cache::new(id, next, options, &self.metrics)?);
+                self.services.push(cache.clone());
+                cache
+            }
+            Group::Prefetch {
+                resolvers,
+                prefetch_window,
+                prefetch_threshold,
+                prefetch_cache_size,
+                prefetch_max_items: max_items,
+            } => {
+                let window = prefetch_window
+                    .parse::<SignedDuration>()
+                    .ok()
+                    .and_then(|window| Duration::try_from(window).ok())
+                    .filter(|window| !window.is_zero());
+                let counted = prefetch_cache_size.unwrap_or(3 * u64::from(max_items));
+                let options = PrefetchOptions {
+                    window: window
+                        .with_context(|| format!("invalid prefetch-window {prefetch_window:?}"))?,
+                    threshold: prefetch_threshold.max(1),
+                    counted: (counted > 0).then_some(counted),
+                    max_items: (max_items > 0).then_some(max_items as usize),
+                };
+                Arc::new(Prefetch::new(id, self.resolver(&resolvers.0)?, options))
+            }
+            Group::RequestDedup { resolvers } => {
+                Arc::new(RequestDedup::new(id, self.resolver(&resolvers.0)?))
             }
             Group::TtlModifier {
                 resolvers,
+                ttl_select,
                 ttl_min,
                 ttl_max,
             } => {
@@ -550,6 +697,14 @@ impl Builder {
                 Arc::new(TtlModifier::new(
                     id,
                     self.resolver(&resolvers.0)?,
+                    ttl_select.map(|select| match select {
+                        config::TtlSelect::Lowest => TtlSelect::Lowest,
+                        config::TtlSelect::Highest => TtlSelect::Highest,
+                        config::TtlSelect::Average => TtlSelect::Average,
+                        config::TtlSelect::First => TtlSelect::First,
+                        config::TtlSelect::Last => TtlSelect::Last,
+                        config::TtlSelect::Random => TtlSelect::Random,
+                    }),
                     ttl_min,
                     max,
                 ))
@@ -564,14 +719,15 @@ impl Builder {
                 ensure!(prefix4 <= 32, "ecs-prefix4 must not be over 32");
                 ensure!(prefix6 <= 128, "ecs-prefix6 must not be over 128");
                 ensure!(
-                    ecs_address.is_none() || matches!(ecs_op, EcsOp::Add),
+                    ecs_address.is_none() || matches!(ecs_op, EcsOp::Add | EcsOp::AddIfMissing),
                     "ecs-address only has an effect with ecs-op \"add\""
                 );
                 let operation = match ecs_op {
-                    EcsOp::Add => EcsOperation::Add {
+                    EcsOp::Add | EcsOp::AddIfMissing => EcsOperation::Add {
                         address: ecs_address,
                         prefix4,
                         prefix6,
+                        only_if_missing: matches!(ecs_op, EcsOp::AddIfMissing),
                     },
                     EcsOp::Privacy => EcsOperation::Privacy { prefix4, prefix6 },
                     EcsOp::Delete => EcsOperation::Delete,
@@ -582,42 +738,373 @@ impl Builder {
                     operation,
                 ))
             }
+            Group::EdnsModifier {
+                resolvers,
+                edns0_op,
+                edns0_code,
+                edns0_data,
+            } => {
+                let is_add = edns0_op == EdnsOp::Add;
+                ensure!(
+                    is_add || edns0_data.is_empty(),
+                    "edns0-data only has an effect with edns0-op \"add\""
+                );
+                let data = is_add.then_some(edns0_data);
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(EdnsModifier::new(id, next, edns0_code, data)?)
+            }
+            Group::Replace { resolvers, replace } => {
+                let rules = replace.into_iter().map(|rule| (rule.from, rule.to));
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(Replace::new(id, next, rules.collect())?)
+            }
+            Group::ResponseMinimize { resolvers } => {
+                Arc::new(ResponseMinimize::new(id, self.resolver(&resolvers.0)?))
+            }
+            Group::ResponseCollapse {
+                resolvers,
+                null_rcode,
+            } => {
+                let code = response_code(null_rcode)?;
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(ResponseCollapse::new(id, next, code))
+            }
+            Group::TruncateRetry {
+                resolvers,
+                retry_resolver,
+            } => Arc::new(TruncateRetry::new(
+                id,
+                self.resolver(&resolvers.0)?,
+                self.resolver(&retry_resolver)?,
+            )),
+            Group::FastestTcp {
+                resolvers,
+                port,
+                wait_all,
+                success_ttl_min,
+            } => Arc::new(FastestTcp::new(
+                id,
+                self.resolver(&resolvers.0)?,
+                port,
+                wait_all,
+                success_ttl_min,
+            )),
+            Group::RoundRobin { resolvers } => {
+                let resolvers = self.several(&resolvers)?;
+                Arc::new(RoundRobin::new(id, resolvers, &self.metrics))
+            }
+            Group::Fastest { resolvers } => Arc::new(Fastest::new(id, self.several(&resolvers)?)),
+            Group::Random {
+                resolvers,
+                reset_after,
+                servfail_error,
+                empty_error,
+            } => Arc::new(Random::new(
+                id,
+                self.several(&resolvers)?,
+                Duration::from_secs(reset_after),
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
+            Group::FailRotate {
+                resolvers,
+                servfail_error,
+                empty_error,
+            } => Arc::new(FailBack::new(
+                id,
+                self.several(&resolvers)?,
+                None,
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
             Group::FailBack {
                 resolvers,
                 reset_after,
                 servfail_error,
-            } => {
-                ensure!(!resolvers.is_empty(), "there are no resolvers");
-                let resolvers = resolvers
-                    .iter()
-                    .map(|id| self.resolver(id))
-                    .collect::<anyhow::Result<_>>()?;
-                Arc::new(FailBack::new(
-                    id,
-                    resolvers,
-                    Duration::from_secs(reset_after),
-                    servfail_error,
-                    &self.metrics,
-                ))
-            }
+                empty_error,
+            } => Arc::new(FailBack::new(
+                id,
+                self.several(&resolvers)?,
+                Some(Duration::from_secs(reset_after)),
+                Failures {
+                    servfail: servfail_error,
+                    empty: empty_error,
+                },
+                &self.metrics,
+            )),
             Group::QueryLog {
                 resolvers,
-                output_format: LogFormat::Json,
+                output_format,
                 output_file,
             } => {
                 let next = self.resolver(&resolvers.0)?;
+                let format = match output_format {
+                    config::LogFormat::Text => LogFormat::Text,
+                    config::LogFormat::Json => LogFormat::Json,
+                };
                 let writer = LogWriter::new(id, output_file.as_deref(), &self.metrics)
                     .context("can't open output-file")?;
-                Arc::new(QueryLog::new(id, next, writer))
+                Arc::new(QueryLog::new(id, next, format, writer))
+            }
+            Group::Syslog {
+                resolvers,
+                network,
+                address,
+                priority,
+                tag,
+                log_request,
+                log_response,
+                verbose,
+            } => {
+                ensure!(
+                    log_request || log_response,
+                    "neither log-request nor log-response is set"
+                );
+                ensure!(
+                    log_response || !verbose,
+                    "verbose has no effect without log-response"
+                );
+                let server = match (network, address) {
+                    (None, None) => SyslogServer::Local,
+                    (Some(SyslogNetwork::Unix), Some(path)) => SyslogServer::Unix(path.into()),
+                    (Some(SyslogNetwork::Udp), Some(address)) => {
+                        let (host, port) = split_address(&address, 514)?;
+                        SyslogServer::Udp(host, port)
+                    }
+                    (Some(SyslogNetwork::Tcp), Some(address)) => {
+                        let (host, port) = split_address(&address, 514)?;
+                        SyslogServer::Tcp(host, port)
+                    }
+                    _ => bail!("both network and address are needed, or neither"),
+                };
+                let options = SyslogOptions {
+                    server,
+                    severity: priority as u8,
+                    tag,
+                    log_request,
+                    log_response,
+                    verbose,
+                };
+                let next = self.resolver(&resolvers.0)?;
+                Arc::new(Syslog::new(id, next, options, &self.metrics)?)
             }
         })
     }
+
+    fn several(&mut self, ids: &[String]) -> anyhow::Result<Vec<Arc<dyn Resolver>>> {
+        ensure!(!ids.is_empty(), "there are no resolvers");
+        ids.iter().map(|id| self.resolver(id)).collect()
+    }
+
+    /// Lists for this group, which are loaded when the server starts.
+    fn lists<T: List>(
+        &mut self,
+        id: &str,
+        sources: Vec<Source<T::Format>>,
+        refresh: u64,
+    ) -> anyhow::Result<Arc<Lists<T>>> {
+        ensure!(!sources.is_empty(), "there is no blocklist");
+        let refresh = (refresh > 0).then(|| Duration::from_secs(refresh));
+        let lists = Arc::new(Lists::new(id, sources, refresh));
+        self.services.push(lists.clone());
+        Ok(lists)
+    }
+
+    fn blocklist(
+        &mut self,
+        id: &str,
+        next: &Next,
+        sources: Vec<Source<Format>>,
+        refresh: u64,
+        options: BlocklistOptions,
+    ) -> anyhow::Result<Arc<dyn Resolver>> {
+        let lists = self.lists(id, sources, refresh)?;
+        let next = self.resolver(&next.0)?;
+        Ok(Arc::new(Blocklist::new(
+            id,
+            next,
+            lists,
+            options,
+            &self.metrics,
+        )))
+    }
+}
+
+fn conditions(route: config::Route) -> anyhow::Result<Conditions> {
+    let types = route.record_type.into_iter().chain(route.types);
+    let types = types.map(|name| {
+        let parsed = name.to_uppercase().parse();
+        parsed.with_context(|| format!("invalid record type {name:?}"))
+    });
+    let class = route.class.map(|name| {
+        rdns_groups::parse_class(&name).with_context(|| format!("invalid class {name:?}"))
+    });
+    let regex = |expression: Option<String>| {
+        let regex = expression.map(|e| Regex::new(&e)).transpose();
+        regex.context("invalid regular expression")
+    };
+    let name_regex = |expression: Option<String>| {
+        let regex = expression.map(|e| Conditions::name_regex(&e));
+        regex.transpose()
+    };
+    let minute = |time: Option<String>| {
+        let parse = |text: String| {
+            let time = Time::strptime("%H:%M", &text);
+            let time = time.with_context(|| format!("invalid time {text:?}"))?;
+            anyhow::Ok(time.hour() as u16 * 60 + time.minute() as u16)
+        };
+        time.map(parse).transpose()
+    };
+    Ok(Conditions {
+        types: types.collect::<anyhow::Result<_>>()?,
+        class: class.transpose()?,
+        name: name_regex(route.name)?,
+        source: route.source,
+        ecs_source: route.ecs_source,
+        weekdays: route
+            .weekdays
+            .iter()
+            .map(|day| weekday(day))
+            .collect::<anyhow::Result<_>>()?,
+        after: minute(route.after)?,
+        before: minute(route.before)?,
+        http_path: regex(route.doh_path)?,
+        listener: regex(route.listener)?,
+        server_name: name_regex(route.server_name)?,
+        invert: route.invert,
+    })
+}
+
+fn weekday(name: &str) -> anyhow::Result<Weekday> {
+    Ok(match name {
+        "mon" => Weekday::Monday,
+        "tue" => Weekday::Tuesday,
+        "wed" => Weekday::Wednesday,
+        "thu" => Weekday::Thursday,
+        "fri" => Weekday::Friday,
+        "sat" => Weekday::Saturday,
+        "sun" => Weekday::Sunday,
+        _ => bail!("invalid weekday {name:?}"),
+    })
+}
+
+fn static_options(answer: config::StaticAnswer) -> anyhow::Result<StaticOptions> {
+    Ok(StaticOptions {
+        code: response_code(answer.rcode)?,
+        answer: answer.answer,
+        ns: answer.ns,
+        extra: answer.extra,
+        truncate: answer.truncate,
+        error: extended_error(answer.edns0_ede)?,
+    })
+}
+
+fn extended_error(error: Option<config::ExtendedError>) -> anyhow::Result<Option<ExtendedError>> {
+    let build = |error: config::ExtendedError| {
+        anyhow::Ok(ExtendedError {
+            code: error.code,
+            text: Template::parse(&error.text)
+                .with_context(|| format!("invalid edns0-ede text {:?}", error.text))?,
+        })
+    };
+    error.map(build).transpose()
+}
+
+fn location(source: &str) -> Location {
+    let is_url = ["http://", "https://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    if is_url {
+        Location::Http(source.to_owned())
+    } else {
+        Location::File(source.into())
+    }
+}
+
+/// Rules in the configuration are a source as well.
+fn inline<F>(id: &str, rules: Vec<String>, format: F) -> Source<F> {
+    Source {
+        name: id.to_owned(),
+        location: Location::Inline(rules),
+        format,
+        allow_failure: false,
+    }
+}
+
+fn name_sources(
+    id: &str,
+    rules: Vec<String>,
+    format: Option<ListFormat>,
+    lists: Vec<config::List>,
+) -> anyhow::Result<Vec<Source<Format>>> {
+    let format_of = |format| match format {
+        ListFormat::Domain => Format::Domain,
+        ListFormat::Hosts => Format::Hosts,
+    };
+    let mut sources = Vec::new();
+    if !rules.is_empty() {
+        // In RouteDNS it would be the one that isn't supported yet.
+        let format = format.context("the format of the rules is needed")?;
+        sources.push(inline(id, rules, format_of(format)));
+    }
+    sources.extend(lists.into_iter().map(|list| Source {
+        location: location(&list.source),
+        name: list.name.unwrap_or(list.source),
+        format: format_of(list.format),
+        allow_failure: list.allow_failure,
+    }));
+    Ok(sources)
+}
+
+fn network_sources(
+    id: &str,
+    rules: Vec<String>,
+    format: config::NetworkFormat,
+    lists: Vec<config::NetworkList>,
+) -> Vec<Source<NetworkFormat>> {
+    let format_of = |format| match format {
+        config::NetworkFormat::Cidr => NetworkFormat::Cidr,
+    };
+    let mut sources = Vec::new();
+    if !rules.is_empty() {
+        sources.push(inline(id, rules, format_of(format)));
+    }
+    sources.extend(lists.into_iter().map(|list| Source {
+        location: location(&list.source),
+        name: list.name.unwrap_or(list.source),
+        format: format_of(list.format),
+        allow_failure: list.allow_failure,
+    }));
+    sources
 }
 
 fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
     Ok(match backend {
-        CacheBackend::Memory { size } => Backend::Memory((size > 0).then_some(size)),
+        CacheBackend::Memory {
+            size,
+            filename,
+            save_interval,
+        } => {
+            ensure!(
+                filename.is_some() || save_interval == 0,
+                "save-interval has no effect without filename"
+            );
+            Backend::Memory {
+                capacity: (size > 0).then_some(size),
+                file: filename.map(|path| CacheFile {
+                    path,
+                    save_interval: (save_interval > 0).then(|| Duration::from_secs(save_interval)),
+                }),
+            }
+        }
         CacheBackend::Redis {
+            redis_network,
             redis_address,
             redis_username,
             redis_password,
@@ -625,12 +1112,17 @@ fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
             redis_key_prefix,
             redis_sync_set,
         } => {
-            let (host, port) = split_address(&redis_address, 6379)?;
+            let server = match redis_network {
+                RedisNetwork::Tcp => {
+                    let (host, port) = split_address(&redis_address, 6379)?;
+                    ValkeyServer::Tcp(host, port)
+                }
+                RedisNetwork::Unix => ValkeyServer::Unix(redis_address.into()),
+            };
             let password =
                 redis_password.map(|text| from_environment(text, |n| std::env::var(n).ok()));
             Backend::Valkey(ValkeyOptions {
-                host,
-                port,
+                server,
                 username: redis_username,
                 password: password.transpose().context("redis-password")?,
                 database: redis_db.into(),
@@ -664,13 +1156,6 @@ fn limit(requests: u32, window: u64) -> anyhow::Result<Limit> {
     ensure!(requests > 0, "requests must not be 0");
     ensure!(window > 0, "window must not be 0");
     Ok(Limit { requests, window })
-}
-
-fn list_format(format: ListFormat) -> Format {
-    match format {
-        ListFormat::Domain => Format::Domain,
-        ListFormat::Hosts => Format::Hosts,
-    }
 }
 
 /// Splits `host`, `host:port`, `[v6]` or `[v6]:port`.
@@ -724,7 +1209,7 @@ mod tests {
         let pipeline = build(Config::parse(&text).unwrap()).unwrap();
         assert_eq!(pipeline.listeners.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
-        assert_eq!(pipeline.blocklists.len(), 3);
+        assert_eq!(pipeline.services.len(), 7);
     }
 
     #[test]
@@ -732,6 +1217,35 @@ mod tests {
         let text = include_str!("../../../examples/listeners.toml");
         let pipeline = build(Config::parse(text).unwrap()).unwrap();
         assert_eq!(pipeline.listeners.len(), 7);
+    }
+
+    #[test]
+    fn groups_example_is_valid() {
+        let text = include_str!("../../../examples/groups.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.listeners.len(), 2);
+        // Lists of clients, names, addresses, aliases, exceptions and two caches.
+        assert_eq!(pipeline.services.len(), 7);
+    }
+
+    #[test]
+    fn addresses_of_listeners() {
+        let parse = |text: &str| config::ListenAddress::try_from(text.to_owned());
+        for (text, expected) in [
+            ("192.0.2.1:54", "192.0.2.1:54"),
+            ("192.0.2.1", "192.0.2.1:53"),
+            ("[2001:db8::1]:54", "[2001:db8::1]:54"),
+            ("2001:db8::1", "[2001:db8::1]:53"),
+        ] {
+            let address = parse(text).unwrap().with_default(53);
+            assert_eq!(address, expected.parse().unwrap(), "{text}");
+        }
+        let every = parse(":54").unwrap().with_default(53);
+        assert!(every.ip().is_unspecified());
+        assert_eq!(every.port(), 54);
+        for text in ["", ":", ":x", "localhost:53", "192.0.2.1:x"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -804,6 +1318,58 @@ mod tests {
                 "NXDOMAIN",
             ),
             ("type = 'fail-back'\nresolvers = ['c', 'd']", "b -> d -> b"),
+            ("type = 'random'\nresolvers = []", "no resolvers"),
+            (
+                "type = 'blocklist-v2'\nresolvers = ['c']\nblocklist = ['a']",
+                "format",
+            ),
+            (
+                "type = 'blocklist'\nresolvers = ['c']\nsource = 'a'",
+                "format",
+            ),
+            (
+                "type = 'blocklist-v2'\nresolvers = ['c']\nblocklist = ['a']\n\
+                 blocklist-format = 'domain'\nallowlist-resolver = 'c'",
+                "no allowlist",
+            ),
+            (
+                "type = 'client-blocklist'\nresolvers = ['c']",
+                "no blocklist",
+            ),
+            (
+                "type = 'cache'\nresolvers = ['c']\ncache-size = 1\nbackend = { type = 'memory' }",
+                "cache-size",
+            ),
+            (
+                "type = 'cache'\nresolvers = ['c']\nbackend = { type = 'memory', save-interval = 1 }",
+                "save-interval",
+            ),
+            (
+                "type = 'prefetch'\nresolvers = ['c']\nprefetch-window = '-1h'",
+                "prefetch-window",
+            ),
+            (
+                "type = 'edns0-modifier'\nresolvers = ['c']\nedns0-op = 'delete'\n\
+                 edns0-code = 1\nedns0-data = [1]",
+                "edns0-data",
+            ),
+            (
+                "type = 'replace'\nresolvers = ['c']\nreplace = [{ from = '(', to = '' }]",
+                "(",
+            ),
+            (
+                "type = 'static-responder'\nanswer = ['IN A nonsense']",
+                "nonsense",
+            ),
+            (
+                "type = 'static-template'\nanswer = ['{{ .Nonsense }}']",
+                "Nonsense",
+            ),
+            (
+                "type = 'syslog'\nresolvers = ['c']\nlog-request = true\naddress = 'a'",
+                "network",
+            ),
+            ("type = 'syslog'\nresolvers = ['c']", "log-request"),
         ] {
             let text = format!(
                 "{LISTENER}\n[groups.b]\n{group}\n[groups.c]\ntype = 'static-responder'\n\
@@ -814,6 +1380,25 @@ mod tests {
         }
         let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";
         assert!(error(&format!("{LISTENER}\n{twice}")).contains("more than once"));
+    }
+
+    #[test]
+    fn rejects_invalid_routes() {
+        for (condition, expected) in [
+            ("type = 'NOTHING'", "NOTHING"),
+            ("class = 'XX'", "XX"),
+            ("name = '('", "regular expression"),
+            ("listener = '('", "regular expression"),
+            ("weekdays = ['monday']", "monday"),
+            ("after = '25:00'", "25:00"),
+            ("before = 'noon'", "noon"),
+        ] {
+            let error = error(&format!(
+                "{LISTENER}\n[routers.b]\nroutes = [{{ {condition}, resolver = 'c' }}]\n\
+                 [groups.c]\ntype = 'drop'"
+            ));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]

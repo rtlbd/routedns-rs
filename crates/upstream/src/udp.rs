@@ -210,6 +210,8 @@ mod tests {
             source_ip: "192.0.2.1".parse().unwrap(),
             tenant: None,
             listener: "test".into(),
+            server_name: None,
+            http_path: None,
         };
         for (name, sent) in [("a.", 1), ("lost.", 2), ("forged.", 1), ("long.", 2)] {
             let mut query = Message::query();

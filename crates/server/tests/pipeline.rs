@@ -10,7 +10,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use rdns_core::reply;
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use routedns_rs::config::Config;
-use routedns_rs::pipeline;
+use routedns_rs::pipeline::{self, Pipeline};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -89,6 +89,20 @@ async fn ask(
     (message.metadata.response_code, address)
 }
 
+async fn serve(pipeline: &mut Pipeline) -> (Vec<SocketAddr>, CancellationToken) {
+    for service in &pipeline.services {
+        service.clone().start().await.unwrap();
+    }
+    let shutdown = CancellationToken::new();
+    let mut addresses = Vec::new();
+    for listener in pipeline.listeners.drain(..) {
+        let listener = listener.bind().await.unwrap();
+        addresses.push(listener.local_addr().unwrap());
+        tokio::spawn(listener.serve(shutdown.clone()));
+    }
+    (addresses, shutdown)
+}
+
 #[tokio::test]
 async fn serves_tenants() {
     let [global, mail, bd1, bd2] = [
@@ -119,8 +133,8 @@ async fn serves_tenants() {
         ip-limit = {{ type = "rate-limiter", resolvers = ["tenant-limit"], limit-resolver = "refused", requests = 1000, window = 86400 }}
         tenant-limit = {{ type = "tenant-rate-limiter", resolvers = ["ads"], limit-resolver = "refused", requests = 3, window = 86400 }}
         ads = {{ type = "blocklist-v2", resolvers = ["router"], blocklist = ["0.0.0.0 ads.example"], blocklist-format = "hosts" }}
-        bd = {{ type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"] }}
-        bd-inactive = {{ type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"] }}
+        bd = {{ type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"], blocklist-format = "domain" }}
+        bd-inactive = {{ type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"], blocklist-format = "domain" }}
         global-cache = {{ type = "cache", resolvers = ["global"] }}
         bd-cache = {{ type = "cache", resolvers = ["bd-ttl"] }}
         bd-ttl = {{ type = "ttl-modifier", resolvers = ["bd-lb"], ttl-min = 300 }}
@@ -128,17 +142,8 @@ async fn serves_tenants() {
         "#,
         global.address, mail.address, bd1.address, bd2.address
     );
-    let pipeline = pipeline::build(Config::parse(&text).unwrap()).unwrap();
-    for list in &pipeline.blocklists {
-        list.start().await.unwrap();
-    }
-    let shutdown = CancellationToken::new();
-    let mut addresses = Vec::new();
-    for listener in pipeline.listeners {
-        let listener = listener.bind().await.unwrap();
-        addresses.push(listener.local_addr().unwrap());
-        tokio::spawn(listener.serve(shutdown.clone()));
-    }
+    let mut pipeline = pipeline::build(Config::parse(&text).unwrap()).unwrap();
+    let (addresses, shutdown) = serve(&mut pipeline).await;
     let [active, inactive] = addresses[..] else {
         panic!("expected two listeners")
     };
@@ -201,4 +206,86 @@ async fn serves_tenants() {
     assert_eq!(vars["routedns.listener.active-tcp.response"]["REFUSED"], 2);
     let other = client.get(url.replace("vars", "other")).send().await;
     assert_eq!(other.unwrap().status(), 404);
+}
+
+/// One path through many groups, and a cache that survives a restart.
+#[tokio::test]
+async fn combines_groups() {
+    let [a, b] = [upstream(1).await, upstream(2).await];
+    let file = format!("rdns-pipeline-{}.cache", std::process::id());
+    let file = std::env::temp_dir().join(file);
+    let text = format!(
+        r#"
+        [listeners.tcp]
+        protocol = "tcp"
+        address = "127.0.0.1:0"
+        resolver = "clients"
+        proxy-protocol = true
+
+        [resolvers]
+        a = {{ protocol = "tcp", address = "{}" }}
+        b = {{ protocol = "tcp", address = "{}" }}
+
+        [routers.router]
+        routes = [
+          {{ name = '^static\.', listener = "tcp", resolver = "static" }},
+          {{ source = "203.0.113.7/32", resolver = "rotate" }},
+          {{ types = ["A"], resolver = "names" }},
+          {{ resolver = "refused" }},
+        ]
+
+        [groups]
+        refused = {{ type = "static-responder", rcode = 5 }}
+        clients = {{ type = "client-blocklist", resolvers = ["router"], blocklist = ["203.0.113.66"] }}
+        static = {{ type = "static-template", answer = ["{{{{ .Question }}}} IN A 192.0.2.99"] }}
+        rotate = {{ type = "round-robin", resolvers = ["a", "b"] }}
+        names = {{ type = "blocklist-v2", resolvers = ["rename"], blocklist-format = "domain", blocklist = [".bad.example"], allowlist-format = "domain", allowlist = ["good.bad.example"] }}
+        rename = {{ type = "replace", resolvers = ["cache"], replace = [{{ from = "old", to = "new" }}] }}
+        cache = {{ type = "cache", resolvers = ["addresses"], backend = {{ type = "memory", filename = '{}' }} }}
+        addresses = {{ type = "response-blocklist-ip", resolvers = ["fail-rotate"], blocklist = ["192.0.2.2"], filter = true }}
+        fail-rotate = {{ type = "fail-rotate", resolvers = ["a", "b"], servfail-error = true }}
+        "#,
+        a.address,
+        b.address,
+        file.display()
+    );
+    let mut pipeline = pipeline::build(Config::parse(&text).unwrap()).unwrap();
+    let (addresses, shutdown) = serve(&mut pipeline).await;
+
+    use RecordType::{A, MX};
+    use ResponseCode::{NXDomain, NoError, Refused};
+    for (client, name, record_type, expected) in [
+        ("203.0.113.66", "x.example.", A, (Refused, None)),
+        ("203.0.113.1", "static.example.", A, (NoError, Some(99))),
+        ("203.0.113.7", "x.example.", A, (NoError, Some(1))),
+        ("203.0.113.7", "x.example.", A, (NoError, Some(2))),
+        ("203.0.113.1", "x.example.", MX, (Refused, None)),
+        ("203.0.113.1", "x.bad.example.", A, (NXDomain, None)),
+        ("203.0.113.1", "good.bad.example.", A, (NoError, Some(1))),
+        ("203.0.113.1", "new.example.", A, (NoError, Some(1))),
+        // It has another name behind `rename`, and is already in the cache.
+        ("203.0.113.1", "old.example.", A, (NoError, Some(1))),
+    ] {
+        let answer = ask(addresses[0], client, "t", name, record_type).await;
+        assert_eq!(answer, expected, "{client} {name} {record_type}");
+    }
+    assert_eq!(a.queries.load(Ordering::SeqCst), 3);
+
+    // The other server's address is filtered out of the answer.
+    a.rcode.store(2, Ordering::SeqCst);
+    let answer = ask(addresses[0], "203.0.113.1", "t", "other.example.", A).await;
+    assert_eq!(answer, (NXDomain, None));
+
+    shutdown.cancel();
+    for service in &pipeline.services {
+        service.stop().await;
+    }
+    let before = a.queries.load(Ordering::SeqCst) + b.queries.load(Ordering::SeqCst);
+    let mut pipeline = pipeline::build(Config::parse(&text).unwrap()).unwrap();
+    let (addresses, _) = serve(&mut pipeline).await;
+    let answer = ask(addresses[0], "203.0.113.1", "t", "new.example.", A).await;
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(answer, (NoError, Some(1)));
+    let after = a.queries.load(Ordering::SeqCst) + b.queries.load(Ordering::SeqCst);
+    assert_eq!(after, before, "it came from the file");
 }

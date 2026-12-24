@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hickory_proto::op::{Message, Query, ResponseCode};
@@ -14,6 +15,7 @@ pub struct Fake {
     id: String,
     respond: Mutex<Respond>,
     queries: Mutex<Vec<Message>>,
+    delay: Mutex<Duration>,
 }
 
 impl Fake {
@@ -22,6 +24,7 @@ impl Fake {
             id: id.into(),
             respond: Mutex::new(Box::new(|query| Ok(reply(query, ResponseCode::NoError)))),
             queries: Mutex::default(),
+            delay: Mutex::default(),
         })
     }
 
@@ -40,6 +43,10 @@ impl Fake {
         self.respond(|_| Err(ResolveError("down".into())));
     }
 
+    pub fn delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
     /// The queries received since the last call.
     pub fn take(&self) -> Vec<Message> {
         std::mem::take(&mut self.queries.lock().unwrap())
@@ -54,6 +61,10 @@ impl Resolver for Fake {
 
     async fn resolve(&self, query: &Message, _: &ClientInfo) -> Result<Answer, ResolveError> {
         self.queries.lock().unwrap().push(query.clone());
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let message = self.respond.lock().unwrap()(query)?;
         Ok(Answer::Upstream(UpstreamAnswer::new(message)))
     }
@@ -75,6 +86,8 @@ pub fn client(ip: &str, tenant: &str) -> ClientInfo {
         source_ip: FromStr::from_str(ip).unwrap(),
         tenant: TenantId::new(tenant),
         listener: "local-tcp".into(),
+        server_name: None,
+        http_path: None,
     }
 }
 

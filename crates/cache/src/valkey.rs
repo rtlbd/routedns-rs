@@ -3,8 +3,9 @@
 //! The server is only a help: when it is slow or gone, lookups quickly find
 //! nothing and queries go upstream.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use redis::aio::MultiplexedConnection;
 use redis::{Client, Cmd, ConnectionAddr, FromRedisValue, IntoConnectionInfo, RedisConnectionInfo};
@@ -12,7 +13,8 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
-use crate::{Entry, Key};
+use crate::entry::{Entry, VERSION};
+use crate::key::Key;
 
 /// A lookup that takes longer isn't worth waiting for.
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(100);
@@ -23,14 +25,15 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// Writes that nobody waits for.
 const MAX_BACKGROUND_WRITES: usize = 256;
 
-const VERSION: u8 = 1;
-const PREFETCHABLE: u8 = 1;
-/// Version, flags, time stored in milliseconds, lifetime in seconds.
-const HEADER: usize = 1 + 1 + 8 + 4;
+#[derive(Debug, Clone)]
+pub enum ValkeyServer {
+    /// Host and port.
+    Tcp(String, u16),
+    Unix(PathBuf),
+}
 
 pub struct ValkeyOptions {
-    pub host: String,
-    pub port: u16,
+    pub server: ValkeyServer,
     pub username: Option<String>,
     pub password: Option<String>,
     pub database: i64,
@@ -59,7 +62,12 @@ struct State {
 impl Valkey {
     /// Doesn't connect yet.
     pub(crate) fn new(options: ValkeyOptions) -> redis::RedisResult<Self> {
-        let address = format!("{}:{}", options.host, options.port);
+        let (address, server) = match options.server {
+            ValkeyServer::Tcp(host, port) => {
+                (format!("{host}:{port}"), ConnectionAddr::Tcp(host, port))
+            }
+            ValkeyServer::Unix(path) => (path.display().to_string(), ConnectionAddr::Unix(path)),
+        };
         let mut settings = RedisConnectionInfo::default().set_db(options.database);
         if let Some(username) = options.username {
             settings = settings.set_username(username);
@@ -67,7 +75,7 @@ impl Valkey {
         if let Some(password) = options.password {
             settings = settings.set_password(password);
         }
-        let server = ConnectionAddr::Tcp(options.host, options.port).into_connection_info()?;
+        let server = server.into_connection_info()?;
         Ok(Self {
             client: Client::open(server.set_redis_settings(settings))?,
             address,
@@ -80,14 +88,14 @@ impl Valkey {
 
     pub(crate) async fn get(self: &Arc<Self>, key: &Key) -> Option<Entry> {
         let value: Option<Vec<u8>> = self.run(Cmd::get(self.key(key))).await?;
-        decode(&value?)
+        Entry::decode(&value?)
     }
 
     pub(crate) async fn set(self: &Arc<Self>, key: &Key, entry: &Entry) {
         let mut command = redis::cmd("SET");
         command
             .arg(self.key(key))
-            .arg(encode(entry))
+            .arg(entry.encode())
             .arg("EX")
             .arg(entry.lifetime.as_secs());
         self.run::<()>(command).await;
@@ -96,6 +104,37 @@ impl Valkey {
     /// Number of keys in the database.
     pub(crate) async fn size(self: &Arc<Self>) -> Option<i64> {
         self.run(redis::cmd("DBSIZE")).await
+    }
+
+    /// Deletes all answers with our prefix.
+    pub(crate) async fn flush(self: &Arc<Self>) {
+        let mut pattern = String::new();
+        for c in self.key_prefix.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '\\' | '^') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        pattern += &format!("rs{VERSION}:*");
+        let mut cursor = 0;
+        loop {
+            let mut scan = redis::cmd("SCAN");
+            scan.arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1000);
+            let Some((next, keys)) = self.run::<(u64, Vec<Vec<u8>>)>(scan).await else {
+                return;
+            };
+            if !keys.is_empty() {
+                self.run::<()>(redis::cmd("UNLINK").arg(keys).clone()).await;
+            }
+            if next == 0 {
+                return;
+            }
+            cursor = next;
+        }
     }
 
     /// The name comes last because it is the only part that can contain any
@@ -185,41 +224,6 @@ impl Valkey {
     }
 }
 
-fn since_epoch() -> Duration {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.unwrap_or_default()
-}
-
-fn encode(entry: &Entry) -> Vec<u8> {
-    let stored = since_epoch().saturating_sub(entry.stored.elapsed());
-    let mut value = Vec::with_capacity(HEADER + entry.wire.len());
-    value.push(VERSION);
-    value.push(if entry.prefetchable { PREFETCHABLE } else { 0 });
-    value.extend((stored.as_millis() as u64).to_be_bytes());
-    value.extend((entry.lifetime.as_secs() as u32).to_be_bytes());
-    value.extend(&entry.wire);
-    value
-}
-
-fn decode(value: &[u8]) -> Option<Entry> {
-    let (header, wire) = value.split_first_chunk::<HEADER>()?;
-    let [version, flags, rest @ ..] = header;
-    if *version != VERSION {
-        return None;
-    }
-    let (stored, lifetime) = rest.split_first_chunk::<8>()?;
-    let stored = Duration::from_millis(u64::from_be_bytes(*stored));
-    let lifetime = u32::from_be_bytes(lifetime.try_into().ok()?);
-    // The clock may have been set back since.
-    let age = since_epoch().saturating_sub(stored);
-    Some(Entry {
-        wire: wire.into(),
-        stored: Instant::now().checked_sub(age)?,
-        lifetime: Duration::from_secs(lifetime.into()),
-        prefetchable: flags & PREFETCHABLE != 0,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use hickory_proto::rr::{DNSClass, RecordType};
@@ -229,8 +233,7 @@ mod tests {
 
     fn valkey(port: u16) -> Arc<Valkey> {
         let options = ValkeyOptions {
-            host: "127.0.0.1".into(),
-            port,
+            server: ValkeyServer::Tcp("127.0.0.1".into(), port),
             username: None,
             password: None,
             database: 0,
@@ -258,28 +261,6 @@ mod tests {
         let subnet = Some(("2001:db8::".parse().unwrap(), 48));
         let expected = "p-rs1:1:28:10:2001:db8::/48:a.example.";
         assert_eq!(valkey.key(&key(subnet)), expected);
-    }
-
-    #[test]
-    fn values_keep_the_age() {
-        let entry = Entry {
-            wire: [1, 2, 3].into(),
-            stored: Instant::now() - Duration::from_secs(50),
-            lifetime: Duration::from_secs(300),
-            prefetchable: true,
-        };
-        let value = encode(&entry);
-        let decoded = decode(&value).unwrap();
-        assert_eq!(decoded.wire, entry.wire);
-        assert_eq!(decoded.lifetime, entry.lifetime);
-        assert!(decoded.prefetchable);
-        let age = decoded.stored.elapsed().as_secs_f64();
-        assert!((49.9..51.0).contains(&age), "{age}");
-
-        assert!(decode(&value[..HEADER - 1]).is_none());
-        let mut other_version = value;
-        other_version[0] = 9;
-        assert!(decode(&other_version).is_none());
     }
 
     #[tokio::test]

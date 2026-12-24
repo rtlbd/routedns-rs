@@ -13,8 +13,8 @@ admin = { protocol = "admin", address = "0.0.0.0:443", server-crt = "/certs/cert
 query-log = { type = "query-log", resolvers = ["tenant-rate-limit"], output-format = "json" }
 tenant-rate-limit = { type = "tenant-rate-limiter", resolvers = ["adblock"], requests = 5, window = 86400 }
 adblock = { type = "blocklist-v2", resolvers = ["bd-split"], blocklist = ["0.0.0.0 ads.example"], blocklist-format = "hosts" }
-bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"] }
-bd-split-inactive = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"] }
+bd-split = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "bd-cache", blocklist = [".bd"], blocklist-format = "domain" }
+bd-split-inactive = { type = "blocklist-v2", resolvers = ["global-cache"], blocklist-resolver = "nxdomain", blocklist = [".bd"], blocklist-format = "domain" }
 nxdomain = { type = "static-responder", rcode = 3 }
 global-cache = { type = "cache", resolvers = ["global-cache-valkey"] }
 bd-cache = { type = "cache", resolvers = ["bd-cache-valkey"] }

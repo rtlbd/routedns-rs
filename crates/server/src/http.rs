@@ -149,6 +149,7 @@ pub(crate) async fn respond(
         return status(StatusCode::BAD_REQUEST);
     };
     let mut client = client.clone();
+    client.http_path = Some(head.uri.path().into());
     if let Some(ip) = http.forwarded_for(client.source_ip, &head.headers) {
         client.source_ip = ip;
     }

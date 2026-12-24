@@ -16,6 +16,7 @@ redis.workspace = true
 async-trait.workspace = true
 hickory-proto.workspace = true
 moka.workspace = true
+rand.workspace = true
 rdns-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -7,8 +7,8 @@ Proprietary: see [LICENSE](LICENSE).
 
 ## Status
 
-Phase 3. It has everything that the production pipeline needs, and the other
-common listeners. The image is tested behind HAProxy and with Valkey, but it
+Phase 4. It has everything that the production pipeline needs, the other common
+listeners, and the groups of RouteDNS except Lua. The image is tested behind HAProxy and with Valkey, but it
 hasn't run with the real upstream servers yet. Try it on staging first.
 
 | Phase | Content | State |
@@ -17,8 +17,8 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 1 | Rate limits, adblock and BD lists, MX/TXT routing, memory cache, BD fail-back, DoT upstreams, TTL limits, ECS, query log, metrics, expired tenants | done |
 | 2 | Valkey cache, request coalescing, prefetch, DoQ upstream | done |
 | 3 | Listeners and clients for UDP, DoT, DoH (HTTP/1.1, 2 and 3) and DoQ | done |
-| 4 | Other groups and modifiers | next |
-| 5 | Other blocklist formats | |
+| 4 | Other groups and modifiers, conditions of routes, cache options | done |
+| 5 | Other blocklist formats | next |
 | 6 | ODoH, DTLS, Lua | |
 
 ## Usage
@@ -31,7 +31,8 @@ cargo run --bin routedns-rs -- examples/static.toml           # refuses everythi
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
 needs the environment variable `VALKEY_PASSWORD`.
 [examples/listeners.toml](examples/listeners.toml) has every other kind of
-listener and client. `RUST_LOG=debug` shows why connections are closed.
+listener and client, and [examples/groups.toml](examples/groups.toml) every
+other group. `RUST_LOG=debug` shows why connections are closed.
 
 A tenant is only known from the PROXY protocol, so clients that connect to a
 listener directly, or over UDP or QUIC, have none. The number of connections
@@ -74,6 +75,8 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   the timeout, and asks over TCP if the response is truncated.
 - `bootstrap-resolver`, `ip-version`, `local-address` and `socks5-*` aren't
   supported yet, nor is `enable-0rtt` for DoH.
+- Without a port in the address, DoQ uses 853 and HTTP/3 uses 443, as in the
+  standards. RouteDNS uses 8853 and 1443.
 - When an upstream server closes the connection, unanswered queries are sent
   again on a new one instead of waiting for the timeout.
 - The cache ignores the case of names, and keeps answers with and without
@@ -96,14 +99,54 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
 - The type of an answer says whether it came from an upstream server. Only
   those can be cached, so a refusal for one client never reaches another.
 
+### Lists
+
+- The formats `regexp`, `mac`, `location` and `asn` aren't supported yet, nor
+  are `cache-dir` and `location-db`.
+- `blocklist` and `allowlist` need a format. In RouteDNS they are regular
+  expressions without one. `allowlist-format` is respected; RouteDNS uses
+  `blocklist-format` for both.
+- `response-blocklist-name` also checks the target of SVCB and HTTPS records.
+- With `filter`, `response-blocklist-ip` leaves an answer alone that had no
+  records in the first place. RouteDNS turns it into NXDOMAIN.
+- `edns0-ede` also works in `response-blocklist-name`. A client only gets it if
+  its query had EDNS.
+
+### Groups
+
+- Names in routes and in `replace` don't depend on upper and lower case.
+- Templates are a subset of those in Go: fields, `if`/`else`, pipelines, and
+  the functions `replaceAll`, `trimPrefix`, `trimSuffix`, `split`, `join`,
+  `index`, `len`, `eq`, `ne`, `and`, `or` and `not`. There are no loops and
+  variables. Mistakes in templates and records are found by `--check`.
+- `random` tries a failed resolver again if all have failed, instead of giving
+  up until `reset-after`.
+- `fastest-tcp` ignores addresses that refuse the connection. In RouteDNS, one
+  of them can leave the answer as it was.
+- `ttl-select = "first"` takes the TTL of the first record. In RouteDNS it is
+  the one of the last.
+- `syslog` never delays answers. Lost lines are counted, as for the query log.
+- `prefetch` and `request-dedup` only act on answers from upstream servers.
+  When `prefetch-max-items` is reached, no more names are added.
+
+### Cache
+
+- `cache-flush-query` also works with Valkey, where RouteDNS deletes nothing.
+  It only deletes keys with the prefix of the group.
+- An answer that comes from `cache-harden-below-nxdomain` has the SOA record,
+  so clients can cache it. An alias to a missing name doesn't count.
+- The file of a cache in memory has its own format, is replaced as a whole, and
+  can only be read by the user of the server.
+- `gc-period`, `redis-max-retries` and `redis-*-backoff` aren't supported.
+
 ## Layout
 
 | Crate | Content |
 |---|---|
 | `crates/proxy-protocol` | PROXY v1/v2 parser and encoder, no I/O |
-| `crates/core` | `Resolver` trait, client info, answers, simple resolvers |
-| `crates/groups` | Rate limits, lists, router, fail-back, TTL and ECS modifiers, query log |
-| `crates/cache` | Memory and Valkey cache, shared queries, prefetch |
+| `crates/core` | `Resolver` and `Service` traits, client info, answers, metrics |
+| `crates/groups` | Rate limits, lists, router, choice of resolvers, modifiers, static answers, logs |
+| `crates/cache` | Memory and Valkey cache, cache file, shared queries, prefetch |
 | `crates/upstream` | Clients for DNS over UDP, TCP, TLS, HTTPS and QUIC |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
 | `deploy` | Compose file for routedns-core, image test |

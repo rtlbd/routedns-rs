@@ -9,7 +9,7 @@ use hickory_proto::op::OpCode;
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hyper::StatusCode;
 use hyper::body::{Buf, Bytes};
-use quinn::crypto::rustls::QuicServerConfig;
+use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig};
 use rdns_core::ClientInfo;
 use tokio::task::JoinSet;
@@ -102,15 +102,17 @@ async fn connection(
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let connecting = incoming.accept()?;
-    let client = listener.client(connecting.remote_address().ip());
+    let mut client = listener.client(connecting.remote_address().ip());
     if listener.transport.http().is_some() {
         let connection = timeout(listener.limits.handshake, connecting).await??;
+        client.server_name = server_name(&connection);
         return http3(listener, connection, client, shutdown).await;
     }
     let connection = match connecting.into_0rtt() {
         Ok((connection, _)) => connection,
         Err(connecting) => timeout(listener.limits.handshake, connecting).await??,
     };
+    client.server_name = server_name(&connection);
     listener.metrics.sessions.inc();
     let client = Arc::new(client);
     let mut queries = JoinSet::new();
@@ -137,6 +139,12 @@ async fn connection(
         connection.close(NO_ERROR.into(), b"");
     }
     Ok(result?)
+}
+
+/// The name that the client asked for.
+fn server_name(connection: &Connection) -> Option<Arc<str>> {
+    let data = connection.handshake_data()?.downcast::<HandshakeData>();
+    Some(data.ok()?.server_name?.into())
 }
 
 /// Answers the query of one stream.

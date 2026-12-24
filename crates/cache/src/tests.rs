@@ -1,10 +1,10 @@
 use std::sync::Mutex;
 
 use hickory_proto::op::{Edns, Query};
-use hickory_proto::rr::rdata::A;
-use hickory_proto::rr::rdata::opt::ClientSubnet;
-use hickory_proto::rr::{Name, RData, Record};
-use rdns_core::{policy_reply, reply};
+use hickory_proto::rr::RecordType;
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+use hickory_proto::rr::rdata::{A, CNAME};
+use rdns_core::reply;
 use tokio::time::advance;
 
 use super::*;
@@ -30,6 +30,32 @@ impl Resolver for Upstream {
     }
 }
 
+fn options() -> Options {
+    Options {
+        backend: Backend::Memory {
+            capacity: Some(100),
+            file: None,
+        },
+        negative_ttl: 300,
+        rcode_max_ttl: [(ResponseCode::ServFail, 60), (ResponseCode::NXDomain, 300)].into(),
+        prefetch_trigger: 10,
+        prefetch_eligible: 10,
+        shuffle: None,
+        harden_below_nxdomain: false,
+        flush_query: None,
+    }
+}
+
+fn client() -> ClientInfo {
+    ClientInfo {
+        source_ip: "192.0.2.1".parse().unwrap(),
+        tenant: None,
+        listener: "test".into(),
+        server_name: None,
+        http_path: None,
+    }
+}
+
 struct Setup {
     cache: Cache,
     upstream: Arc<Upstream>,
@@ -50,15 +76,8 @@ fn slow_setup(
         delay,
     });
     let metrics = Metrics::default();
-    let options = Options {
-        backend: Backend::Memory(Some(100)),
-        negative_ttl: 300,
-        rcode_max_ttl: [(ResponseCode::ServFail, 60), (ResponseCode::NXDomain, 300)].into(),
-        prefetch_trigger: 10,
-        prefetch_eligible: 10,
-    };
     Setup {
-        cache: Cache::new("c", upstream.clone(), options, &metrics).unwrap(),
+        cache: Cache::new("c", upstream.clone(), options(), &metrics).unwrap(),
         upstream,
         metrics,
     }
@@ -66,12 +85,7 @@ fn slow_setup(
 
 impl Setup {
     async fn ask(&self, query: &Message) -> Message {
-        let client = ClientInfo {
-            source_ip: "192.0.2.1".parse().unwrap(),
-            tenant: None,
-            listener: "test".into(),
-        };
-        let answer = self.cache.resolve(query, &client).await.unwrap();
+        let answer = self.cache.resolve(query, &client()).await.unwrap();
         answer.into_message().unwrap()
     }
 
@@ -218,7 +232,7 @@ async fn equal_queries_share_an_answer() {
     assert_eq!(message.queries, second.queries);
     assert_eq!(message.answers.len(), 1);
     assert_eq!(s.upstream_queries(), 2);
-    assert!(s.cache.inner.in_flight.lock().unwrap().is_empty());
+    assert!(s.cache.inner.flights.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -246,11 +260,7 @@ async fn an_answer_is_kept_when_the_client_leaves() {
 #[tokio::test(start_paused = true)]
 async fn a_panic_does_not_block_the_name() {
     let s = setup(|_| panic!("on purpose"));
-    let client = ClientInfo {
-        source_ip: "192.0.2.1".parse().unwrap(),
-        tenant: None,
-        listener: "test".into(),
-    };
+    let client = client();
     for _ in 0..2 {
         assert!(s.cache.resolve(&query("a."), &client).await.is_err());
     }
@@ -306,4 +316,197 @@ async fn short_answers_are_not_refreshed() {
     s.ask(&query).await;
     tokio::time::sleep(SECOND).await;
     assert_eq!(s.upstream_queries(), 1);
+}
+
+/// Like [`setup`], with other options.
+fn setup_with(
+    change: impl FnOnce(&mut Options),
+    respond: impl Fn(&Message) -> Answer + Send + Sync + 'static,
+) -> Setup {
+    let mut options = options();
+    change(&mut options);
+    let mut s = setup(respond);
+    s.cache = Cache::new("c", s.upstream.clone(), options, &s.metrics).unwrap();
+    s
+}
+
+/// An alias and three addresses.
+fn addresses(query: &Message) -> Answer {
+    let mut message = reply(query, ResponseCode::NoError);
+    let name = query.queries[0].name().clone();
+    let alias = RData::CNAME(CNAME(name.clone()));
+    let addresses = (1..=3).map(|last| RData::A(A::new(192, 0, 2, last)));
+    for data in std::iter::once(alias).chain(addresses) {
+        message.add_answer(Record::from_rdata(name.clone(), 600, data));
+    }
+    Answer::Upstream(UpstreamAnswer::new(message))
+}
+
+#[tokio::test]
+async fn changes_the_order_of_addresses() {
+    let order = |message: Message| -> Vec<u8> {
+        assert!(matches!(message.answers[0].data, RData::CNAME(_)));
+        let last = |r: &Record| match r.data {
+            RData::A(a) => a.0.octets()[3],
+            _ => panic!("not an address"),
+        };
+        message.answers[1..].iter().map(last).collect()
+    };
+    let s = setup_with(|o| o.shuffle = Some(Shuffle::RoundRobin), addresses);
+    let (a, b) = (query("a."), query("b."));
+    s.ask(&a).await;
+    s.ask(&b).await;
+    for expected in [[3, 1, 2], [2, 3, 1], [1, 2, 3], [3, 1, 2]] {
+        // Other names don't use up a turn.
+        for query in [&a, &b] {
+            assert_eq!(order(s.ask(query).await), expected);
+        }
+    }
+    let s = setup_with(|o| o.shuffle = Some(Shuffle::Random), addresses);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        seen.insert(order(s.ask(&a).await));
+    }
+    assert_eq!(seen.len(), 6);
+    assert_eq!(s.upstream_queries(), 1);
+}
+
+#[tokio::test]
+async fn nothing_exists_below_a_missing_name() {
+    let respond = |q: &Message| {
+        let name = q.queries[0].name().to_ascii();
+        let mut result = match name.as_str() {
+            "exists.test." => answer(q, ResponseCode::NoError, &[600]),
+            _ => answer(q, ResponseCode::NXDomain, &[]),
+        };
+        if name == "alias.test." {
+            let alias = addresses(q).into_message().unwrap().answers.remove(0);
+            result.message_mut().unwrap().add_answer(alias);
+        }
+        result
+    };
+    for harden in [true, false] {
+        let s = setup_with(|o| o.harden_below_nxdomain = harden, respond);
+        for name in ["missing.test.", "exists.test.", "alias.test."] {
+            s.ask(&query(name)).await;
+        }
+        let below = query("a.b.Missing.test.");
+        let message = s.ask(&below).await;
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(message.queries, below.queries);
+        assert_eq!(s.upstream_queries(), if harden { 3 } else { 4 });
+        let before = s.upstream_queries();
+        s.ask(&query("a.exists.test.")).await;
+        s.ask(&query("a.alias.test.")).await;
+        assert_eq!(s.upstream_queries(), before + 2);
+    }
+}
+
+#[tokio::test]
+async fn a_query_removes_all_answers() {
+    let flush = Name::from_ascii("flush.test.").unwrap();
+    let s = setup_with(|o| o.flush_query = Some(flush), addresses);
+    for _ in 0..2 {
+        s.ask(&query("a.")).await;
+        s.ask(&query("a.")).await;
+        let message = s.ask(&query("Flush.test.")).await;
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(message.answers.is_empty());
+    }
+    assert_eq!(s.upstream_queries(), 2);
+}
+
+#[tokio::test]
+async fn answers_survive_in_a_file() {
+    let path = std::env::temp_dir().join(format!("rdns-test-cache-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let file = CacheFile {
+        path: path.clone(),
+        save_interval: None,
+    };
+    let start = async || {
+        let backend = Backend::Memory {
+            capacity: None,
+            file: Some(file.clone()),
+        };
+        let s = setup_with(|o| o.backend = backend, addresses);
+        let cache = Arc::new(s.cache);
+        cache.clone().start().await.unwrap();
+        (cache, s.upstream)
+    };
+    let mut variants = vec![query("a."), query("b.test.")];
+    for address in ["192.0.2.0", "2001:db8::"] {
+        let mut subnet = query("a.");
+        subnet.metadata.checking_disabled = true;
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        let option = ClientSubnet::new(address.parse().unwrap(), 24, 0);
+        edns.options_mut().insert(EdnsOption::Subnet(option));
+        subnet.set_edns(edns);
+        variants.push(subnet);
+    }
+    let client = client();
+    for expected in [variants.len(), 0] {
+        let (cache, upstream) = start().await;
+        for variant in &variants {
+            let answer = cache.resolve(variant, &client).await.unwrap();
+            assert_eq!(answer.message().unwrap().answers.len(), 4);
+        }
+        assert_eq!(*upstream.queries.lock().unwrap(), expected);
+        cache.stop().await;
+    }
+    // Something else must not keep the server from starting.
+    std::fs::write(&path, b"rdns-cache-1\n\0\0\0\x09x").unwrap();
+    let (cache, upstream) = start().await;
+    cache.resolve(&variants[0], &client).await.unwrap();
+    assert_eq!(*upstream.queries.lock().unwrap(), 1);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dedup_shares_answers_but_keeps_none() {
+    let s = slow_setup(SECOND, addresses);
+    let dedup = RequestDedup::new("d", s.upstream.clone());
+    let (client, query) = (client(), query("a."));
+    let ask = || dedup.resolve(&query, &client);
+    let (first, second) = tokio::join!(ask(), ask());
+    for answer in [first, second] {
+        assert_eq!(answer.unwrap().message().unwrap().answers.len(), 4);
+    }
+    assert_eq!(s.upstream_queries(), 1);
+    ask().await.unwrap();
+    assert_eq!(s.upstream_queries(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefetch_repeats_popular_queries() {
+    let s = setup(|q| answer(q, ResponseCode::NoError, &[100]));
+    let options = PrefetchOptions {
+        window: SECOND * 250,
+        threshold: 3,
+        counted: None,
+        max_items: Some(1),
+    };
+    let prefetch = Prefetch::new("p", s.upstream.clone(), options);
+    let client = client();
+    let ask = async |name| {
+        prefetch.resolve(&query(name), &client).await.unwrap();
+    };
+    for _ in 0..2 {
+        ask("a.").await;
+        ask("rare.").await;
+    }
+    tokio::time::sleep(SECOND * 101).await;
+    assert_eq!(s.upstream_queries(), 4);
+    ask("a.").await;
+    ask("a.").await;
+    // There is only room for one.
+    ask("rare.").await;
+    assert_eq!(s.upstream_queries(), 7);
+    tokio::time::sleep(SECOND * 201).await;
+    assert_eq!(s.upstream_queries(), 9);
+    // Nobody wants it anymore.
+    tokio::time::sleep(SECOND * 1000).await;
+    assert_eq!(s.upstream_queries(), 9);
+    assert!(prefetch.inner.popular.lock().unwrap().is_empty());
 }

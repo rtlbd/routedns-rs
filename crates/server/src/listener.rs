@@ -162,6 +162,8 @@ impl Listener {
             source_ip: address.to_canonical(),
             tenant: None,
             listener: self.id.clone(),
+            server_name: None,
+            http_path: None,
         }
     }
 

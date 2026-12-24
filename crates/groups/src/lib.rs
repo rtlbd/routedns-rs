@@ -1,19 +1,46 @@
 //! Pipeline stages that decide where a query goes or change its answer.
 
+mod balance;
 mod blocklist;
 mod fail_back;
+mod failure;
+mod fastest_tcp;
+mod lists;
+mod log;
 mod modify;
+mod networks;
 mod query_log;
 mod rate_limit;
+mod records;
 mod router;
-pub mod rules;
+mod rules;
+mod static_answer;
+mod syslog;
+mod template;
 
-pub use blocklist::{Blocklist, Location, Source};
+pub use balance::{Fastest, Random, RoundRobin};
+pub use blocklist::{
+    Blocklist, BlocklistOptions, ClientBlocklist, ResponseBlocklist, ResponseBlocklistOptions,
+    ResponseLists,
+};
 pub use fail_back::FailBack;
-pub use modify::{EcsModifier, EcsOperation, TtlModifier};
-pub use query_log::{LogWriter, QueryLog};
+pub use failure::Failures;
+pub use fastest_tcp::FastestTcp;
+pub use lists::{List, Lists, Location, NameLists, NetworkLists, Source};
+pub use log::LogWriter;
+pub use modify::{
+    EcsModifier, EcsOperation, EdnsModifier, Replace, ResponseCollapse, ResponseMinimize,
+    TruncateRetry, TtlModifier, TtlSelect,
+};
+pub use networks::{NetworkFormat, Networks};
+pub use query_log::{LogFormat, QueryLog};
 pub use rate_limit::{IpRateLimiter, Limit, TenantRateLimiter};
-pub use router::{Route, Router};
+pub use records::class as parse_class;
+pub use router::{Conditions, Route, Router};
+pub use rules::{Format, Rules};
+pub use static_answer::{DropAll, ExtendedError, StaticOptions, StaticResponder};
+pub use syslog::{Syslog, SyslogOptions, SyslogServer};
+pub use template::Template;
 
 #[cfg(test)]
 mod testing;

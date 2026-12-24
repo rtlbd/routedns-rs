@@ -262,6 +262,8 @@ async fn ask(client: &dyn Resolver, name: &str) -> Result<Message, ResolveError>
         source_ip: "192.0.2.1".parse().unwrap(),
         tenant: None,
         listener: "none".into(),
+        server_name: None,
+        http_path: None,
     };
     let answer = client.resolve(&query(name), &info).await?;
     let message = answer.into_message().unwrap();
@@ -290,6 +292,12 @@ async fn answers_with_every_protocol() {
         let clients = server.probe.clients.lock().unwrap();
         assert_eq!(clients[0].source_ip, server.address.ip());
         assert_eq!(&*clients[0].listener, "test");
+        // Routes can depend on both.
+        let is_http = matches!(protocol, Protocol::Https(_) | Protocol::Http3(_));
+        let path = is_http.then_some("/dns-query");
+        assert_eq!(clients[0].http_path.as_deref(), path, "{protocol:?}");
+        let name = (protocol != Protocol::Udp).then_some("dns.test");
+        assert_eq!(clients[0].server_name.as_deref(), name, "{protocol:?}");
         assert!(server.metrics.counter("listener.test.query").get() >= 2);
         let method = match protocol {
             Protocol::Https(method) | Protocol::Http3(method) => method,
@@ -326,6 +334,41 @@ async fn finishes_queries_on_shutdown() {
             .unwrap_or_else(|_| panic!("{protocol:?} still runs"))
             .unwrap();
     }
+}
+
+/// Such a socket sees IPv4 clients with an address like `::ffff:127.0.0.1`.
+#[tokio::test]
+async fn listens_on_every_address() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        assert!(std::env::var_os("CI").is_none(), "CI needs IPv6 for this");
+        eprintln!("skipped: this machine has no IPv6");
+        return;
+    }
+    let files = Files::new();
+    let tls = || files.server(false);
+    let probe = async |protocol: Protocol, transport: Transport| {
+        let server = start("[::]:0", |_| transport).await;
+        for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            let address = SocketAddr::new(ip, server.address.port());
+            let client = protocol.client(address, files.client(false));
+            let answer = ask(&*client, "a.").await;
+            answer.unwrap_or_else(|error| panic!("{protocol:?} {ip}: {error}"));
+            let client = server.probe.clients.lock().unwrap().pop().unwrap();
+            assert_eq!(
+                client.source_ip.is_ipv4(),
+                ip.is_ipv4(),
+                "{protocol:?} {ip}"
+            );
+        }
+    };
+    probe(Protocol::Udp, Transport::Udp).await;
+    probe(Protocol::Dot, tcp(Some(tls()), None, false)).await;
+    let quic = Transport::Quic {
+        tls: tls(),
+        http: None,
+    };
+    probe(Protocol::Doq, quic).await;
 }
 
 #[tokio::test]
