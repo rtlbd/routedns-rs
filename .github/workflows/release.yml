@@ -1,0 +1,47 @@
+# When someone publishes the draft of a release, its image becomes "latest". It
+# is the image that was tested, not a new one.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  latest:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          digest() { docker buildx imagetools inspect "$IMAGE:$1" --format '{{.Manifest.Digest}}'; }
+          released=$(digest "$VERSION")
+          if [ "$released" != "$(digest "$GITHUB_SHA")" ]; then
+            echo "::error::The image $VERSION isn't that of the commit $GITHUB_SHA"
+            exit 1
+          fi
+          # Someone can publish a fix for an older version later on.
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$latest" != "$VERSION" ]; then
+            echo "latest stays at $latest"
+            exit
+          fi
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$released"
+          test "$(digest latest)" = "$released"

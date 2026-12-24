@@ -174,8 +174,32 @@ docker build -t routedns-rs .
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
 ```
 
-CI does the same and pushes the images of `main` (`latest`) and of version tags
-to `ghcr.io/rtlbd/routedns-rs`. Keep that package private.
+CI does the same and pushes images to `ghcr.io/rtlbd/routedns-rs`. Keep that
+package private.
+
+| Tag | What |
+|---|---|
+| `latest` | The last release that was published |
+| `v1.2.3` | One release. This never changes |
+| `main` | The last commit of `main` that passed the tests, released or not |
+
+### Releases
+
+1. Actions > Prepare release > Run workflow, and choose `patch`, `minor` or
+   `major`. This needs green tests on `main`. It opens a pull request that
+   changes the version in `Cargo.toml` and both `Cargo.lock` files.
+2. Merge the pull request. After the tests, CI pushes the image `v1.2.3` and
+   drafts a release with the list of changes.
+3. Try the image, then publish the draft. This creates the Git tag and makes the
+   same image `latest`.
+
+Servers don't update by themselves: `docker compose pull && docker compose up -d`.
+To stay at a version, or to go back to it, set
+`ROUTEDNS_RS_IMAGE=ghcr.io/rtlbd/routedns-rs:v1.2.3`.
+
+Once, in Settings > Actions > General, "Allow GitHub Actions to create and
+approve pull requests" has to be on. Otherwise the first step only gives a link
+to open the pull request.
 
 [deploy/compose.routedns.yml](deploy/compose.routedns.yml) runs the image in
 place of RouteDNS in the stack of routedns-core. Before using it, note that:
@@ -362,7 +386,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `crates/dtls` | DNS messages over DTLS, for the server and the client |
 | `crates/upstream` | Clients for DNS over UDP, TCP, TLS, DTLS, HTTPS and QUIC, and for ODoH |
 | `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
-| `deploy` | Compose file for routedns-core, image test |
+| `deploy` | Compose files, image test, `release.py` for the version |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
 | `tests` | Tests with other programs, a bad network, load and public servers |
 | `fuzz` | Random data for the parsers |
