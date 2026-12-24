@@ -1,7 +1,8 @@
 # The pipeline behind HAProxy for active and expired tenants. It follows
 # routedns/config.toml of routedns-core, with these differences until phase 2:
 #   - no Valkey cache behind the memory cache, and no prefetch
-#   - NextDNS over TLS instead of QUIC
+#   - NextDNS over TLS instead of QUIC, so its metrics are named nextdns-dot
+# Other names are the same, since dashboards and alerts depend on them.
 
 # Active tenants
 [listeners.local-tcp]
@@ -69,7 +70,7 @@ routes = [
 
 [groups.bd-split]
 type = "blocklist-v2"
-resolvers = ["global"]
+resolvers = ["nextdns-race"]
 blocklist-resolver = "bd-cache"
 blocklist-refresh = 3600
 blocklist-source = [
@@ -108,7 +109,7 @@ routes = [
 
 [groups.bd-split-inactive]
 type = "blocklist-v2"
-resolvers = ["global"]
+resolvers = ["nextdns-race"]
 blocklist-resolver = "nxdomain"
 blocklist-refresh = 3600
 blocklist-source = [
@@ -122,7 +123,7 @@ rcode = 3
 
 # --- Global names: NextDNS, or Google while NextDNS fails ---
 
-[groups.global]
+[groups.nextdns-race]
 type = "fail-back"
 resolvers = ["nextdns-cache", "google-dot"]
 reset-after = 60
@@ -161,12 +162,12 @@ server-name = "dns.google"
 
 [groups.bd-cache]
 type = "cache"
-resolvers = ["bangladesh-ttl"]
+resolvers = ["bd-ttl"]
 cache-negative-ttl = 300
 cache-rcode-max-ttl = { 2 = 60, 3 = 300 }
 backend = { type = "memory", size = 1000 }
 
-[groups.bangladesh-ttl]
+[groups.bd-ttl]
 type = "ttl-modifier"
 resolvers = ["bd-tcp-lb"]
 ttl-min = 300

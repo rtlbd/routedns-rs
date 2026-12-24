@@ -278,10 +278,7 @@ mod tests {
             ("{ type = \"MX\"", "{ typ = \"MX\""),
             ("\"static-responder\"", "\"no-such-type\""),
             ("protocol = \"dot\"", "protocol = \"carrier-pigeon\""),
-            (
-                "[\"bangladesh-ttl\"]",
-                "[\"bangladesh-ttl\", \"google-dot\"]",
-            ),
+            ("[\"bd-ttl\"]", "[\"bd-ttl\", \"google-dot\"]"),
         ] {
             let text = valid.replacen(from, to, 1);
             assert_ne!(text, valid, "{from:?} isn't in the example");
