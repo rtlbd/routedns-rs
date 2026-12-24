@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::Record;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, rcode_name};
 
@@ -218,7 +218,7 @@ impl Client {
     }
 
     fn send(&self, connection: &mut Connection, lines: &str) -> io::Result<()> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let time = match connection.host {
             Some(_) => now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
             None => now.strftime("%b %e %H:%M:%S").to_string(),

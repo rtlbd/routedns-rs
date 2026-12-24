@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use hickory_proto::op::Message;
 use hickory_proto::rr::{DNSClass, RecordType};
 use ipnet::IpNet;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jiff::civil::{DateTime, Weekday};
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver};
@@ -115,7 +115,7 @@ impl Resolver for Router {
     }
 
     async fn resolve(&self, query: &Message, client: &ClientInfo) -> Result<Answer, ResolveError> {
-        let now = || Zoned::now().datetime();
+        let now = || ZonedDateTime::now().datetime();
         let mut routes = self.routes.iter();
         let route = routes.find(|route| route.conditions.matches(query, client, now));
         let Some(route) = route else {
