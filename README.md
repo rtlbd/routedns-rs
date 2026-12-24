@@ -176,6 +176,7 @@ only read.
 [api]
 token = "${ROUTEDNS_API_TOKEN}"   # at least 32 characters: openssl rand -hex 32
 history = 10000                   # queries to keep in memory, the default
+origins = ["https://panel.example.com"]   # websites whose pages may use it
 
 [listeners.admin]
 address = "127.0.0.1:8080"
@@ -183,8 +184,13 @@ protocol = "admin"
 ```
 
 Requests need the header `Authorization: Bearer <token>`. The answers show who
-asked for what, so keep the listener away from the internet: use a tunnel or a
-reverse proxy with HTTPS, or give it a certificate and `allowed-net`.
+asked for what, so only use it over HTTPS: through a tunnel or a reverse proxy,
+or give the listener a certificate and `allowed-net`. A tunnel or proxy should
+only let `/api/` through, because the metrics of the listener need no token.
+
+[rdns-panel](https://github.com/rtlbd/rdns-panel) is a dashboard for it. It runs
+in the browser and talks to this API directly, so its address has to be in
+`origins`.
 
 | `GET /api/v1/...` | Answer | Parameters |
 |---|---|---|

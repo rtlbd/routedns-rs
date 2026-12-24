@@ -9,7 +9,10 @@ use http_body_util::channel::{Channel, Sender};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+use hyper::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN, VARY,
+};
 use hyper::{HeaderMap, Method, Response, StatusCode, Uri};
 use jiff::Timestamp;
 use rdns_core::Status;
@@ -31,6 +34,7 @@ pub(crate) type Body = BoxBody<Bytes, Infallible>;
 
 pub struct Api {
     token: String,
+    origins: Vec<HeaderValue>,
     pub(crate) history: Arc<History>,
     metrics: Arc<Metrics>,
     listeners: Vec<Endpoint>,
@@ -49,6 +53,7 @@ pub struct Endpoint {
 impl Api {
     pub fn new(
         token: String,
+        origins: Vec<HeaderValue>,
         history: Arc<History>,
         metrics: Arc<Metrics>,
         listeners: Vec<Endpoint>,
@@ -56,6 +61,7 @@ impl Api {
     ) -> Self {
         Self {
             token,
+            origins,
             history,
             metrics,
             listeners,
@@ -72,10 +78,42 @@ impl Api {
         headers: &HeaderMap,
     ) -> Option<Response<Body>> {
         let path = uri.path().strip_prefix(PREFIX)?;
+        let origin = headers.get(ORIGIN);
+        let origin = origin.filter(|origin| self.origins.contains(origin));
+        // Browsers ask without the token whether they may send it.
+        let is_preflight = method == Method::OPTIONS && origin.is_some();
+        let mut response = if is_preflight {
+            let mut response = Response::new(full(String::new()));
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            let headers = response.headers_mut();
+            let allowed = HeaderValue::from_static("authorization");
+            headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, allowed);
+            headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
+            response
+        } else {
+            self.authorized(method, path, uri, headers).await
+        };
+        if !self.origins.is_empty() {
+            let headers = response.headers_mut();
+            headers.insert(VARY, HeaderValue::from_static("origin"));
+            if let Some(origin) = origin {
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            }
+        }
+        Some(response)
+    }
+
+    async fn authorized(
+        self: &Arc<Self>,
+        method: &Method,
+        path: &str,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
         let error = |status, text: &str| json_response(status, &json!({ "error": text }));
         let token = headers.get(AUTHORIZATION).map(HeaderValue::as_bytes);
         let token = token.and_then(|value| value.strip_prefix(b"Bearer "));
-        let response = if !token.is_some_and(|token| is_same(token, self.token.as_bytes())) {
+        if !token.is_some_and(|token| is_same(token, self.token.as_bytes())) {
             error(StatusCode::UNAUTHORIZED, "wrong or missing token")
         } else if !matches!(
             path,
@@ -89,8 +127,7 @@ impl Api {
                 Ok(response) => response,
                 Err(problem) => error(StatusCode::BAD_REQUEST, &format!("{problem:#}")),
             }
-        };
-        Some(response)
+        }
     }
 
     async fn answer(self: &Arc<Self>, path: &str, query: &str) -> anyhow::Result<Response<Body>> {
@@ -260,6 +297,24 @@ impl Parameters {
     }
 }
 
+/// What browsers send as `Origin` for the pages of a website.
+pub(crate) fn parse_origin(text: &str) -> anyhow::Result<HeaderValue> {
+    let is_exact = |uri: &Uri| {
+        let (scheme, authority) = (uri.scheme_str(), uri.authority());
+        matches!(scheme, Some("http" | "https"))
+            && authority.is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.path() == "/"
+            && !text.ends_with('/')
+            && !text.contains(['?', '#'])
+            && !text.contains(|c: char| c.is_ascii_uppercase())
+    };
+    ensure!(
+        text.parse().as_ref().is_ok_and(is_exact),
+        "{text:?} is not like \"https://panel.example.com\""
+    );
+    Ok(HeaderValue::from_str(text)?)
+}
+
 pub(crate) fn full(body: String) -> Body {
     Full::new(Bytes::from(body)).boxed()
 }
@@ -267,6 +322,27 @@ pub(crate) fn full(body: String) -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_origins() {
+        for good in ["https://panel.example.com", "http://localhost:5173"] {
+            assert_eq!(parse_origin(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "*",
+            "null",
+            "panel.example.com",
+            "https://panel.example.com/",
+            "https://panel.example.com/a",
+            "https://panel.example.com?a",
+            "https://Panel.example.com",
+            "https://a@panel.example.com",
+            "ftp://panel.example.com",
+        ] {
+            assert!(parse_origin(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_parameters() {

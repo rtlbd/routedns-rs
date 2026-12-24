@@ -35,7 +35,7 @@ use rustls::pki_types::ServerName;
 use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
-use crate::api::{Api, Endpoint};
+use crate::api::{Api, Endpoint, parse_origin};
 use crate::bans::Bans;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
@@ -112,20 +112,27 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         }
         builder.device_lock = Some(devices);
     }
-    let mut token = None;
-    if let Some(api) = config.api {
+    let mut api = None;
+    if let Some(config::Api {
+        token,
+        history,
+        origins,
+    }) = config.api
+    {
         let text =
-            from_environment(api.token, |name| std::env::var(name).ok()).context("api: token")?;
+            from_environment(token, |name| std::env::var(name).ok()).context("api: token")?;
         ensure!(
             text.len() >= MIN_TOKEN_LENGTH,
             "api: token has less than {MIN_TOKEN_LENGTH} characters"
         );
         ensure!(
-            (1..=MAX_HISTORY).contains(&api.history),
+            (1..=MAX_HISTORY).contains(&history),
             "api: history must be 1 to {MAX_HISTORY}"
         );
-        token = Some(text);
-        builder.history = Some(Arc::new(History::new(api.history)));
+        let origins = origins.iter().map(|origin| parse_origin(origin));
+        let origins: Vec<_> = origins.collect::<Result<_, _>>().context("api: origins")?;
+        api = Some((text, origins));
+        builder.history = Some(Arc::new(History::new(history)));
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
@@ -174,7 +181,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.reset.is_none() || !admin.is_empty(),
         "device-lock: reset-token has no effect without an admin listener"
     );
-    if let (Some(token), Some(history)) = (token, builder.history) {
+    if let (Some((token, origins)), Some(history)) = (api, builder.history) {
         ensure!(
             !admin.is_empty(),
             "[api] has no effect without an admin listener"
@@ -185,7 +192,9 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             address: listener.address.to_string(),
         });
         let (listeners, upstreams) = (endpoints.collect(), builder.upstreams);
-        let api = Arc::new(Api::new(token, history, metrics, listeners, upstreams));
+        let api = Arc::new(Api::new(
+            token, origins, history, metrics, listeners, upstreams,
+        ));
         for listener in &mut admin {
             listener.api = Some(api.clone());
         }
@@ -1733,6 +1742,7 @@ mod tests {
             ("token = '${SURELY_NOT_SET}'", "SURELY_NOT_SET"),
             (&format!("{token}\nhistory = 0"), "history"),
             (&format!("{token}\nhistory = 1000000"), "history"),
+            (&format!("{token}\norigins = ['*']"), "origins"),
             (token, "without an admin listener"),
         ] {
             let error = error(&config(&format!("[api]\n{table}"), TCP));

@@ -299,6 +299,7 @@ async fn api_explains_queries() {
         r#"
         [api]
         token = "{token}"
+        origins = ["https://panel.example.com"]
 
         [listeners]
         tcp = {{ protocol = "tcp", address = "127.0.0.1:0", resolver = "limit", proxy-protocol = true }}
@@ -340,6 +341,25 @@ async fn api_explains_queries() {
     ] {
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), status, "{}", response.url());
+    }
+
+    // Pages of the dashboard may read the answers, also of errors.
+    for (origin, method, status, allowed) in [
+        ("https://panel.example.com", "OPTIONS", 204, true),
+        ("https://panel.example.com", "GET", 401, true),
+        ("https://example.com", "OPTIONS", 401, false),
+        ("https://example.com", "GET", 401, false),
+    ] {
+        let request = http.request(method.parse().unwrap(), format!("{url}status"));
+        let response = request.header("origin", origin).send().await.unwrap();
+        assert_eq!(response.status(), status, "{method} from {origin}");
+        let headers = response.headers();
+        let origin = allowed.then_some(origin.as_bytes());
+        let header = |name| headers.get(name).map(|value| value.as_bytes());
+        assert_eq!(header("access-control-allow-origin"), origin);
+        let expected = (status == 204).then_some(&b"authorization"[..]);
+        assert_eq!(header("access-control-allow-headers"), expected);
+        assert_eq!(header("vary"), Some(&b"origin"[..]));
     }
 
     let mut live = get("queries/live?status=blocked").await;

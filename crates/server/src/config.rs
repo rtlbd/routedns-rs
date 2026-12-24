@@ -70,6 +70,9 @@ pub struct Api {
     /// How many of the last queries to keep in memory.
     #[serde(default = "default_history")]
     pub history: usize,
+    /// Websites whose pages may use the API, such as `https://panel.example.com`.
+    #[serde(default)]
+    pub origins: Vec<String>,
 }
 
 fn default_history() -> usize {
