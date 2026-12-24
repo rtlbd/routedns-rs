@@ -6,7 +6,7 @@
 #   Browser: https://dns.example.com/dns-query
 #
 # The certificate, for example from Let's Encrypt, has to be readable for the
-# user with ID 1000, which the image uses. Restart the server when it is renewed.
+# user with ID 1000, which the image uses. A renewed one is used without a restart.
 
 # These are the defaults, and enough for a household behind one address. Raise
 # "address" if many clients share one, as with mobile networks.

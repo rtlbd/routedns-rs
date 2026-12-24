@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::proxy::{
-    Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, dial, relay,
+    Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, Visit, dial,
+    relay,
 };
 
 /// Far more than clients send, also with post-quantum keys.
@@ -59,6 +60,8 @@ pub struct Route {
     /// Empty means every name, and clients that don't send one.
     pub names: Vec<NamePattern>,
     pub target: Target,
+    /// Whether its connections are in the log, if there is one.
+    pub log: bool,
 }
 
 pub enum Target {
@@ -272,19 +275,37 @@ impl Protocol for SniProxy {
     /// client about it.
     async fn connection(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         peer: SocketAddr,
         _shutdown: CancellationToken,
+    ) -> Result<(), Closed> {
+        let mut visit = self.listener.visit(Self::NAME, peer);
+        let result = self.forward(client, peer, &mut visit).await;
+        result.inspect_err(|error| visit.failed(error))
+    }
+}
+
+impl SniProxy {
+    async fn forward(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        visit: &mut Visit,
     ) -> Result<(), Closed> {
         let listener = &self.listener;
         client.set_nodelay(true)?;
         let hello = timeout(listener.timeouts.hello, client_hello(&mut client));
         let (hello, name) = hello.await.map_err(io::Error::from)??;
+        let local = client.local_addr()?;
+        visit.site = name.clone();
+        visit.port = Some(local.port());
         let _passing = self.passing.enter(&hello).ok_or(Closed::Loop)?;
         let name = name.as_deref();
         let route = self.routes.iter().find(|route| route.matches(name));
         let route = route.ok_or_else(|| Closed::NoRoute(name.map(Into::into)))?;
-        let local = client.local_addr()?;
+        if !route.log {
+            visit.ignore();
+        }
         let mut first = Vec::new();
         let (mut stream, rest, label) = match &route.target {
             Target::Site(resolver) => {
@@ -303,7 +324,10 @@ impl Protocol for SniProxy {
                 self.server(servers, name, local.port()).await?
             }
         };
+        visit.connected(&stream);
         listener.metrics.forwarded.inc(&label);
+        visit.sent(hello.len());
+        visit.received(rest.len());
         first.extend(hello);
         let start = async {
             client.write_all(&rest).await?;
@@ -313,13 +337,11 @@ impl Protocol for SniProxy {
             .await
             .map_err(io::Error::from)??;
         drop((first, rest));
-        let (sent, received) = relay(client, stream, listener.timeouts.idle).await?;
-        debug!(listener = %listener.id, %peer, name, server = label, sent, received, "done");
+        relay(client, stream, listener.timeouts.idle, visit).await?;
+        debug!(listener = %listener.id, %peer, name, server = label, "done");
         Ok(())
     }
-}
 
-impl SniProxy {
     /// Connects to one of the servers. Also returns what it has already sent,
     /// and its address.
     async fn server(

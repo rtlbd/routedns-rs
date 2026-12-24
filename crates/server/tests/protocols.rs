@@ -21,6 +21,7 @@ use rdns_upstream::{
 use reqwest::StatusCode;
 use routedns_rs::admin::{AdminListener, DeviceReset};
 use routedns_rs::bans::Bans;
+use routedns_rs::certificate::Certificate;
 use routedns_rs::connections::{ConnectionLimits, Limit};
 use routedns_rs::device_lock::DeviceLock;
 use routedns_rs::http::Http;
@@ -42,6 +43,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// Certificates for the server `dns.test` and for a client.
 struct Files {
     directory: PathBuf,
+    certificate: Arc<Certificate>,
 }
 
 impl Files {
@@ -52,7 +54,13 @@ impl Files {
         let name = format!("rdns-protocols-{}-{number}", std::process::id());
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir(&directory).unwrap();
-        let files = Self { directory };
+        let path = |name: &str| directory.join(name);
+        let (chain, key) = (path("dns.test.pem"), path("dns.test.key"));
+        let certificate = Certificate::new(chain, key, &Metrics::default());
+        let files = Self {
+            directory,
+            certificate: certificate.into(),
+        };
 
         let ca_key = KeyPair::generate().unwrap();
         let mut ca = CertificateParams::new(vec![]).unwrap();
@@ -81,8 +89,7 @@ impl Files {
 
     fn server(&self, client_ca: bool) -> TlsFiles {
         TlsFiles {
-            certificate: self.path("dns.test.pem"),
-            key: self.path("dns.test.key"),
+            certificate: self.certificate.clone(),
             client_ca: client_ca.then(|| self.path("ca.pem")),
         }
     }
@@ -374,6 +381,36 @@ async fn answers_with_every_protocol() {
         };
         assert_eq!(server.metrics.counter("listener.test.get").get(), get);
         assert_eq!(server.metrics.counter("listener.test.post").get(), post);
+    }
+}
+
+#[tokio::test]
+async fn uses_a_renewed_certificate_without_a_restart() {
+    for protocol in ENCRYPTED.map(Some).into_iter().chain([None]) {
+        // Another authority signs the new one, so clients know them apart.
+        let (files, new) = (Files::new(), Files::new());
+        let server = match protocol {
+            Some(protocol) => protocol.server(&files, false).await,
+            None => dtls_server(&files, false, |_| {}).await,
+        };
+        let client = |files: &Files| match protocol {
+            Some(protocol) => protocol.client(server.address, files.client(false)),
+            None => dtls_client(files, &server, "dns.test", false),
+        };
+        let connected = client(&files);
+        ask(&*connected, "a.").await.unwrap();
+        assert!(ask(&*client(&new), "a.").await.is_err(), "{protocol:?}");
+
+        for name in ["dns.test.pem", "dns.test.key"] {
+            std::fs::copy(new.path(name), files.path(name)).unwrap();
+        }
+        files.certificate.read().unwrap();
+        let answer = ask(&*client(&new), "a.").await;
+        assert!(answer.is_ok(), "{protocol:?}: {answer:?}");
+        assert!(ask(&*client(&files), "a.").await.is_err(), "{protocol:?}");
+        // This one keeps its connection.
+        let answer = ask(&*connected, "a.").await;
+        assert!(answer.is_ok(), "{protocol:?}: {answer:?}");
     }
 }
 

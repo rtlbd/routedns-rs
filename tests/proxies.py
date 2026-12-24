@@ -5,11 +5,15 @@ Sites need public addresses, so this runs in a network namespace of its own,
 where the internet is only this machine. Needs root, Linux, and Python 3.12.
 """
 
+import json
 import os
+import resource
 import socket
 import ssl
 import subprocess
 import threading
+import time
+from base64 import b64encode
 
 from common import ROOT, Lab, Report, tool
 
@@ -17,6 +21,7 @@ SITE = "8.8.4.4"
 PORTS = (443, 20002)
 LOGIN = "rahim:p:ss"
 BIG = 20_000_000
+MANY = 1500
 
 
 def certificate(lab):
@@ -59,6 +64,20 @@ def serve(port, context=None):
 
     server = socket.create_server((SITE, port))
     threading.Thread(target=accept, daemon=True).start()
+
+
+def tunnels(count):
+    """How many connections through the HTTP proxy work at the same time."""
+    request = f"CONNECT bank.example:80 HTTP/1.1\r\nProxy-Authorization: Basic {b64encode(LOGIN.encode()).decode()}\r\n\r\n"
+    clients = []
+    try:
+        for _ in range(count):
+            clients.append(socket.create_connection(("127.0.0.1", 3129), 5))
+            clients[-1].send(request.encode())
+        return sum(client.recv(100).startswith(b"HTTP/1.1 200") for client in clients)
+    finally:
+        for client in clients:
+            client.close()
 
 
 def main():
@@ -133,6 +152,27 @@ routes = [
         check("SOCKS5, another site", (97, "000"), "https://news.example/", *socks)
         check("SOCKS5, another port", (97, "000"), "http://bank.example/", *socks)
         check("SOCKS5, an address instead of a name", (97, "000"), f"https://{SITE}/", *socks_address)
+
+        log = [json.loads(line) for line in (lab.path / "proxies.log").read_text().splitlines() if line.startswith("{")]
+        seen = {(line["listener"], line["user"], line["site"], line["port"], line["status"]) for line in log}
+        for line in (
+            ("http", "rahim", "app.bank.example", 20002, "ok"),
+            ("http", "rahim", "bank.example", 25, "forbidden"),
+            ("http", "", "", 0, "login"),
+            ("socks", "", "app.bank.example", 443, "ok"),
+            ("socks", "", SITE, 443, "forbidden"),
+        ):
+            report.check(f"logs {' '.join(map(str, line))}", lambda: line in seen, True)
+        report.check("logs the size", lambda: max(line["received"] for line in log) > BIG, True)
+
+        # This program needs two files for each as well.
+        _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
+        many = example[:start].replace(":3128", ":3129").replace(":1080", ":1081").replace("open = 500, new = 1000", "open = 5000, new = 5000")
+        low = ("prlimit", f"--nofile=1024:{min(most, 20000)}")
+        lab.resolver("many", many + upstream, prefix=low, env={"PROXY_LOGIN": LOGIN})
+        lab.wait_for(3129)
+        report.check(f"raises the limit of open files for {MANY} tunnels", lambda: tunnels(MANY), MANY)
         report.finish()
 
 

@@ -42,6 +42,11 @@ impl CounterMap {
         counters.entry(label.to_owned()).or_default().inc();
     }
 
+    pub fn set(&self, label: &str, value: i64) {
+        let mut counters = self.0.write().unwrap();
+        counters.entry(label.to_owned()).or_default().set(value);
+    }
+
     pub fn get(&self, label: &str) -> i64 {
         self.0.read().unwrap().get(label).map_or(0, Counter::get)
     }

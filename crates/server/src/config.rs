@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,8 @@ pub struct Config {
     pub bans: Option<Bans>,
     #[serde(rename = "connection-limits")]
     pub connection_limits: Option<ConnectionLimits>,
+    #[serde(rename = "proxy-log")]
+    pub proxy_log: Option<ProxyLog>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
     #[serde(default)]
@@ -29,6 +32,16 @@ pub struct Config {
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub routers: BTreeMap<String, Router>,
+}
+
+/// A line for each connection through a proxy.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyLog {
+    #[serde(default)]
+    pub output_format: LogFormat,
+    /// Or else the standard output.
+    pub output_file: Option<PathBuf>,
 }
 
 /// Where to find out about tenants that clients name in TLS.
@@ -54,6 +67,10 @@ pub struct Bans {
     /// How often to read it, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_file_refresh() -> u64 {
@@ -134,14 +151,14 @@ pub enum Listener {
     Udp {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
     },
     Tcp {
         address: ListenAddress,
         resolver: String,
         /// Clients that may send queries. Empty means everyone.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         /// Require a PROXY protocol header on every connection.
         #[serde(default)]
@@ -150,7 +167,7 @@ pub enum Listener {
     Dot {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         #[serde(default)]
         proxy_protocol: bool,
@@ -169,7 +186,7 @@ pub enum Listener {
     Doh {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         #[serde(default)]
         proxy_protocol: bool,
@@ -195,7 +212,7 @@ pub enum Listener {
     Dtls {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -206,7 +223,7 @@ pub enum Listener {
     Doq {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -224,7 +241,7 @@ pub enum Listener {
         address: ListenAddress,
         /// Answers the queries for the target.
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -249,7 +266,7 @@ pub enum Listener {
         #[serde(default)]
         additional_ports: Vec<u16>,
         /// Clients that may connect. Empty means everyone.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         /// The first one that matches is used.
         routes: Vec<SniRoute>,
@@ -261,7 +278,7 @@ pub enum Listener {
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
@@ -275,6 +292,7 @@ pub struct ForwardProxy {
     /// Finds the addresses of the sites.
     pub resolver: String,
     /// Clients that may connect. Without it, there have to be `users`.
+    #[serde(default, deserialize_with = "some_networks")]
     pub allowed_net: Option<Vec<IpNet>>,
     /// `name:password` of those who may log in.
     pub users: Option<Vec<String>>,
@@ -299,6 +317,9 @@ pub struct SniRoute {
     /// Tell the servers the address of the client with the PROXY protocol.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Whether its connections are in the log of the proxies.
+    #[serde(default = "yes")]
+    pub log: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -784,6 +805,49 @@ fn default_tag() -> String {
 fn default_ip_window() -> u64 {
     60
 }
+/// Networks or addresses. An entry can be `${NAME}`, for a list with commas in
+/// the environment.
+fn networks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
+    let entries = Vec::<String>::deserialize(deserializer)?;
+    parse_networks(entries, |name| std::env::var(name).ok())
+        .map_err(|error| D::Error::custom(format!("{error:#}")))
+}
+
+fn some_networks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<IpNet>>, D::Error> {
+    networks(deserializer).map(Some)
+}
+
+/// An empty variable is an error, since without networks everyone is allowed.
+fn parse_networks(
+    entries: Vec<String>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<IpNet>> {
+    let mut networks = Vec::new();
+    for entry in entries {
+        for text in from_environment(entry, &variable)?.split(',') {
+            let text = text.trim();
+            let network = text.parse().or_else(|_| text.parse().map(IpAddr::into));
+            networks.push(network.with_context(|| format!("invalid network {text:?}"))?);
+        }
+    }
+    Ok(networks)
+}
+
+/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
+/// secrets don't have to be in the configuration.
+pub(crate) fn from_environment(
+    text: String,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    let Some(name) = name else { return Ok(text) };
+    variable(name)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("environment variable {name} is not set"))
+}
+
 fn default_ip_prefix4() -> u8 {
     24
 }
@@ -1013,6 +1077,45 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn networks_from_the_environment() {
+        let parse = |entries: &[&str], value: &str| {
+            let entries = entries.iter().map(|&entry| entry.into()).collect();
+            let networks = parse_networks(entries, |name| {
+                assert_eq!(name, "NETS");
+                Some(value.into())
+            });
+            let networks = networks.map_err(|error| format!("{error:#}"))?;
+            Ok::<_, String>(networks.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(
+                &["127.0.0.0/8", "${NETS}"],
+                "192.0.2.1, 198.51.100.0/24,2001:db8::1"
+            ),
+            Ok(vec![
+                "127.0.0.0/8".into(),
+                "192.0.2.1/32".into(),
+                "198.51.100.0/24".into(),
+                "2001:db8::1/128".into(),
+            ])
+        );
+        // Without networks, everyone would be allowed.
+        for value in ["", " ", "192.0.2.1,", "192.0.2.1/33", "all"] {
+            let error = parse(&["${NETS}"], value).unwrap_err();
+            let expected = if value.is_empty() {
+                "is not set"
+            } else {
+                "invalid network"
+            };
+            assert!(error.contains(expected), "{value:?}: {error}");
+        }
+        let config =
+            "[listeners.a]\nprotocol = 'udp'\naddress = ':53'\nresolver = 'a'\nallowed-net = ['x']";
+        let error = format!("{:#}", Config::parse(config).unwrap_err());
+        assert!(error.contains("invalid network \"x\""), "{error}");
+    }
 
     #[test]
     fn rejects_unknown_keys_everywhere() {

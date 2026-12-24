@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use routedns_rs::config::Config;
 use routedns_rs::pipeline;
 use routedns_rs::proxy::ProxyListener;
@@ -78,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!(version = VERSION, "starting");
+    allow_many_files(pipeline.max_files);
     let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = CancellationToken::new();
     // Bind everything first: starting with only some listeners is worse than
@@ -151,4 +153,21 @@ async fn main() -> anyhow::Result<()> {
         service.stop().await;
     }
     Ok(())
+}
+
+/// Every connection is a file. Programs often start with a limit of 1024, for
+/// the sake of old ones, but may raise it themselves.
+fn allow_many_files(needed: Option<u64>) {
+    let raised = getrlimit(Resource::RLIMIT_NOFILE).and_then(|(_, most)| {
+        setrlimit(Resource::RLIMIT_NOFILE, most, most)?;
+        Ok(most)
+    });
+    match (raised, needed) {
+        (Err(error), _) => warn!(%error, "can't raise the limit of open files"),
+        (Ok(limit), Some(needed)) if limit < needed => warn!(
+            limit,
+            needed, "the limit of open files is too low for [connection-limits]"
+        ),
+        _ => {}
+    }
 }

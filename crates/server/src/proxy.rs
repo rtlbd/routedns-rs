@@ -10,9 +10,12 @@ use anyhow::Context;
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
+use jiff::Timestamp;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{ClientInfo, Resolver};
+use rdns_groups::{LogFormat, LogWriter};
 use rdns_upstream::is_public;
+use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,6 +33,91 @@ const BUFFER: usize = 64 * 1024;
 /// How many addresses of a site to try.
 const MAX_ADDRESSES: usize = 4;
 
+/// Where to note what clients use the proxies for.
+#[derive(Clone)]
+pub struct ProxyLog {
+    pub writer: Arc<LogWriter>,
+    pub format: LogFormat,
+}
+
+/// The connection to a site, which becomes a line of the log at its end.
+pub(crate) struct Visit {
+    log: Option<ProxyLog>,
+    time: Timestamp,
+    started: Instant,
+    listener: String,
+    protocol: &'static str,
+    client: SocketAddr,
+    pub(crate) user: Option<String>,
+    pub(crate) site: Option<String>,
+    pub(crate) port: Option<u16>,
+    server: Option<SocketAddr>,
+    status: &'static str,
+    /// Bytes of the client and of the site.
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Visit {
+    pub(crate) fn sent(&self, bytes: usize) {
+        self.sent.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn received(&self, bytes: usize) {
+        self.received.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// The connection to the site is there. What happens later isn't a failure
+    /// of the proxy.
+    pub(crate) fn connected(&mut self, server: &TcpStream) {
+        self.server = server.peer_addr().ok();
+        self.status = "ok";
+    }
+
+    pub(crate) fn failed(&mut self, error: &Closed) {
+        if self.server.is_none() {
+            self.status = error.reason();
+        }
+        // Browsers first try it without a login. And many scan the internet for
+        // open ports, without asking for a site.
+        let is_nothing = self.site.is_none() && !matches!(error, Closed::Login);
+        if is_nothing || matches!(error, Closed::NoLogin) {
+            self.ignore();
+        }
+    }
+
+    pub(crate) fn ignore(&mut self) {
+        self.log = None;
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let Some(log) = self.log.take() else { return };
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let event = vec![
+            ("time", json!(format!("{:.6}", self.time))),
+            ("event", json!("proxy")),
+            ("listener", json!(self.listener)),
+            ("protocol", json!(self.protocol)),
+            ("client_ip", json!(self.client.ip().to_canonical())),
+            ("client_port", json!(self.client.port())),
+            ("user", json!(self.user.as_deref().unwrap_or_default())),
+            ("site", json!(self.site.as_deref().unwrap_or_default())),
+            ("port", json!(self.port.unwrap_or_default())),
+            (
+                "server",
+                json!(self.server.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+            ("status", json!(self.status)),
+            ("sent", json!(self.sent.load(Ordering::Relaxed))),
+            ("received", json!(self.received.load(Ordering::Relaxed))),
+            ("duration_ms", json!(elapsed)),
+        ];
+        log.writer.write(log.format.line(event));
+    }
+}
+
 /// What the listeners of all kinds of proxies have in common.
 pub struct ProxyListener {
     pub id: String,
@@ -46,6 +134,7 @@ pub struct ProxyListener {
     /// Clients can choose any site, so failures aren't worth a warning.
     pub any_site: bool,
     pub metrics: ProxyMetrics,
+    pub log: Option<ProxyLog>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +205,24 @@ pub struct Bound<P> {
 }
 
 impl ProxyListener {
+    pub(crate) fn visit(&self, protocol: &'static str, client: SocketAddr) -> Visit {
+        Visit {
+            log: self.log.clone(),
+            time: Timestamp::now(),
+            started: Instant::now(),
+            listener: self.id.clone(),
+            protocol,
+            client,
+            user: None,
+            site: None,
+            port: None,
+            server: None,
+            status: "connection",
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+        }
+    }
+
     fn admit(&self, peer: SocketAddr) -> Result<Option<Permit>, &'static str> {
         let ip = peer.ip().to_canonical();
         if self.bans.as_ref().is_some_and(|b| b.contains(ip)) {
@@ -230,8 +337,10 @@ pub(crate) enum Closed {
     Loop,
     #[error("clients may not connect to this site")]
     Forbidden,
-    #[error("the user name or password is missing or wrong")]
+    #[error("the user name or the password is wrong")]
     Login,
+    #[error("a user name and a password are needed")]
+    NoLogin,
     #[error("invalid request: {0}")]
     Invalid(&'static str),
 }
@@ -246,7 +355,7 @@ impl Closed {
             Self::Unavailable => "unavailable",
             Self::Loop => "loop",
             Self::Forbidden => "forbidden",
-            Self::Login => "login",
+            Self::Login | Self::NoLogin => "login",
             Self::Invalid(_) => "invalid",
         }
     }
@@ -389,28 +498,29 @@ async fn accept<P: Protocol>(proxy: Arc<P>, socket: TcpListener, shutdown: Cance
     connections.wait().await;
 }
 
-/// Copies in both directions until both sides are done. Returns how many bytes
-/// each has sent.
+/// Copies in both directions until both sides are done.
 pub(crate) async fn relay(
     client: TcpStream,
     server: TcpStream,
     idle: Duration,
-) -> io::Result<(u64, u64)> {
+    visit: &Visit,
+) -> io::Result<()> {
     let (client_read, client_write) = client.into_split();
     let (server_read, server_write) = server.into_split();
     let activity = Activity::new(idle);
     tokio::try_join!(
-        copy(client_read, server_write, &activity),
-        copy(server_read, client_write, &activity),
-    )
+        copy(client_read, server_write, &activity, |n| visit.sent(n)),
+        copy(server_read, client_write, &activity, |n| visit.received(n)),
+    )?;
+    Ok(())
 }
 
 async fn copy(
     read: OwnedReadHalf,
     mut write: OwnedWriteHalf,
     activity: &Activity,
-) -> io::Result<u64> {
-    let mut total = 0;
+    count: impl Fn(usize),
+) -> io::Result<()> {
     loop {
         activity.during(read.readable()).await?;
         // Only while there is something to copy. Most connections are idle, and
@@ -418,14 +528,13 @@ async fn copy(
         let mut buffer = Vec::with_capacity(BUFFER);
         match read.try_read_buf(&mut buffer) {
             Ok(0) => break,
-            Ok(len) => total += len as u64,
+            Ok(len) => count(len),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             Err(error) => return Err(error),
         }
         activity.during(write.write_all(&buffer)).await?;
     }
-    write.shutdown().await?;
-    Ok(total)
+    write.shutdown().await
 }
 
 /// When something was last sent, in either direction.

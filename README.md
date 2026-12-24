@@ -5,6 +5,36 @@ engine behind HAProxy, and then to support every RouteDNS listener and group.
 
 Proprietary: see [LICENSE](LICENSE).
 
+## Start
+
+A DNS server on port 53, UDP and TCP, for everyone:
+
+```sh
+docker run -d --name dns --restart unless-stopped \
+  -p 0.0.0.0:53:53/udp -p 0.0.0.0:53:53/tcp \
+  ghcr.io/rtlbd/routedns-rs:latest
+dig @127.0.0.1 example.com
+```
+
+It has a cache and asks Cloudflare over DoT, or Google if that doesn't work. The
+image is private, so run `docker login ghcr.io` before.
+
+- **Only for some clients:** add `-e ALLOWED_NET="192.0.2.10,198.51.100.0/24"`
+  before the name of the image. Do this if you can. Attackers search servers for
+  everyone, to flood others with their answers. The limits in
+  [public-dns.toml](examples/public-dns.toml), which is the configuration here,
+  only keep that small, and some providers don't allow such servers.
+- **Port 53 is in use:** on Ubuntu this is `systemd-resolved`. Replace `0.0.0.0`
+  by the address of the server.
+- **Keep the `0.0.0.0`** otherwise. Without it, Docker can give all IPv6 clients
+  the same address, which is one of its own. They would share the limits, and
+  the networks in `ALLOWED_NET` couldn't tell them apart.
+- **Everything else:** write a `config.toml`, starting from an
+  [example](#usage), and add `-v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro"`
+  and its ports. If it has no TCP port 53, also add
+  `--health-cmd "/routedns-rs --probe 127.0.0.1:853"` with one that it has. Or use
+  [compose.standalone.yml](deploy/compose.standalone.yml).
+
 ## Status
 
 Phase 6. It has everything that the production pipeline needs, and the other
@@ -36,6 +66,7 @@ Complete configurations to start from:
 | Example | For |
 |---|---|
 | [private-dns](examples/private-dns.toml) | Port 53 on a server in the internet, for your own addresses only |
+| [public-dns](examples/public-dns.toml) | Port 53 for everyone. The image uses this by itself |
 | [home](examples/home.toml) | A home network: no ads, names for devices |
 | [family](examples/family.toml) | No adult sites, safe search, no social media at night |
 | [office](examples/office.toml) | Internal names, guests, logs |
@@ -105,8 +136,22 @@ that a client doesn't use the connection of one tenant for another.
 
 Clients that don't come through HAProxy aren't added to the allowlist of
 RouteProxy, or reported to `device-binder`, so the API doesn't list their
-devices. The certificate is only read at the start, so restart the server when
-it is renewed.
+devices.
+
+## Certificates
+
+The files in `server-crt` and `server-key` are read again every 5 seconds. A new
+certificate is used for new connections, without a restart, and open ones go on.
+If the files don't fit together, or the new certificate has expired, the
+previous one stays. There is a warning each day when it ends in less than 14
+days, and `routedns.certificate.days` says how many are left. `ca`, for
+certificates of clients, is only read at the start.
+
+If the server runs from this folder, put `fullchain.pem` and `privkey.pem` into
+`certs/`, whose content Git ignores, and mount it with `./certs:/certs:ro`. Mount
+the folder, not the files, or the container doesn't see new ones. They have to
+be readable for the user 1000. [deploy/copy-certs.sh](deploy/copy-certs.sh) does
+this for certbot.
 
 ## Bans and limits
 
@@ -193,6 +238,7 @@ The first of the `routes` that matches is used:
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
   turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
   refuses the login, is only used for lack of others for 30 seconds.
+- `log = false` keeps its connections out of the [log](#log-of-the-proxies).
 - `proxy-protocol = true` tells the servers the address of the client. This lets
   a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
   could claim any address.
@@ -230,10 +276,26 @@ which is how clients do it, so use passwords that are for nothing else. Limits,
 bans, idle connections and metrics are as for the SNI proxy, but `.forward`
 counts by user.
 
+## Log of the proxies
+
+`[proxy-log]` writes a line for each connection through the SNI, HTTP and SOCKS5
+proxies when it ends, with `output-format` and `output-file` as for `query-log`:
+
+```json
+{"time":"2026-01-01T10:00:00.000000Z","event":"proxy","listener":"http","protocol":"http-proxy","client_ip":"203.0.113.9","client_port":51234,"user":"rahim","site":"www.shop.example","port":443,"server":"192.0.2.10:443","status":"ok","sent":1840,"received":52311,"duration_ms":4210}
+```
+
+`time` is when it started. If the client didn't get to the site, `status` is the
+reason, such as `login`, `forbidden` or `unavailable`. With `client_port`, a
+mobile operator can tell customers apart that share an address. Paths, contents
+and passwords aren't in it. Clients that are banned or over a limit are only
+counted, and so are those that never asked for a site.
+
 ## Docker
 
 ```sh
 docker build -t routedns-rs .
+deploy/test/default.py routedns-rs # tests it without a configuration
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
 ```
 

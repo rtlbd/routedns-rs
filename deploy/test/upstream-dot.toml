@@ -1,0 +1,17 @@
+# See default.py.
+[listeners.dot]
+protocol = "dot"
+address = "0.0.0.0:853"
+resolver = "answers"
+server-crt = "/certs/cert.pem"
+server-key = "/certs/key.pem"
+
+[groups.answers]
+type = "blocklist-v2"
+resolvers = ["nxdomain"]
+blocklist-format = "hosts"
+blocklist = ["${ADDRESS} www.example.com", "${ADDRESS} second.example.com"]
+
+[groups.nxdomain]
+type = "static-responder"
+rcode = 3

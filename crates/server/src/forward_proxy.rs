@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -33,7 +34,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::proxy::{Activity, Bound, Closed, NamePattern, Protocol, ProxyListener, relay};
+use crate::proxy::{Activity, Bound, Closed, NamePattern, Protocol, ProxyListener, Visit, relay};
 
 /// The one for sending mail, which spammers would use.
 const SMTP: u16 = 25;
@@ -109,6 +110,15 @@ enum Host {
     Name(String),
 }
 
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(address) => address.fmt(f),
+            Self::Name(name) => name.fmt(f),
+        }
+    }
+}
+
 impl Host {
     /// As in a URL, where IPv6 addresses have brackets.
     fn parse(text: &str) -> Option<Self> {
@@ -149,10 +159,22 @@ impl Options {
         }
     }
 
-    fn opened(&self, user: Option<&str>, peer: SocketAddr, host: &Host, port: u16) {
-        let user = user.unwrap_or(NO_LOGIN);
+    /// Connects for a user, and notes it.
+    async fn visit(
+        &self,
+        host: &Host,
+        port: u16,
+        peer: SocketAddr,
+        visit: &mut Visit,
+    ) -> Result<TcpStream, Closed> {
+        visit.site = Some(host.to_string());
+        visit.port = Some(port);
+        let server = self.open(host, port, peer.ip()).await?;
+        visit.connected(&server);
+        let user = visit.user.as_deref().unwrap_or(NO_LOGIN);
         self.listener.metrics.forwarded.inc(user);
-        debug!(listener = %self.listener.id, %peer, user, ?host, port, "connected");
+        debug!(listener = %self.listener.id, %peer, user, %host, port, "connected");
+        Ok(server)
     }
 }
 
@@ -167,15 +189,29 @@ impl Protocol for Socks5 {
     /// client about it.
     async fn connection(
         &self,
-        mut client: TcpStream,
+        client: TcpStream,
         peer: SocketAddr,
         _shutdown: CancellationToken,
+    ) -> Result<(), Closed> {
+        let mut visit = self.0.listener.visit(Self::NAME, peer);
+        let result = self.serve(client, peer, &mut visit).await;
+        result.inspect_err(|error| visit.failed(error))
+    }
+}
+
+impl Socks5 {
+    async fn serve(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        visit: &mut Visit,
     ) -> Result<(), Closed> {
         let timeouts = &self.0.listener.timeouts;
         client.set_nodelay(true)?;
         let request = timeout(timeouts.hello, socks_request(&mut client, &self.0.users));
         let (user, host, port) = request.await.map_err(io::Error::from)??;
-        let server = match self.0.open(&host, port, peer.ip()).await {
+        visit.user = user.map(Into::into);
+        let server = match self.0.visit(&host, port, peer, visit).await {
             Ok(server) => server,
             Err(error) => {
                 let code = match error {
@@ -186,9 +222,8 @@ impl Protocol for Socks5 {
                 return Err(error);
             }
         };
-        self.0.opened(user, peer, &host, port);
         client.write_all(&socks::reply(socks::SUCCEEDED)).await?;
-        relay(client, server, timeouts.idle).await?;
+        relay(client, server, timeouts.idle, visit).await?;
         Ok(())
     }
 }
@@ -234,7 +269,7 @@ async fn socks_request<'a>(
     if !methods.contains(&method) {
         let answer = [socks::VERSION, socks::NO_METHOD];
         client.write_all(&answer).await?;
-        return Err(Closed::Login);
+        return Err(Closed::NoLogin);
     }
     client.write_all(&[socks::VERSION, method]).await?;
     let mut user = None;
@@ -289,9 +324,9 @@ async fn short(client: &mut TcpStream) -> io::Result<Vec<u8>> {
 
 type Body = Either<Incoming, Full<Bytes>>;
 
-/// The connection to the site, and what gives the one to the client back once
+/// The connection to the site, its entry in the log, and what gives the one to the client back once
 /// it isn't used for HTTP anymore.
-type Tunnel = Mutex<Option<(TcpStream, OnUpgrade)>>;
+type Tunnel = Mutex<Option<(TcpStream, Visit, OnUpgrade)>>;
 
 impl Protocol for HttpProxy {
     const NAME: &str = "http-proxy";
@@ -311,7 +346,7 @@ impl Protocol for HttpProxy {
         let activity = Arc::new(Activity::new(timeouts.idle));
         let client = Watched {
             stream: client,
-            activity: activity.clone(),
+            watcher: activity.clone(),
         };
         let tunnel = Tunnel::default();
         let service = service_fn(|request| self.answer(request, peer, &tunnel));
@@ -334,17 +369,19 @@ impl Protocol for HttpProxy {
             }
         }
         let tunnel = tunnel.lock().unwrap().take();
-        let Some((mut server, upgrade)) = tunnel else {
+        let Some((mut server, visit, upgrade)) = tunnel else {
             return Ok(());
         };
         let upgraded = upgrade.await.map_err(io::Error::other)?;
-        let parts = upgraded.downcast::<TokioIo<Watched>>();
+        let parts = upgraded.downcast::<TokioIo<Watched<Arc<Activity>>>>();
         let parts = parts.expect("is the type from above");
         // What came right after the request.
+        visit.sent(parts.read_buf.len());
         timeout(timeouts.connect, server.write_all(&parts.read_buf))
             .await
             .map_err(io::Error::from)??;
-        relay(parts.io.into_inner().stream, server, timeouts.idle).await?;
+        let client = parts.io.into_inner().stream;
+        relay(client, server, timeouts.idle, &visit).await?;
         Ok(())
     }
 }
@@ -364,7 +401,7 @@ impl HttpProxy {
         listener.metrics.errors.inc(error.reason());
         debug!(listener = %listener.id, %peer, %error, "request failed");
         let status = match error {
-            Closed::Login => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            Closed::Login | Closed::NoLogin => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
             Closed::Forbidden => StatusCode::FORBIDDEN,
             Closed::Invalid(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::BAD_GATEWAY,
@@ -385,14 +422,12 @@ impl HttpProxy {
         peer: SocketAddr,
         tunnel: &Tunnel,
     ) -> Result<Response<Body>, Closed> {
-        let user = self.login(request.headers()).await?;
-        let is_tunnel = request.method() == Method::CONNECT;
-        let (host, port, authority) = site(request.uri(), is_tunnel)?;
-        let server = self.0.open(&host, port, peer.ip()).await?;
-        self.0.opened(user, peer, &host, port);
-        if is_tunnel {
+        let mut visit = self.0.listener.visit(Self::NAME, peer);
+        let result = self.open(&request, peer, &mut visit).await;
+        let (server, authority) = result.inspect_err(|error| visit.failed(error))?;
+        if request.method() == Method::CONNECT {
             let upgrade = hyper::upgrade::on(&mut request);
-            *tunnel.lock().unwrap() = Some((server, upgrade));
+            *tunnel.lock().unwrap() = Some((server, visit, upgrade));
             return Ok(Response::new(Either::Right(Full::default())));
         }
 
@@ -403,7 +438,10 @@ impl HttpProxy {
         let path = head.uri.path_and_query().cloned();
         head.uri = path.unwrap_or(PathAndQuery::from_static("/")).into();
         head.version = Version::HTTP_11;
-        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(server));
+        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(Watched {
+            stream: server,
+            watcher: visit,
+        }));
         let (mut sender, connection) = handshake.await.map_err(io::Error::other)?;
         // It ends with the response, or if the client leaves.
         tokio::spawn(connection);
@@ -414,13 +452,27 @@ impl HttpProxy {
         Ok(response.map(Either::Left))
     }
 
+    /// Connects to the site of a request. Also returns the header `Host`.
+    async fn open(
+        &self,
+        request: &Request<Incoming>,
+        peer: SocketAddr,
+        visit: &mut Visit,
+    ) -> Result<(TcpStream, HeaderValue), Closed> {
+        visit.user = self.login(request.headers()).await?.map(Into::into);
+        let is_tunnel = request.method() == Method::CONNECT;
+        let (host, port, authority) = site(request.uri(), is_tunnel)?;
+        let server = self.0.visit(&host, port, peer, visit).await?;
+        Ok((server, authority))
+    }
+
     async fn login(&self, headers: &HeaderMap) -> Result<Option<&str>, Closed> {
         let users = &self.0.users;
         if users.0.is_empty() {
             return Ok(None);
         }
         // Browsers only send it after they were asked for it.
-        let login = headers.get(PROXY_AUTHORIZATION).ok_or(Closed::Login)?;
+        let login = headers.get(PROXY_AUTHORIZATION).ok_or(Closed::NoLogin)?;
         let (name, password) = basic(login).ok_or(Closed::Login)?;
         users.login(&name, &password).await.map(Some)
     }
@@ -497,40 +549,65 @@ fn remove_own_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// Notes when something is sent or received.
-struct Watched {
+/// Tells a watcher what is sent and received.
+struct Watched<W> {
     stream: TcpStream,
-    activity: Arc<Activity>,
+    watcher: W,
 }
 
-impl Watched {
-    fn note<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if result.is_ready() {
-            self.activity.now();
-        }
-        result
+trait Watcher: Unpin {
+    fn read(&self, bytes: usize);
+    fn written(&self, bytes: usize);
+}
+
+/// For the connection to a client.
+impl Watcher for Arc<Activity> {
+    fn read(&self, _: usize) {
+        self.now();
+    }
+
+    fn written(&self, _: usize) {
+        self.now();
     }
 }
 
-impl AsyncRead for Watched {
+/// For the connection to a site.
+impl Watcher for Visit {
+    fn read(&self, bytes: usize) {
+        self.received(bytes);
+    }
+
+    fn written(&self, bytes: usize) {
+        self.sent(bytes);
+    }
+}
+
+impl<W: Watcher> AsyncRead for Watched<W> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(context, buffer);
-        self.note(result)
+        if result.is_ready() {
+            self.watcher.read(buffer.filled().len() - before);
+        }
+        result
     }
 }
 
-impl AsyncWrite for Watched {
+impl<W: Watcher> AsyncWrite for Watched<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(context, data);
-        self.note(result)
+        if let Poll::Ready(Ok(len)) = result {
+            self.watcher.written(len);
+        }
+        result
     }
 
     fn poll_write_vectored(
@@ -539,7 +616,10 @@ impl AsyncWrite for Watched {
         data: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write_vectored(context, data);
-        self.note(result)
+        if let Poll::Ready(Ok(len)) = result {
+            self.watcher.written(len);
+        }
+        result
     }
 
     fn is_write_vectored(&self) -> bool {

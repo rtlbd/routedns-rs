@@ -4,3 +4,10 @@
 /fuzz/corpus
 /fuzz/artifacts
 __pycache__
+# Only the folder itself: private keys must never get into Git.
+/certs/*
+!/certs/.gitkeep
+# The configuration of a server that runs from this folder
+/.env
+/compose.yml
+/config.toml

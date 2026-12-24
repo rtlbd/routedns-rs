@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod bans;
+pub mod certificate;
 pub mod config;
 pub mod connections;
 pub mod device_lock;

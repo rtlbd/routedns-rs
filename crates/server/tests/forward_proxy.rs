@@ -287,6 +287,88 @@ async fn http_errors() {
     assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
 }
 
+#[tokio::test]
+async fn logs_connections() {
+    let path = std::env::temp_dir().join(format!("rdns-proxy-log-{}", std::process::id()));
+    let log = format!(
+        "[proxy-log]\noutput-format = 'json'\noutput-file = '{}'",
+        path.display()
+    );
+    let site = echo().await.port();
+    let (web, _) = web("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let me = Some(("me", "secret"));
+    let start = Instant::now();
+
+    let http = Proxy::start("http-proxy", &format!("{USERS}\n{log}"), |_| {}).await;
+    let end = "Connection: close\r\n\r\n";
+    let mut client = http.connect().await;
+    let request = format!("CONNECT A.test:{site} HTTP/1.1\r\n{LOGIN}\r\nabc");
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
+    rest(&mut client).await;
+    let target = format!("http://b.test:{}/path", web.port());
+    http.http(&format!("GET {target} HTTP/1.1\r\n{LOGIN}{end}"))
+        .await;
+    http.http(&format!("CONNECT a.test:25 HTTP/1.1\r\n{LOGIN}{end}"))
+        .await;
+    // Not in the log: nothing, no login, and no site
+    drop(http.connect().await);
+    http.http(&format!("CONNECT a.test:25 HTTP/1.1\r\n{end}"))
+        .await;
+    http.http(&format!("GET / HTTP/1.1\r\n{LOGIN}{end}")).await;
+    let socks5 = Proxy::start("socks5", &format!("{USERS}\n{log}"), |_| {}).await;
+    socks5
+        .send(socks(Some(("me", "wrong")), "a.test", site))
+        .await;
+    let closed = closed_port().await;
+    socks5.send(socks(me, "127.0.0.1", closed)).await;
+    for proxy in [http, socks5] {
+        proxy.shutdown.cancel();
+        proxy.task.await.unwrap();
+    }
+
+    let mut lines = Vec::new();
+    while lines.len() < 5 && start.elapsed() < Duration::from_secs(20) {
+        sleep(Duration::from_millis(20)).await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("path") && !text.contains("wrong"), "{text}");
+        lines = text.lines().map(str::to_owned).collect();
+    }
+    std::fs::remove_file(&path).unwrap();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for line in &lines {
+        entries.push(serde_json::from_str(line).unwrap());
+    }
+    let brief = |entry: &serde_json::Value| {
+        let names = ["protocol", "user", "site", "port", "status"];
+        names
+            .map(|name| entry[name].to_string().replace('"', ""))
+            .join(" ")
+    };
+    let mut briefs: Vec<_> = entries.iter().map(brief).collect();
+    briefs.sort();
+    let mut expected = [
+        format!("http-proxy me a.test {site} ok"),
+        format!("http-proxy me b.test {} ok", web.port()),
+        "http-proxy me a.test 25 forbidden".into(),
+        "socks5   0 login".into(),
+        format!("socks5 me 127.0.0.1 {closed} unavailable"),
+    ];
+    expected.sort();
+    assert_eq!(briefs, expected);
+    let tunnel = entries.iter().find(|e| e["port"] == site).unwrap();
+    assert_eq!(
+        (&tunnel["sent"], &tunnel["received"]),
+        (&3.into(), &3.into())
+    );
+    assert_eq!(tunnel["listener"], "p");
+    assert_eq!(tunnel["client_ip"], "127.0.0.1");
+    assert_eq!(tunnel["server"], format!("127.0.0.1:{site}"));
+    assert!(tunnel["client_port"].as_u64().unwrap() > 1000);
+    let request = entries.iter().find(|e| e["site"] == "b.test").unwrap();
+    assert_eq!(request["received"], 40);
+}
+
 /// What a client sends to log in, and to ask for a name.
 fn socks(login: Option<(&str, &str)>, name: &str, port: u16) -> Vec<u8> {
     let short = |text: &str| [&[text.len() as u8], text.as_bytes()].concat();

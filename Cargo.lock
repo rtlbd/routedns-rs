@@ -2759,6 +2759,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jiff",
+ "nix",
  "odoh-rs",
  "quinn",
  "quinn-udp 0.6.3",
@@ -2783,6 +2784,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]

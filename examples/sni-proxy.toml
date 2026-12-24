@@ -15,6 +15,10 @@ address = { open = 100, new = 300, window = 30 }
 
 # --- Traffic ---
 
+# Who used which site, one line for each connection, on the standard output
+[proxy-log]
+output-format = "json"
+
 [listeners.https]
 address = ":443"
 # Apps can use other ports as well. The site is asked on the same one.
@@ -34,7 +38,7 @@ routes = [
   # environment variable, to keep the password out of this file.
   { names = [".news.example"], servers = ["http://192.0.2.20:3128", "http://192.0.2.21:3128"] },
   # All others get DNS over HTTPS from the listener below.
-  { servers = ["127.0.0.1:8443"], proxy-protocol = true },
+  { servers = ["127.0.0.1:8443"], proxy-protocol = true, log = false },
 ]
 
 
