@@ -174,14 +174,13 @@ docker build -t routedns-rs .
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
 ```
 
-CI does the same and pushes images to `ghcr.io/rtlbd/routedns-rs`. Keep that
-package private.
+CI does the same for every change, but only pushes the images of
+[releases](#releases) to `ghcr.io/rtlbd/routedns-rs`. Keep that package private.
 
 | Tag | What |
 |---|---|
 | `latest` | The last release that was published |
 | `v1.2.3` | One release. This never changes |
-| `main` | The last commit of `main` that passed the tests, released or not |
 
 ### Releases
 
