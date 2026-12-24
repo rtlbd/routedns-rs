@@ -10,6 +10,12 @@
 total = 20000
 address = { open = 500, new = 1000, window = 30 }
 
+# Who used which site, one line for each connection, on the standard output. To
+# find out whom a complaint is about, keep it for as long as the law says, and
+# tell your users. Remove this if you don't need it.
+[proxy-log]
+output-format = "json"
+
 # In browsers and systems, this is often called "web proxy" or "secure web proxy".
 [listeners.http]
 address = ":3128"

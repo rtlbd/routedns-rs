@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use rdns_dtls::{MAX_PACKET, Packets, REFUSAL, Session, Settings};
 use tokio::io::split;
@@ -14,11 +15,13 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
+use crate::certificate::Loaded;
 use crate::connections::Refusal;
 use crate::listener::{Channel, Listener};
 use crate::tcp::{Input, queries};
+use crate::tls::TlsFiles;
 
 /// Packets of a client that wait until it is their turn. More are lost.
 const QUEUE: usize = 64;
@@ -28,24 +31,45 @@ const MAX_HANDSHAKES: usize = 1000;
 
 pub(crate) struct DtlsServer {
     socket: Arc<UdpSocket>,
+    tls: TlsFiles,
+    /// What `settings` were made of.
+    certificate: Arc<Loaded>,
     settings: Settings,
 }
 
 impl DtlsServer {
-    pub(crate) async fn bind(address: SocketAddr, settings: Settings) -> io::Result<Self> {
+    pub(crate) async fn bind(address: SocketAddr, tls: TlsFiles) -> anyhow::Result<Self> {
+        let certificate = tls.certificate.get()?;
         Ok(Self {
+            settings: tls.load_dtls(&certificate).context("DTLS")?,
+            certificate,
+            tls,
             // Unlike the one for plain DNS, it has to allow that the system
             // splits packets, as an answer must be in a single one.
             socket: Arc::new(UdpSocket::bind(address).await?),
-            settings,
         })
+    }
+
+    /// Uses the certificate as it is now.
+    fn renew(&mut self) {
+        let Ok(certificate) = self.tls.certificate.get() else {
+            return;
+        };
+        if Arc::ptr_eq(&certificate, &self.certificate) {
+            return;
+        }
+        match self.tls.load_dtls(&certificate) {
+            Ok(settings) => self.settings = settings,
+            Err(error) => warn!("keeping the previous certificate for DTLS: {error:#}"),
+        }
+        self.certificate = certificate;
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    pub(crate) async fn serve(self, listener: Arc<Listener>, shutdown: CancellationToken) {
+    pub(crate) async fn serve(mut self, listener: Arc<Listener>, shutdown: CancellationToken) {
         let connections = TaskTracker::new();
         let peers = Arc::new(Mutex::new(Peers::default()));
         let mut buffer = vec![0; 1 << 16];
@@ -98,6 +122,7 @@ impl DtlsServer {
                 queue: tokio::sync::Mutex::new(entry.1),
             };
             let (entry, listener) = (entry.0, listener.clone());
+            self.renew();
             let (settings, shutdown) = (self.settings.clone(), shutdown.clone());
             connections.spawn(async move {
                 let handshake = timeout(

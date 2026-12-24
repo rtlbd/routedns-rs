@@ -174,8 +174,7 @@ impl Listener {
                 Socket::Quic(server.context("QUIC")?)
             }
             Transport::Dtls(tls) => {
-                let settings = tls.load_dtls().context("DTLS")?;
-                Socket::Dtls(DtlsServer::bind(self.address, settings).await?)
+                Socket::Dtls(DtlsServer::bind(self.address, tls.clone()).await?)
             }
         };
         Ok(Bound {

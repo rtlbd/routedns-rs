@@ -105,8 +105,22 @@ that a client doesn't use the connection of one tenant for another.
 
 Clients that don't come through HAProxy aren't added to the allowlist of
 RouteProxy, or reported to `device-binder`, so the API doesn't list their
-devices. The certificate is only read at the start, so restart the server when
-it is renewed.
+devices.
+
+## Certificates
+
+The files in `server-crt` and `server-key` are read again every 5 seconds. A new
+certificate is used for new connections, without a restart, and open ones go on.
+If the files don't fit together, or the new certificate has expired, the
+previous one stays. There is a warning each day when it ends in less than 14
+days, and `routedns.certificate.days` says how many are left. `ca`, for
+certificates of clients, is only read at the start.
+
+If the server runs from this folder, put `fullchain.pem` and `privkey.pem` into
+`certs/`, whose content Git ignores, and mount it with `./certs:/certs:ro`. Mount
+the folder, not the files, or the container doesn't see new ones. They have to
+be readable for the user 1000. [deploy/copy-certs.sh](deploy/copy-certs.sh) does
+this for certbot.
 
 ## Bans and limits
 
@@ -193,6 +207,7 @@ The first of the `routes` that matches is used:
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
   turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
   refuses the login, is only used for lack of others for 30 seconds.
+- `log = false` keeps its connections out of the [log](#log-of-the-proxies).
 - `proxy-protocol = true` tells the servers the address of the client. This lets
   a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
   could claim any address.
@@ -229,6 +244,21 @@ TCP, neither UDP nor `BIND`. The login isn't encrypted on the way to the proxy,
 which is how clients do it, so use passwords that are for nothing else. Limits,
 bans, idle connections and metrics are as for the SNI proxy, but `.forward`
 counts by user.
+
+## Log of the proxies
+
+`[proxy-log]` writes a line for each connection through the SNI, HTTP and SOCKS5
+proxies when it ends, with `output-format` and `output-file` as for `query-log`:
+
+```json
+{"time":"2026-01-01T10:00:00.000000Z","event":"proxy","listener":"http","protocol":"http-proxy","client_ip":"203.0.113.9","client_port":51234,"user":"rahim","site":"www.shop.example","port":443,"server":"192.0.2.10:443","status":"ok","sent":1840,"received":52311,"duration_ms":4210}
+```
+
+`time` is when it started. If the client didn't get to the site, `status` is the
+reason, such as `login`, `forbidden` or `unavailable`. With `client_port`, a
+mobile operator can tell customers apart that share an address. Paths, contents
+and passwords aren't in it. Clients that are banned or over a limit are only
+counted, and so are those that never asked for a site.
 
 ## Docker
 

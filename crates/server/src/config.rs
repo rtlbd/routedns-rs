@@ -19,6 +19,8 @@ pub struct Config {
     pub bans: Option<Bans>,
     #[serde(rename = "connection-limits")]
     pub connection_limits: Option<ConnectionLimits>,
+    #[serde(rename = "proxy-log")]
+    pub proxy_log: Option<ProxyLog>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
     #[serde(default)]
@@ -29,6 +31,16 @@ pub struct Config {
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub routers: BTreeMap<String, Router>,
+}
+
+/// A line for each connection through a proxy.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyLog {
+    #[serde(default)]
+    pub output_format: LogFormat,
+    /// Or else the standard output.
+    pub output_file: Option<PathBuf>,
 }
 
 /// Where to find out about tenants that clients name in TLS.
@@ -54,6 +66,10 @@ pub struct Bans {
     /// How often to read it, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_file_refresh() -> u64 {
@@ -299,6 +315,9 @@ pub struct SniRoute {
     /// Tell the servers the address of the client with the PROXY protocol.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Whether its connections are in the log of the proxies.
+    #[serde(default = "yes")]
+    pub log: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

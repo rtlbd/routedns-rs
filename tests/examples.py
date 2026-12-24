@@ -77,7 +77,7 @@ def dump(config):
     """The configuration as a file."""
     text = ""
     for kind, entries in config.items():
-        if kind == "connection-limits":
+        if kind in ("connection-limits", "proxy-log"):
             entries = {None: entries}
         for key, entry in entries.items():
             text += f"[{kind}]\n" if key is None else f'[{kind}."{key}"]\n'
@@ -293,6 +293,39 @@ def sni_proxy(lab, check):
         check("forwards connections as they are", lambda: site.accept()[0].recv(len(hello), socket.MSG_WAITALL), hello)
 
 
+def renewal(lab, check):
+    """Not an example: a certificate that is renewed while the server runs."""
+    files = [lab.path / name for name in ("cert.pem", "key.pem")]
+    own = [lab.path / f"renewed-{file.name}" for file in files]
+    first = [file.read_bytes() for file in files]
+    for file, content in zip(own, first):
+        file.write_bytes(content)
+    lab.resolver(
+        "renewal",
+        f'[listeners.dot]\nprotocol = "dot"\naddress = "127.0.0.1:5490"\nresolver = "a"\n'
+        f'server-crt = "{own[0]}"\nserver-key = "{own[1]}"\n[groups.a]\ntype = "drop"\n',
+    )
+    lab.wait_for(5490)
+
+    def served():
+        return ssl.get_server_certificate(("127.0.0.1", 5490), timeout=5).strip()
+
+    def renewed(expected):
+        deadline = time.monotonic() + 15
+        while served() != expected.decode().strip() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        return served()
+
+    check("has the first certificate", served, first[0].decode().strip())
+    lab.make_certificates()
+    second = [file.read_bytes() for file in files]
+    own[0].write_bytes(second[0])
+    time.sleep(6)
+    check("keeps it while the key is missing", served, first[0].decode().strip())
+    own[1].write_bytes(second[1])
+    check("has the new one without a restart", lambda: renewed(second[0]), second[0].decode().strip())
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -346,7 +379,7 @@ def main():
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

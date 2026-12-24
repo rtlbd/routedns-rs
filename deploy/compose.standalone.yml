@@ -23,7 +23,7 @@ services:
       # - "0.0.0.0:443:443/udp"
     volumes:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
-      # - ./certs:/certs:ro
+      # - ./certs:/certs:ro # fullchain.pem and privkey.pem, readable for user 1000
     # The container shouldn't ask itself for the addresses of upstream servers
     # and blocklists.
     dns: [1.1.1.1, 8.8.8.8]

@@ -37,7 +37,7 @@ class Lab:
     def __enter__(self):
         self.path = Path(tempfile.mkdtemp(prefix="routedns-rs-"))
         self.processes = {}
-        self._make_certificates()
+        self.make_certificates()
         return self
 
     def __exit__(self, kind, *_):
@@ -53,7 +53,7 @@ class Lab:
                 print(f"--- {log.name}", *log.read_text(errors="replace").splitlines()[-40:], sep="\n")
         shutil.rmtree(self.path)
 
-    def _make_certificates(self):
+    def make_certificates(self):
         key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
         names = "DNS:localhost,DNS:dns.test,DNS:*.dns.test,IP:127.0.0.1,IP:10.99.0.1"
         (self.path / "ext").write_text(f"subjectAltName={names}\nbasicConstraints=CA:FALSE\n")

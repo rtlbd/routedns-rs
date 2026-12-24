@@ -36,6 +36,7 @@ use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
 use crate::bans::Bans;
+use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
@@ -46,7 +47,7 @@ use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::odoh::{self, Odoh};
-use crate::proxy::{NamePattern, ProxyListener, ProxyMetrics, Timeouts};
+use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sni_proxy::{self, SniProxy};
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
@@ -54,9 +55,13 @@ use crate::tls::TlsFiles;
 /// Like RouteDNS.
 const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
+/// Listeners, connections to upstream servers, and logs.
+const OTHER_FILES: u64 = 500;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
+    /// How many files can be open at the same time with the connection limits.
+    pub max_files: Option<u64>,
     pub listeners: Vec<Listener>,
     pub admin: Vec<AdminListener>,
     pub sni_proxies: Vec<SniProxy>,
@@ -78,6 +83,8 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         services: Vec::new(),
         metrics: metrics.clone(),
         system_tls: None,
+        proxy_log: None,
+        certificates: HashMap::new(),
         tenants: None,
         bans: None,
         connections: None,
@@ -90,9 +97,18 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.services.push(bans.clone());
         builder.bans = Some(bans);
     }
+    let connections = config.connection_limits.as_ref().map(|l| l.total);
     if let Some(limits) = config.connection_limits {
         let limits = connection_limits(limits).context("connection-limits")?;
         builder.connections = Some(Arc::new(limits));
+    }
+    let has_proxy_log = config.proxy_log.is_some();
+    if let Some(log) = config.proxy_log {
+        let writer = LogWriter::new("proxy-log", log.output_file.as_deref(), &metrics);
+        builder.proxy_log = Some(ProxyLog {
+            writer: Arc::new(writer.context("proxy-log: can't open output-file")?),
+            format: log_format(log.output_format),
+        });
     }
     if let Some(lock) = config.device_lock {
         ensure!(
@@ -172,6 +188,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         "no listeners for DNS and no proxies are configured"
     );
     ensure!(
+        !has_proxy_log || has_proxies,
+        "[proxy-log] has no effect without a proxy"
+    );
+    ensure!(
         builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
         "[tenants] has no effect without a listener with tenant-from-sni"
     );
@@ -196,7 +216,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
                 .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
         "[connection-limits] has no effect: clients only come over UDP or through a proxy"
     );
+    // Those of proxies need another one for the site.
+    let files = if has_proxies { 2 } else { 1 };
     Ok(Pipeline {
+        max_files: connections.map(|total| files * u64::from(total) + OTHER_FILES),
         listeners,
         admin,
         sni_proxies,
@@ -254,7 +277,7 @@ fn add_listener(
             sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Tcp {
                 proxy_protocol,
-                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                tls: Some(builder.tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: None,
             };
             (address.with_default(853), resolver, allowed_net, transport)
@@ -268,7 +291,8 @@ fn add_listener(
             mutual_tls,
             ca,
         } => {
-            let transport = Transport::Dtls(tls_files(server_crt, server_key, mutual_tls, ca)?);
+            let transport =
+                Transport::Dtls(builder.tls_files(server_crt, server_key, mutual_tls, ca)?);
             (address.with_default(853), resolver, allowed_net, transport)
         }
         config::Listener::Doq {
@@ -284,7 +308,7 @@ fn add_listener(
         } => {
             sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Quic {
-                tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
+                tls: builder.tls_files(server_crt, server_key, mutual_tls, ca)?,
                 http: None,
             };
             (address.with_default(853), resolver, allowed_net, transport)
@@ -307,7 +331,9 @@ fn add_listener(
             ensure!(!no_tls || !tenant_from_sni, "tenant-from-sni needs TLS");
             sni = (tenant_from_sni, inactive_resolver);
             let tls = match (no_tls, server_crt, server_key) {
-                (false, Some(cert), Some(key)) => Some(tls_files(cert, key, mutual_tls, ca)?),
+                (false, Some(cert), Some(key)) => {
+                    Some(builder.tls_files(cert, key, mutual_tls, ca)?)
+                }
                 (true, None, None) if !mutual_tls && ca.is_none() => None,
                 (true, ..) => bail!("no-tls can't be used with a certificate, ca or mutual-tls"),
                 (false, ..) => bail!("server-crt and server-key are needed, or no-tls"),
@@ -370,7 +396,7 @@ fn add_listener(
             let odoh = Odoh { target, proxy };
             let transport = Transport::Tcp {
                 proxy_protocol: false,
-                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                tls: Some(builder.tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: Some(Http::oblivious(&id, odoh, &metrics)),
             };
             (address.with_default(443), resolver, allowed_net, transport)
@@ -382,7 +408,7 @@ fn add_listener(
             server_key,
         } => {
             let tls = match (server_crt, server_key) {
-                (Some(cert), Some(key)) => Some(tls_files(cert, key, false, None)?),
+                (Some(cert), Some(key)) => Some(builder.tls_files(cert, key, false, None)?),
                 (None, None) => None,
                 _ => bail!("both server-crt and server-key are needed, or neither"),
             };
@@ -426,6 +452,13 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn log_format(format: config::LogFormat) -> LogFormat {
+    match format {
+        config::LogFormat::Text => LogFormat::Text,
+        config::LogFormat::Json => LogFormat::Json,
+    }
 }
 
 fn forward_proxy(
@@ -485,6 +518,7 @@ fn sni_routes(
 
 fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<sni_proxy::Route> {
     let has_names = route.names.is_some();
+    let log = route.log;
     let names = route.names.unwrap_or_default();
     ensure!(!has_names || !names.is_empty(), "names is empty");
     let names = names.iter().map(|name| NamePattern::parse(name));
@@ -498,7 +532,7 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
                 "balance and proxy-protocol only work with servers"
             );
             let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
-            return Ok(sni_proxy::Route { names, target });
+            return Ok(sni_proxy::Route { names, target, log });
         }
         (None, Some(servers)) => servers,
         _ => bail!("either a resolver or servers are needed"),
@@ -523,7 +557,7 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
     };
     let servers = sni_proxy::Servers::new(servers, balance, route.proxy_protocol);
     let target = sni_proxy::Target::Servers(servers);
-    Ok(sni_proxy::Route { names, target })
+    Ok(sni_proxy::Route { names, target, log })
 }
 
 /// Reads a seed that is written in hexadecimal.
@@ -561,23 +595,6 @@ fn connection_limits(limits: config::ConnectionLimits) -> anyhow::Result<Connect
         limit("tenant", limits.tenant)?,
     );
     Ok(ConnectionLimits::new(limits.total, address, tenant))
-}
-
-fn tls_files(
-    certificate: PathBuf,
-    key: PathBuf,
-    mutual_tls: bool,
-    ca: Option<PathBuf>,
-) -> anyhow::Result<TlsFiles> {
-    ensure!(
-        mutual_tls == ca.is_some(),
-        "mutual-tls and ca only work together"
-    );
-    Ok(TlsFiles {
-        certificate,
-        key,
-        client_ca: ca,
-    })
 }
 
 enum Node {
@@ -619,10 +636,41 @@ struct Builder {
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
+    proxy_log: Option<ProxyLog>,
+    /// By their files, since listeners can share them.
+    certificates: HashMap<(PathBuf, PathBuf), Arc<Certificate>>,
 }
 
 impl Builder {
     /// The resolver with this ID, after building it and all that it uses.
+    fn tls_files(
+        &mut self,
+        certificate: PathBuf,
+        key: PathBuf,
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+    ) -> anyhow::Result<TlsFiles> {
+        ensure!(
+            mutual_tls == ca.is_some(),
+            "mutual-tls and ca only work together"
+        );
+        let files = (certificate, key);
+        let certificate = match self.certificates.get(&files) {
+            Some(certificate) => certificate.clone(),
+            None => {
+                let (chain, key) = files.clone();
+                let certificate = Arc::new(Certificate::new(chain, key, &self.metrics));
+                self.services.push(certificate.clone());
+                self.certificates.insert(files, certificate.clone());
+                certificate
+            }
+        };
+        Ok(TlsFiles {
+            certificate,
+            client_ca: ca,
+        })
+    }
+
     fn proxy(
         &self,
         id: String,
@@ -639,6 +687,7 @@ impl Builder {
             allow_private: false,
             any_site: false,
             metrics: ProxyMetrics::new(&id, &self.metrics),
+            log: self.proxy_log.clone(),
             id,
         }
     }
@@ -1285,10 +1334,7 @@ impl Builder {
                 output_file,
             } => {
                 let next = self.resolver(&resolvers.0)?;
-                let format = match output_format {
-                    config::LogFormat::Text => LogFormat::Text,
-                    config::LogFormat::Json => LogFormat::Json,
-                };
+                let format = log_format(output_format);
                 let writer = LogWriter::new(id, output_file.as_deref(), &self.metrics)
                     .context("can't open output-file")?;
                 Arc::new(QueryLog::new(id, next, format, writer))
@@ -1693,7 +1739,8 @@ mod tests {
         let pipeline = build(Config::parse(&text).unwrap()).unwrap();
         assert_eq!(pipeline.listeners.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
-        assert_eq!(pipeline.services.len(), 7);
+        // One of them is the certificate.
+        assert_eq!(pipeline.services.len(), 8);
     }
 
     #[test]
@@ -1720,7 +1767,8 @@ mod tests {
         assert!(pipeline.listeners.iter().all(|l| l.bans.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.device_lock.is_some()));
-        assert_eq!(pipeline.services.len(), 3);
+        // One of them is the certificate.
+        assert_eq!(pipeline.services.len(), 4);
     }
 
     #[test]
@@ -1730,6 +1778,26 @@ mod tests {
         assert_eq!(pipeline.sni_proxies.len(), 1);
         assert_eq!(pipeline.sni_proxies[0].routes.len(), 4);
         assert_eq!(pipeline.sni_proxies[0].listener.additional_ports, [20002]);
+    }
+
+    #[test]
+    fn listeners_share_certificates() {
+        let listener = |name: &str, files: &str| {
+            format!(
+                "[listeners.{name}]\nprotocol = 'dot'\naddress = ':0'\nresolver = 'b'\n\
+                 server-crt = '{files}.pem'\nserver-key = '{files}.key'\n"
+            )
+        };
+        let listeners = [listener("a", "x"), listener("b", "x"), listener("c", "y")];
+        let text = format!("{}[groups.b]\ntype = 'drop'", listeners.concat());
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
+        assert_eq!((pipeline.listeners.len(), pipeline.services.len()), (3, 2));
+        assert_eq!(pipeline.max_files, None);
+        let error = error(&format!("{text}\n[proxy-log]"));
+        assert!(error.contains("no effect without a proxy"), "{error}");
+        let text = format!("{text}\n[connection-limits]\ntotal = 1000");
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
+        assert_eq!(pipeline.max_files, Some(1500));
     }
 
     #[test]
