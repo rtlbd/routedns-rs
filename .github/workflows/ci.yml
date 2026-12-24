@@ -73,6 +73,7 @@ jobs:
           printf 'version=%s\nrelease=%s\n' "$version" "$release" >> "$GITHUB_OUTPUT"
 
   # Builds the image and tests it behind HAProxy, on both kinds of processors.
+  # Only those of releases are pushed.
   image:
     strategy:
       fail-fast: false
@@ -103,19 +104,19 @@ jobs:
       - name: Test behind HAProxy
         run: deploy/test/run.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: needs.plan.outputs.release != ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: needs.plan.outputs.release != ''
         run: docker push "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
 
-  # Images of main get their name in the registry when both work. Docker then
-  # takes the one for its processor. "latest" is only changed by release.yml.
+  # The images of a release get its name in the registry when both work. Docker
+  # then takes the one for its processor. "latest" is only changed by release.yml.
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.plan.outputs.release != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     needs: [plan, image]
@@ -131,7 +132,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: |
-          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:main" ${RELEASE:+--tag "$IMAGE:$RELEASE"} \
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:$RELEASE" \
             "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
 
   # The release is only visible to others, and "latest", once someone publishes it.
