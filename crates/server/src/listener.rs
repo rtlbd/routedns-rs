@@ -14,17 +14,17 @@ use rdns_core::{ClientInfo, Resolver, pad, rcode_name, reply, strip_padding};
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
-use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
 use crate::bans::Bans;
 use crate::connections::{ConnectionLimits, Permit, Refusal};
+use crate::device_lock::{DeviceLock, Held};
 use crate::http::Http;
 use crate::quic::QuicServer;
 use crate::tenants::{Status, TenantAccess};
-use crate::tls::TlsFiles;
+use crate::tls::{Fingerprint, TlsFiles};
 use crate::udp::UdpServer;
 
 const DNS_HEADER_LEN: usize = 12;
@@ -47,6 +47,8 @@ pub struct Listener {
     pub bans: Option<Arc<Bans>>,
     /// Shared by the listeners that clients connect to directly.
     pub connections: Option<Arc<ConnectionLimits>>,
+    /// Shared by the listeners that find tenants by the server name.
+    pub device_lock: Option<Arc<DeviceLock>>,
     pub limits: Limits,
     pub metrics: ListenerMetrics,
     pub transport: Transport,
@@ -130,6 +132,13 @@ pub(crate) enum Channel {
     Encrypted,
 }
 
+/// A connection that counts for its tenant until this is dropped.
+#[derive(Default)]
+pub(crate) struct Counted(
+    #[expect(dead_code, reason = "only dropped")] Option<Permit>,
+    #[expect(dead_code, reason = "only dropped")] Option<Held>,
+);
+
 /// A listener that has its address and is ready to serve.
 pub struct Bound {
     listener: Arc<Listener>,
@@ -138,7 +147,7 @@ pub struct Bound {
 
 enum Socket {
     Udp(UdpServer),
-    Tcp(TcpListener, Option<TlsAcceptor>),
+    Tcp(TcpListener, Option<Arc<ServerConfig>>),
     Quic(QuicServer),
 }
 
@@ -152,8 +161,7 @@ impl Listener {
                     None => &[],
                 };
                 let config = tls.as_ref().map(|t| t.load(protocols)).transpose()?;
-                let acceptor = config.map(|c: ServerConfig| TlsAcceptor::from(Arc::new(c)));
-                Socket::Tcp(TcpListener::bind(self.address).await?, acceptor)
+                Socket::Tcp(TcpListener::bind(self.address).await?, config.map(Arc::new))
             }
             Transport::Quic { tls, http } => {
                 let server = QuicServer::bind(self.address, tls, http.is_some(), &self.limits);
@@ -202,26 +210,55 @@ impl Listener {
 
     /// Finds out which tenant a client belongs to, once it has said which
     /// server it wants to talk to. The error is the reason to turn it away.
-    /// The connection counts for the tenant as long as the permit exists.
     pub(crate) fn identify(
         &self,
         client: &mut ClientInfo,
         server_name: Option<Arc<str>>,
-    ) -> Result<Option<Permit>, &'static str> {
+    ) -> Result<(), &'static str> {
         client.server_name = server_name;
         let Some(access) = &self.tenants else {
-            return Ok(None);
+            return Ok(());
         };
         let name = client.server_name.as_deref();
         client.tenant = name.and_then(|name| access.tenants.by_name(name));
         self.resolver_for(client)?;
-        let (Some(connections), Some(tenant)) = (&self.connections, &client.tenant) else {
-            return Ok(None);
+        Ok(())
+    }
+
+    /// Whether clients can use up something of their tenant by connecting.
+    pub(crate) fn counts_for_tenant(&self) -> bool {
+        self.tenants.is_some() && (self.connections.is_some() || self.device_lock.is_some())
+    }
+
+    /// Counts a connection for the tenant of the client, as long as the result
+    /// exists. The address of the client has to be proven, or else anyone
+    /// could use up what a tenant may have. `close` closes the connection.
+    pub(crate) fn count_for_tenant(
+        &self,
+        client: &ClientInfo,
+        fingerprint: Option<Fingerprint>,
+        close: &CancellationToken,
+    ) -> Result<Counted, &'static str> {
+        let tenant = client.tenant.as_ref().filter(|_| self.tenants.is_some());
+        let Some(tenant) = tenant else {
+            return Ok(Counted::default());
         };
-        let permit = connections.tenant(tenant);
-        permit
-            .map(Some)
-            .inspect_err(|reason| self.metrics.errors.inc(reason))
+        let counted = || {
+            let connections = self.connections.as_ref();
+            let permit = connections.map(|c| c.tenant(tenant)).transpose()?;
+            let Some(lock) = &self.device_lock else {
+                return Ok(Counted(permit, None));
+            };
+            let fingerprint = fingerprint.ok_or("device-unknown")?;
+            let device = lock.enter(tenant, client.source_ip, fingerprint, close.clone());
+            if device.is_none() {
+                let (tenant, ip) = (tenant.as_str(), client.source_ip);
+                info!(listener = %self.id, tenant, %ip, "refused: too many devices");
+                return Err("device-lock");
+            }
+            Ok(Counted(permit, device))
+        };
+        counted().inspect_err(|reason| self.metrics.errors.inc(reason))
     }
 
     /// Who answers this client. Its tenant may have changed since it connected.
@@ -396,7 +433,7 @@ impl Transport {
 async fn accept_streams(
     listener: Arc<Listener>,
     socket: TcpListener,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<ServerConfig>>,
     shutdown: CancellationToken,
 ) {
     let connections = TaskTracker::new();

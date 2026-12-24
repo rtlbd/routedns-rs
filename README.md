@@ -19,7 +19,7 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 3 | Listeners and clients for UDP, DoT, DoH (HTTP/1.1, 2 and 3) and DoQ | done |
 | 4 | Other groups and modifiers, conditions of routes, cache options | done |
 | | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
-| | Bans and connection limits without HAProxy | done |
+| | Bans, connection limits and device lock without HAProxy | done |
 | 5 | Other blocklist formats | next |
 | 6 | ODoH, DTLS, Lua | |
 
@@ -70,9 +70,10 @@ start there are none. A change that is only made in the memory of HAProxy, as
 An HTTPS request for another host than the server name gets status 421, so
 that a client doesn't use the connection of one tenant for another.
 
-Clients that don't come through HAProxy also bypass its device lock and the
-allowlist of RouteProxy. The certificate is only read at the start, so restart
-the server when it is renewed.
+Clients that don't come through HAProxy aren't added to the allowlist of
+RouteProxy, or reported to `device-binder`, so the API doesn't list their
+devices. The certificate is only read at the start, so restart the server when
+it is renewed.
 
 ## Bans and limits
 
@@ -105,8 +106,35 @@ those of HAProxy for DoT:
   its userland proxy, all clients seem to have one address and share a limit.
 
 Refused clients are counted in `routedns.listener.<id>.error` as `banned`,
-`address-connections`, `address-rate`, `tenant-connections`, `tenant-rate` or
-`connections`.
+`address-connections`, `address-rate`, `tenant-connections`, `tenant-rate`,
+`connections` or `device-lock`.
+
+## Device lock
+
+`[device-lock]` limits the devices of each tenant, for listeners with
+`tenant-from-sni`. As in HAProxy, there are 3 places by default (`devices`), and
+a device is a client address together with a kind of TLS client:
+
+- With IPv6, the /64 network counts, since devices change the rest.
+- The kind of TLS client is what it offers in TLS: cipher suites and key
+  exchange groups. A browser counts as one device over HTTP/2 and HTTP/3.
+- Equal devices behind one address, such as two phones of the same model at
+  home, count as one. A phone that changes its address counts as another device.
+
+A device keeps its place while it is connected and for 600 seconds (`ttl`) after
+that. In HAProxy the time starts with the connection. Places are only in memory,
+and HAProxy has its own, so a tenant that uses both can have 3 with each.
+
+With `reset-token`, usually `"${HAPROXY_INTERNAL_TOKEN}"`, admin listeners
+accept the request that `routedns-api` sends to HAProxy to free the places:
+
+```
+POST /internal/v1/tenant/<tenant>/device-lock/reset
+X-Internal-Token: <token>
+```
+
+This also closes the connections of the tenant. The API only knows one address
+for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
 
 ## Docker
 

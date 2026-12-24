@@ -16,6 +16,14 @@ const PREFIX6: u8 = 64;
 /// After that, clients have to prove that the address is theirs.
 const MAX_UNPROVEN: u32 = 1000;
 
+/// The addresses that belong to the same client as this one.
+pub(crate) fn client_network(address: IpAddr) -> IpNet {
+    match address {
+        IpAddr::V4(_) => IpNet::from(address),
+        IpAddr::V6(_) => IpNet::new_assert(address, PREFIX6).trunc(),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limit {
     /// Connections at the same time.
@@ -87,10 +95,7 @@ impl ConnectionLimits {
         proven: bool,
         now: Instant,
     ) -> Result<Permit, Refusal> {
-        let key = match address {
-            IpAddr::V4(_) => IpNet::from(address),
-            IpAddr::V6(_) => IpNet::new_assert(address, PREFIX6).trunc(),
-        };
+        let key = client_network(address);
         let state = &mut *self.state.lock().unwrap();
         if state.addresses.advance(now) {
             state.unproven = 0;

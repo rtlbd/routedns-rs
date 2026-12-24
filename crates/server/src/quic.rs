@@ -5,13 +5,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use hickory_proto::op::OpCode;
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hyper::StatusCode;
 use hyper::body::{Buf, Bytes};
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
-use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig};
+use quinn::{Connecting, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig};
 use rdns_core::ClientInfo;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -23,7 +23,7 @@ use crate::connections::Refusal;
 use crate::http::{MAX_BODY, respond, status};
 use crate::listener::{Channel, Limits, Listener, accept};
 use crate::tcp::frame;
-use crate::tls::TlsFiles;
+use crate::tls::{Seen, TlsFiles, observe};
 
 /// Error codes of DNS over QUIC.
 const NO_ERROR: u32 = 0;
@@ -39,6 +39,26 @@ const LINGER: Duration = Duration::from_millis(200);
 
 pub(crate) struct QuicServer {
     endpoint: Endpoint,
+    config: QuicConfig,
+}
+
+/// What the endpoint uses, to change it for single connections.
+#[derive(Clone)]
+struct QuicConfig {
+    server: ServerConfig,
+    tls: Arc<rustls::ServerConfig>,
+}
+
+impl QuicConfig {
+    fn accept(&self, incoming: Incoming, observed: bool) -> anyhow::Result<(Connecting, Seen)> {
+        if !observed {
+            return Ok((incoming.accept()?, Seen::default()));
+        }
+        let (tls, seen) = observe(&self.tls);
+        let mut config = self.server.clone();
+        config.crypto = Arc::new(QuicServerConfig::try_from(tls)?);
+        Ok((incoming.accept_with(Arc::new(config))?, seen))
+    }
 }
 
 impl QuicServer {
@@ -53,14 +73,20 @@ impl QuicServer {
             // Queries can come with the handshake. Repeating one is harmless.
             tls.max_early_data_size = u32::MAX;
         }
-        let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        let tls = Arc::new(tls);
+        let crypto = QuicServerConfig::try_from(tls.clone())?;
+        let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let transport = Arc::get_mut(&mut config.transport).expect("is new");
         transport.max_idle_timeout(Some(limits.session_idle.try_into()?));
         transport.max_concurrent_bidi_streams((limits.concurrent_queries as u32).into());
         // HTTP/3 needs three, DNS over QUIC none.
         transport.max_concurrent_uni_streams(if http { 8u8 } else { 0 }.into());
         Ok(Self {
-            endpoint: Endpoint::server(config, address)?,
+            endpoint: Endpoint::server(config.clone(), address)?,
+            config: QuicConfig {
+                server: config,
+                tls,
+            },
         })
     }
 
@@ -97,10 +123,11 @@ impl QuicServer {
                     continue;
                 }
             };
-            let (listener, shutdown) = (listener.clone(), shutdown.clone());
+            let (listener, shutdown) = (listener.clone(), shutdown.child_token());
+            let config = self.config.clone();
             connections.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = connection(&listener, incoming, shutdown).await {
+                if let Err(error) = connection(&listener, incoming, &config, shutdown).await {
                     debug!(listener = %listener.id, %peer, %error, "connection closed");
                 }
             });
@@ -117,36 +144,51 @@ impl QuicServer {
 async fn connection(
     listener: &Arc<Listener>,
     incoming: Incoming,
+    config: &QuicConfig,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let mut connecting = incoming.accept()?;
+    let proven = incoming.remote_address_validated();
+    let (mut connecting, seen) = config.accept(incoming, listener.device_lock.is_some())?;
     let mut client = listener.client(connecting.remote_address().ip());
     let is_http = listener.transport.http().is_some();
     // It isn't there yet if the client needed several packets to say hello.
     let handshake = timeout(listener.limits.handshake, connecting.handshake_data());
     let data = handshake.await??.downcast::<HandshakeData>().ok();
     let server_name = data.and_then(|data| data.server_name).map(Into::into);
-    // Also has the permit, which has to live as long as the connection.
-    let identified = listener.identify(&mut client, server_name);
-    if let Err(reason) = identified {
+    let reject = |connection: Connection, reason: &'static str| {
+        let code = if is_http {
+            HTTP_REJECTED
+        } else {
+            UNSPECIFIED_ERROR
+        };
+        connection.close(code.into(), b"");
+        anyhow!(reason)
+    };
+    if let Err(reason) = listener.identify(&mut client, server_name) {
         if let Ok((connection, _)) = connecting.into_0rtt() {
-            let code = if is_http {
-                HTTP_REJECTED
-            } else {
-                UNSPECIFIED_ERROR
-            };
-            connection.close(code.into(), b"");
+            return Err(reject(connection, reason));
         }
         bail!(reason);
     }
-    if is_http {
-        let connection = timeout(listener.limits.handshake, connecting).await??;
-        return http3(listener, connection, client, shutdown).await;
-    }
-    let connection = match connecting.into_0rtt() {
+    // The end of the handshake proves the address.
+    let complete = is_http || (!proven && listener.counts_for_tenant());
+    let early = if complete {
+        Err(connecting)
+    } else {
+        connecting.into_0rtt()
+    };
+    let connection = match early {
         Ok((connection, _)) => connection,
         Err(connecting) => timeout(listener.limits.handshake, connecting).await??,
     };
+    let counted = listener.count_for_tenant(&client, seen.get(), &shutdown);
+    let _counted = match counted {
+        Ok(counted) => counted,
+        Err(reason) => return Err(reject(connection, reason)),
+    };
+    if is_http {
+        return http3(listener, connection, client, shutdown).await;
+    }
     listener.metrics.sessions.inc();
     let client = Arc::new(client);
     let mut queries = JoinSet::new();

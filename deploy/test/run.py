@@ -90,9 +90,11 @@ def ask_udp(number, name):
         return parse(client.recv(4096))
 
 
-def ask(tenant, name, dot=None):
+def ask(tenant, name, dot=None, other_device=False):
     """Asks through HAProxy, or directly at the port `dot`."""
     context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
+    if other_device:
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
     query = make_query(name)
     with socket.create_connection(("127.0.0.1", dot or DOT), timeout=10) as plain:
         with context.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
@@ -139,11 +141,16 @@ def wait_until_ready():
     wait_until("HAProxy health checks pass", haproxy_sees_both_listeners)
 
 
-def read_metrics():
+def ask_admin(path, **options):
     context = ssl.create_default_context(cafile=str(CERTS / "ca.pem"))
     context.check_hostname = False
-    with urllib.request.urlopen(f"https://127.0.0.1:{ADMIN}/routedns/vars", context=context, timeout=5) as response:
+    request = urllib.request.Request(f"https://127.0.0.1:{ADMIN}{path}", **options)
+    with urllib.request.urlopen(request, context=context, timeout=5) as response:
         return json.load(response)
+
+
+def read_metrics():
+    return ask_admin("/routedns/vars")
 
 
 def test():
@@ -158,9 +165,9 @@ def test():
     for number, what in [(5300, "UDP"), (5310, "UDP and DoH"), (5311, "UDP and DoQ")]:
         expect(f"without HAProxy, over {what}", ask_udp(number, "www.example.com"), (NOERROR, 1))
 
-    def ask_sni(tenant, name):
+    def ask_sni(tenant, name, **options):
         try:
-            return ask(tenant, name, port("routedns", 8854))
+            return ask(tenant, name, port("routedns", 8854), **options)
         except (ConnectionError, ssl.SSLError):
             return "refused"
 
@@ -168,6 +175,12 @@ def test():
     expect("expired tenant by server name", ask_sni("old", "www.gov.bd"), (NXDOMAIN, None))
     expect("suspended tenant by server name", ask_sni("bad", "www.example.com"), "refused")
     expect("unknown server name", ask_sni("nobody", "www.example.com"), "refused")
+    expect("too many devices", ask_sni("old", "www.example.com", other_device=True), "refused")
+    answer = ask_admin("/internal/v1/tenant/old/device-lock/reset", method="POST", headers={"X-Internal-Token": "secret"})
+    expect("device lock reset", answer["slots_cleared"], 1)
+    expect("device after the reset", ask_sni("old", "www.example.com", other_device=True), (NOERROR, 1))
+    expect("the other device after the reset", ask_sni("old", "www.example.com"), "refused")
+    ask_admin("/internal/v1/tenant/old/device-lock/reset", method="POST", headers={"X-Internal-Token": "secret"})
     replace("suspended.map", "bad 1\ndirect 1\n")
     wait_until("suspended while it runs", lambda: ask_sni("direct", "www.gov.bd") == "refused", 5)
 

@@ -67,6 +67,7 @@ async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
         tenants: None,
         bans: None,
         connections: None,
+        device_lock: None,
         transport: tcp(true),
         limits: Limits {
             handshake: Duration::from_millis(200),

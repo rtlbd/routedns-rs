@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use rdns_core::{ClientInfo, TenantId};
 use rdns_proxy_protocol as proxy;
+use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, join, split};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -17,6 +18,7 @@ use tracing::error;
 
 use crate::http::Http;
 use crate::listener::{Channel, Listener, Transport, accept};
+use crate::tls::{Seen, observe};
 
 /// PROXY protocol v2 TLV that carries the tenant code. HAProxy sets it with
 /// `set-proxy-v2-tlv-fmt(0xE1)`.
@@ -26,7 +28,7 @@ pub(crate) async fn connection(
     listener: &Arc<Listener>,
     stream: TcpStream,
     peer: SocketAddr,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<ServerConfig>>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let Transport::Tcp {
@@ -64,13 +66,24 @@ pub(crate) async fn connection(
     match (tls, http) {
         (None, _) => Http::connection(listener, stream, client, shutdown).await,
         (Some(tls), http) => {
+            let (tls, seen) = if listener.device_lock.is_some() {
+                let (tls, seen) = observe(&tls);
+                (Arc::new(tls), seen)
+            } else {
+                (tls, Seen::default())
+            };
+            let tls = TlsAcceptor::from(tls);
             let stream = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 stream = timeout(handshake, tls.accept(stream)) => stream??,
             };
             let server_name = stream.get_ref().1.server_name().map(Into::into);
-            let _permit = listener
+            listener
                 .identify(&mut client, server_name)
+                .map_err(io::Error::other)?;
+            let shutdown = shutdown.child_token();
+            let _counted = listener
+                .count_for_tenant(&client, seen.get(), &shutdown)
                 .map_err(io::Error::other)?;
             if http.is_some() {
                 return Http::connection(listener, stream, client, shutdown).await;

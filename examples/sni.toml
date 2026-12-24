@@ -7,8 +7,8 @@
 # container also needs the volumes "haproxy_maps" and "routedns_api_data", the
 # certificate, and ports 853/udp and 443/udp.
 #
-# These clients still bypass some checks in HAProxy: the device lock, and the
-# allowlist of RouteProxy.
+# These clients aren't added to the allowlist of RouteProxy, or to the devices
+# that the API lists.
 
 [tenants]
 zone = "dns.routedns.io"
@@ -28,6 +28,15 @@ refresh = 5
 total = 5000
 address = { open = 20, new = 60, window = 30 }
 tenant = { open = 30, new = 240, window = 60 }
+
+# A device is a client address and a kind of TLS client. It keeps its place for
+# "ttl" seconds after its last connection. These are the defaults.
+#
+# To free the places of a tenant before that, set reset-token to
+# "${HAPROXY_INTERNAL_TOKEN}" and add an admin listener.
+[device-lock]
+devices = 3
+ttl = 600
 
 [listeners.doq]
 address = ":853"

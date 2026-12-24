@@ -17,14 +17,17 @@ use rdns_upstream::{
     UdpOptions, tls_config,
 };
 use reqwest::StatusCode;
+use routedns_rs::admin::{AdminListener, DeviceReset};
 use routedns_rs::bans::Bans;
 use routedns_rs::connections::{ConnectionLimits, Limit};
+use routedns_rs::device_lock::DeviceLock;
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -75,6 +78,20 @@ impl Files {
             key: self.path("dns.test.key"),
             client_ca: client_ca.then(|| self.path("ca.pem")),
         }
+    }
+
+    /// There are three, which differ in what they say in TLS.
+    fn device(&self, number: usize) -> Arc<rustls::ClientConfig> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites.rotate_left(number);
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = CertificateDer::from_pem_file(self.path("ca.pem")).unwrap();
+        roots.add(ca).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap();
+        let config = config.with_root_certificates(roots).with_no_client_auth();
+        Arc::new(config)
     }
 
     fn client(&self, certificate: bool) -> Arc<rustls::ClientConfig> {
@@ -150,6 +167,7 @@ async fn start_with(
         tenants: None,
         bans: None,
         connections: None,
+        device_lock: None,
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", &metrics),
         transport: transport(&metrics),
@@ -505,6 +523,7 @@ async fn closes_idle_http_connections() {
         tenants: None,
         bans: None,
         connections: None,
+        device_lock: None,
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
         transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
@@ -558,13 +577,13 @@ async fn udp_answers_from_the_address_that_was_asked() {
 
 /// Two servers in one: `probe` for active tenants and `inactive` for others.
 async fn tenant_server(files: &Files, protocol: Protocol) -> (Server, Arc<Probe>) {
-    tenant_server_with(files, protocol, None).await
+    tenant_server_with(files, protocol, |_| {}).await
 }
 
 async fn tenant_server_with(
     files: &Files,
     protocol: Protocol,
-    connections: Option<Arc<ConnectionLimits>>,
+    edit: impl FnOnce(&mut Listener),
 ) -> (Server, Arc<Probe>) {
     let (map, suspended) = (files.path("tenants.map"), files.path("suspended.map"));
     std::fs::write(&map, "acme 1\nold 0\nbad 1\n").unwrap();
@@ -580,7 +599,7 @@ async fn tenant_server_with(
     let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
     let server = start_with(ANY, transport, |listener| {
         listener.tenants = Some(access);
-        listener.connections = connections;
+        edit(listener);
     })
     .await;
     (server, inactive)
@@ -725,7 +744,8 @@ async fn limits_connections_with_every_protocol() {
         }
 
         let limits = connection_limits(100, 100, 2);
-        let (server, _) = tenant_server_with(&files, protocol, Some(limits)).await;
+        let (server, _) =
+            tenant_server_with(&files, protocol, |l| l.connections = Some(limits)).await;
         let client = |name| protocol.client_for(name, server.address, tls.clone());
         let old = client("old.dns.test");
         ask(&*old, "a.").await.unwrap();
@@ -811,5 +831,136 @@ async fn bans_clients_behind_a_proxy() {
         let mut stream = TcpStream::connect(server.address).await.unwrap();
         stream.write_all(&data).await.unwrap();
         assert_eq!(stream.read_u16().await.is_ok(), answered, "{address}");
+    }
+}
+
+#[tokio::test]
+async fn limits_the_devices_of_a_tenant() {
+    for protocol in ENCRYPTED {
+        let files = Files::new();
+        let lock = Arc::new(DeviceLock::new(2, Duration::from_secs(600)));
+        let admin = AdminListener {
+            id: "admin".into(),
+            address: ANY.parse().unwrap(),
+            allowed_net: vec![],
+            tls: None,
+            metrics: Arc::default(),
+            reset: Some(DeviceReset {
+                lock: lock.clone(),
+                token: "secret".into(),
+            }),
+        };
+        let admin = admin.bind().await.unwrap();
+        let url = format!(
+            "http://{}/internal/v1/tenant/ACME/device-lock/reset",
+            admin.local_addr().unwrap()
+        );
+        tokio::spawn(admin.serve(CancellationToken::new()));
+        let edit = |listener: &mut Listener| listener.device_lock = Some(lock);
+        let (server, _) = tenant_server_with(&files, protocol, edit).await;
+        let client = |name, device| protocol.client_for(name, server.address, files.device(device));
+        let acme = |device| client("acme.dns.test", device);
+        let refused = async |device| {
+            let started = Instant::now();
+            let answer = ask(&*acme(device), "a.").await;
+            // The client is told, and doesn't have to wait.
+            assert!(started.elapsed() < TIMEOUT / 2, "{protocol:?}");
+            answer.is_err()
+        };
+
+        let first = acme(0);
+        ask(&*first, "a.").await.unwrap();
+        ask(&*acme(1), "a.").await.unwrap();
+        assert!(refused(2).await, "{protocol:?}");
+        let errors = server.metrics.map("listener.test.error");
+        assert!(errors.get("device-lock") >= 1, "{protocol:?}");
+        // Known devices can connect again, also after they were gone.
+        for device in [0, 1, 1] {
+            ask(&*acme(device), "a.").await.unwrap();
+        }
+        ask(&*client("old.dns.test", 2), "a.").await.unwrap();
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (token, method, expected) in [
+            ("", reqwest::Method::POST, StatusCode::FORBIDDEN),
+            ("secreT", reqwest::Method::POST, StatusCode::FORBIDDEN),
+            (
+                "secret",
+                reqwest::Method::GET,
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let request = http.request(method, &url).header("X-Internal-Token", token);
+            let status = request.send().await.unwrap().status();
+            assert_eq!(status, expected);
+        }
+        assert!(refused(2).await, "{protocol:?}");
+        let request = http.post(&url).header("X-Internal-Token", "secret");
+        let body = request.send().await.unwrap().text().await.unwrap();
+        let expected = serde_json::json!({
+            "status": "ok", "tenant": "acme", "slots_cleared": 2, "ips": ["127.0.0.1"],
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            expected
+        );
+        ask(&*acme(2), "a.").await.unwrap();
+        ask(&*acme(1), "a.").await.unwrap();
+        // Its connection was closed, and now others have the places.
+        assert!(ask(&*first, "a.").await.is_err(), "{protocol:?}");
+    }
+}
+
+/// Anyone can send packets with the address of someone else, and the name of a
+/// tenant. They don't see the answers.
+#[tokio::test]
+async fn forged_packets_do_not_count_for_a_tenant() {
+    for protocol in [Protocol::Doq, Protocol::Http3(HttpMethod::Post)] {
+        let files = Files::new();
+        let (server, _) = tenant_server_with(&files, protocol, |listener| {
+            listener.connections = Some(connection_limits(100, 100, 1));
+            listener.device_lock = Some(Arc::new(DeviceLock::new(1, Duration::from_secs(600))));
+        })
+        .await;
+        let mut forged = Vec::new();
+        for _ in 0..3 {
+            // The client talks to this socket, which only passes on its side.
+            let blackhole = UdpSocket::bind(ANY).await.unwrap();
+            let mut tls = Arc::unwrap_or_clone(files.device(1));
+            let alpn: &[u8] = if protocol == Protocol::Doq {
+                b"doq"
+            } else {
+                b"h3"
+            };
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+            let endpoint = quinn::Endpoint::client(ANY.parse().unwrap()).unwrap();
+            let config = quinn::ClientConfig::new(Arc::new(tls));
+            let address = blackhole.local_addr().unwrap();
+            let connecting = endpoint.connect_with(config, address, "acme.dns.test");
+            let sender = UdpSocket::bind(ANY).await.unwrap();
+            let mut buffer = [0; 2048];
+            while let Ok(received) =
+                timeout(Duration::from_millis(100), blackhole.recv_from(&mut buffer)).await
+            {
+                let (len, _) = received.unwrap();
+                sender
+                    .send_to(&buffer[..len], server.address)
+                    .await
+                    .unwrap();
+            }
+            // The server did accept it.
+            let (len, _) = timeout(TIMEOUT, sender.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(len > 0);
+            forged.push((endpoint, connecting, sender));
+        }
+        let client = protocol.client_for("acme.dns.test", server.address, files.device(0));
+        ask(&*client, "a.").await.unwrap();
+        let errors = server.metrics.map("listener.test.error");
+        assert_eq!(errors.get("tenant-connections"), 0, "{protocol:?}");
+        assert_eq!(errors.get("device-lock"), 0, "{protocol:?}");
     }
 }

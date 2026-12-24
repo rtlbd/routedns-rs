@@ -32,13 +32,14 @@ use rdns_upstream::{
 use regex::Regex;
 use rustls::pki_types::ServerName;
 
-use crate::admin::AdminListener;
+use crate::admin::{AdminListener, DeviceReset};
 use crate::bans::Bans;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
 };
 use crate::connections::{self, ConnectionLimits};
+use crate::device_lock::DeviceLock;
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::tenants::{TenantAccess, Tenants};
@@ -69,6 +70,8 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         tenants: None,
         bans: None,
         connections: None,
+        device_lock: None,
+        reset: None,
     };
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
@@ -79,6 +82,24 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     if let Some(limits) = config.connection_limits {
         let limits = connection_limits(limits).context("connection-limits")?;
         builder.connections = Some(Arc::new(limits));
+    }
+    if let Some(lock) = config.device_lock {
+        ensure!(
+            lock.devices > 0 && lock.ttl > 0,
+            "device-lock: devices and ttl must not be 0"
+        );
+        let ttl = Duration::from_secs(lock.ttl.into());
+        let devices = Arc::new(DeviceLock::new(lock.devices, ttl));
+        if let Some(token) = lock.reset_token {
+            let token = from_environment(token, |name| std::env::var(name).ok())
+                .context("device-lock: reset-token")?;
+            ensure!(!token.is_empty(), "device-lock: reset-token is empty");
+            builder.reset = Some(DeviceReset {
+                lock: devices.clone(),
+                token,
+            });
+        }
+        builder.device_lock = Some(devices);
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
@@ -118,6 +139,14 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     ensure!(
         builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
         "[tenants] has no effect without a listener with tenant-from-sni"
+    );
+    ensure!(
+        builder.device_lock.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
+        "[device-lock] has no effect without a listener with tenant-from-sni"
+    );
+    ensure!(
+        builder.reset.is_none() || !admin.is_empty(),
+        "device-lock: reset-token has no effect without an admin listener"
     );
     let connects_directly = |transport: &Transport| match transport {
         Transport::Udp => false,
@@ -264,6 +293,7 @@ fn add_listener(
                 allowed_net,
                 tls,
                 metrics,
+                reset: builder.reset.clone(),
             });
             return Ok(());
         }
@@ -284,6 +314,7 @@ fn add_listener(
         tenants,
         bans: builder.bans.clone(),
         connections: builder.connections.clone(),
+        device_lock: builder.device_lock.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
         id: id.into(),
@@ -366,6 +397,8 @@ struct Builder {
     tenants: Option<Arc<Tenants>>,
     bans: Option<Arc<Bans>>,
     connections: Option<Arc<ConnectionLimits>>,
+    device_lock: Option<Arc<DeviceLock>>,
+    reset: Option<DeviceReset>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -1328,6 +1361,7 @@ mod tests {
         assert!(pipeline.listeners.iter().all(|l| l.tenants.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.bans.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
+        assert!(pipeline.listeners.iter().all(|l| l.device_lock.is_some()));
         assert_eq!(pipeline.services.len(), 3);
     }
 
@@ -1360,6 +1394,19 @@ mod tests {
             let error = error(&config(tables, listener));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        for (table, expected) in [
+            ("devices = 0", "must not be 0"),
+            ("ttl = 0", "must not be 0"),
+            ("reset-token = ''", "empty"),
+            ("reset-token = '${SURELY_NOT_SET}'", "SURELY_NOT_SET"),
+            ("", "without a listener with tenant-from-sni"),
+        ] {
+            let error = error(&config(&format!("[device-lock]\n{table}"), TCP));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        let example = include_str!("../../../examples/sni.toml");
+        let text = example.replace("[device-lock]", "[device-lock]\nreset-token = 'x'");
+        assert!(error(&text).contains("without an admin listener"));
         for (tables, listener) in [
             ("[connection-limits]", TCP),
             ("[bans]\nfile = 'f'", PROXY),

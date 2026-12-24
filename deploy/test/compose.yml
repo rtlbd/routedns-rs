@@ -27,6 +27,7 @@ services:
     <<: *resolver
     environment:
       VALKEY_PASSWORD: "pass$$word"
+      INTERNAL_TOKEN: secret
     volumes:
       - ./resolver.toml:/etc/routedns-rs/config.toml:ro
       - ./generated:/certs:ro

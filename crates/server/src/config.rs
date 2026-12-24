@@ -19,6 +19,8 @@ pub struct Config {
     pub bans: Option<Bans>,
     #[serde(rename = "connection-limits")]
     pub connection_limits: Option<ConnectionLimits>,
+    #[serde(rename = "device-lock")]
+    pub device_lock: Option<DeviceLock>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -68,6 +70,29 @@ pub struct ConnectionLimits {
     /// For each address, or network of 64 bits with IPv6.
     pub address: ConnectionLimit,
     pub tenant: ConnectionLimit,
+}
+
+/// Limits the devices of each tenant that is known by the server name. The
+/// defaults are those of HAProxy.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DeviceLock {
+    pub devices: usize,
+    /// How long a device keeps its place after its last connection, in
+    /// seconds.
+    pub ttl: u32,
+    /// With this token, the API can free the places through an admin listener.
+    pub reset_token: Option<String>,
+}
+
+impl Default for DeviceLock {
+    fn default() -> Self {
+        Self {
+            devices: 3,
+            ttl: 600,
+            reset_token: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

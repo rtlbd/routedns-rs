@@ -11,6 +11,10 @@ refresh = 1
 [connection-limits]
 address = { open = 3, new = 1000, window = 30 }
 
+[device-lock]
+devices = 1
+reset-token = "${INTERNAL_TOKEN}"
+
 [listeners]
 sni = { protocol = "dot", address = "0.0.0.0:8854", resolver = "query-log", tenant-from-sni = true, inactive-resolver = "bd-split-inactive", server-crt = "/certs/cert.pem", server-key = "/certs/key.pem" }
 local-tcp = { protocol = "tcp", address = "0.0.0.0:5301", resolver = "query-log", proxy-protocol = true }
