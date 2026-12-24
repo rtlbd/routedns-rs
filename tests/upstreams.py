@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Asks public DNS servers with every protocol, to notice when they change or
-when our clients don't work with them."""
+when our clients don't work with them. If routedns is in the PATH, it gets the
+queries that failed as well, which shows whose mistake it is."""
 
+import shutil
 import time
 
 from common import NOERROR, NXDOMAIN, Lab, Report, ask_tcp, listener
@@ -15,6 +17,8 @@ UPSTREAMS = {
     "Cloudflare over DoT": ("dot", "one.one.one.one:853", 'bootstrap-address = "1.1.1.1"'),
     "Cloudflare over DoH": ("doh", "https://cloudflare-dns.com/dns-query", ""),
     "Cloudflare over DoH3": ("doh", "https://cloudflare-dns.com/dns-query", 'transport = "quic"'),
+    "Cloudflare over DoH3 with GET": ("doh", "https://cloudflare-dns.com/dns-query{?dns}",
+                                      'transport = "quic"\ndoh = { method = "GET" }'),
     "Cloudflare over ODoH": ("odoh", None, 'target = "https://odoh.cloudflare-dns.com/dns-query"'),
     "Quad9 over DoT": ("dot", "dns.quad9.net:853", 'bootstrap-address = "9.9.9.9"'),
     "AdGuard over DoQ": ("doq", "dns.adguard-dns.com:853", ""),
@@ -36,21 +40,33 @@ def ask(port, name):
     return error
 
 
+def config(base):
+    text = ""
+    for number, (protocol, address, options) in enumerate(UPSTREAMS.values()):
+        text += listener(f"l{number}", "tcp", f"127.0.0.1:{base + number}", resolver=f"r{number}")
+        text += f'[resolvers.r{number}]\nprotocol = "{protocol}"\n{options}\n'
+        if address:
+            text += f'address = "{address}"\n'
+    return text
+
+
 def main():
     report = Report()
     with Lab() as lab:
-        config = ""
-        for number, (protocol, address, options) in enumerate(UPSTREAMS.values()):
-            config += listener(f"l{number}", "tcp", f"127.0.0.1:{5200 + number}", resolver=f"r{number}")
-            config += f'[resolvers.r{number}]\nprotocol = "{protocol}"\n{options}\n'
-            if address:
-                config += f'address = "{address}"\n'
-        lab.resolver("client", config)
+        lab.resolver("client", config(5200))
         lab.wait_for(*range(5200, 5200 + len(UPSTREAMS)))
+        failed = []
         for number, what in enumerate(UPSTREAMS):
-            port = 5200 + number
-            report.check(what, lambda: ask(port, "example.com"), (NOERROR, True))
-            report.check(f"{what}, missing name", lambda: ask(port, "missing.invalid"), (NXDOMAIN, False))
+            for name, expected in (("example.com", (NOERROR, True)), ("missing.invalid", (NXDOMAIN, False))):
+                before = len(report.failed)
+                report.check(f"{what}, {name}", lambda: ask(5200 + number, name), expected)
+                if len(report.failed) > before:
+                    failed.append((number, what, name))
+        if failed and (routedns := shutil.which("routedns")):
+            lab.resolver("routedns", config(5300), routedns)
+            lab.wait_for(*range(5300, 5300 + len(UPSTREAMS)))
+            for number, what, name in failed:
+                print(f"      RouteDNS gets {ask(5300 + number, name)} from {what}, {name}")
         report.finish()
 
 

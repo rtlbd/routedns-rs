@@ -166,13 +166,16 @@ def clients(lab, at, servers_at, host="127.0.0.1"):
             config += f'target = "https://{host}:{server}/dns-query"\n'
         elif protocol == "doh":
             config += f'address = "https://localhost:{server}/dns-query"\n'
+        elif name in ("udp", "tcp"):
+            # RouteDNS ignores bootstrap-address here.
+            config += f'address = "{host}:{server}"\n'
         else:
             config += f'address = "localhost:{server}"\n'
         if name == "doh3":
             config += 'transport = "quic"\n'
         if name not in ("udp", "tcp"):
             config += f'ca = "{lab.ca}"\n'
-        if protocol != "odoh":
+        if name not in ("udp", "tcp", "odoh"):
             config += f'bootstrap-address = "{host}"\n'
     return config
 

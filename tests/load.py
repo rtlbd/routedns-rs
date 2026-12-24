@@ -79,7 +79,7 @@ def h2load(lab, port, seconds):
     done, succeeded = (int(re.search(rf"(\d+) {what}", output)[1]) for what in ("done", "2xx"))
     value, unit = re.search(r"time for request:\s+\S+\s+\S+\s+([\d.]+)(us|ms|s)", output).groups()
     latency = float(value) * {"us": 1e-6, "ms": 1e-3, "s": 1}[unit]
-    return succeeded / seconds, 1 - succeeded / max(done, 1), latency
+    return succeeded / seconds, max(0.0, 1 - succeeded / max(done, 1)), latency
 
 
 def measure(lab, mode, port, seconds):
