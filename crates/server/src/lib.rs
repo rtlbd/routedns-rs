@@ -1,9 +1,12 @@
 pub mod admin;
+pub mod bans;
 pub mod config;
+pub mod connections;
 pub mod http;
 pub mod listener;
 pub mod pipeline;
 mod quic;
+mod reload;
 pub mod tcp;
 pub mod tenants;
 pub mod tls;

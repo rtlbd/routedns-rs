@@ -12,6 +12,8 @@ use async_trait::async_trait;
 use rdns_core::{Resolver, Service, TenantId};
 use tracing::{info, warn};
 
+use crate::reload::{self, Reload};
+
 /// What the maps say about a tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -66,8 +68,12 @@ impl Tenants {
     pub(crate) fn status(&self, tenant: &TenantId) -> Option<Status> {
         self.known.read().unwrap().get(tenant.as_str()).copied()
     }
+}
 
-    /// Reads both files, or changes nothing.
+#[async_trait]
+impl Reload for Tenants {
+    const WHAT: &str = "tenants";
+
     async fn load(&self) -> anyhow::Result<()> {
         let map = tokio::fs::read_to_string(&self.map)
             .await
@@ -129,29 +135,7 @@ impl Service for Tenants {
     /// Loads the maps and keeps them up to date from then on. Without them no
     /// tenant is known, but clients that come through HAProxy can be served.
     async fn start(self: Arc<Self>) -> anyhow::Result<()> {
-        let mut failed = false;
-        if let Err(error) = self.load().await {
-            warn!("no tenants can be found by their server name: {error:#}");
-            failed = true;
-        }
-        let refresh = self.refresh;
-        let tenants = Arc::downgrade(&self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(refresh).await;
-                let Some(tenants) = tenants.upgrade() else {
-                    return;
-                };
-                let result = tenants.load().await;
-                // Not every few seconds.
-                if let Err(error) = &result
-                    && !failed
-                {
-                    warn!("keeping the previous tenants: {error:#}");
-                }
-                failed = result.is_err();
-            }
-        });
+        reload::start(&self, self.refresh).await;
         Ok(())
     }
 }

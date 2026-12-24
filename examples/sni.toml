@@ -4,17 +4,30 @@
 #
 # To use it with the pipeline of tenants.toml, add [tenants] and the listeners
 # to that file, with "query-log" and "query-log-inactive" as the resolvers. The
-# container also needs the volume "haproxy_maps", the certificate, and ports
-# 853/udp and 443/udp.
+# container also needs the volumes "haproxy_maps" and "routedns_api_data", the
+# certificate, and ports 853/udp and 443/udp.
 #
-# These clients also bypass the other checks in HAProxy: banned addresses, the
-# device lock, limits for connections, and the allowlist of RouteProxy.
+# These clients still bypass some checks in HAProxy: the device lock, and the
+# allowlist of RouteProxy.
 
 [tenants]
 zone = "dns.routedns.io"
 map = "/usr/local/etc/haproxy/maps/tenants.map"
 suspended-map = "/usr/local/etc/haproxy/maps/suspended.map"
 refresh = 5
+
+# Addresses that were banned with the API. They get no answers from any
+# listener.
+[bans]
+file = "/var/lib/routedns-api/bans.json"
+refresh = 5
+
+# For all listeners together, except those with proxy-protocol. These are the
+# defaults. "new" is the number of new connections in "window" seconds.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+tenant = { open = 30, new = 240, window = 60 }
 
 [listeners.doq]
 address = ":853"

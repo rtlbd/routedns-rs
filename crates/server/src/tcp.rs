@@ -69,7 +69,7 @@ pub(crate) async fn connection(
                 stream = timeout(handshake, tls.accept(stream)) => stream??,
             };
             let server_name = stream.get_ref().1.server_name().map(Into::into);
-            listener
+            let _permit = listener
                 .identify(&mut client, server_name)
                 .map_err(io::Error::other)?;
             if http.is_some() {

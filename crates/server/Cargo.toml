@@ -33,6 +33,7 @@ rdns-upstream.workspace = true
 regex.workspace = true
 rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
@@ -43,4 +44,3 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 reqwest.workspace = true
-serde_json.workspace = true

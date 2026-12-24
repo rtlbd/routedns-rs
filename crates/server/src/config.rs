@@ -16,6 +16,9 @@ pub struct Config {
     pub title: Option<String>,
     /// Needed for listeners with `tenant-from-sni`.
     pub tenants: Option<Tenants>,
+    pub bans: Option<Bans>,
+    #[serde(rename = "connection-limits")]
+    pub connection_limits: Option<ConnectionLimits>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -36,12 +39,63 @@ pub struct Tenants {
     pub map: PathBuf,
     pub suspended_map: PathBuf,
     /// How often to read them, in seconds.
-    #[serde(default = "default_tenants_refresh")]
+    #[serde(default = "default_file_refresh")]
     pub refresh: u64,
 }
 
-fn default_tenants_refresh() -> u64 {
+/// Addresses that don't get answers from any listener.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Bans {
+    /// The file in which the API keeps the bans.
+    pub file: PathBuf,
+    /// How often to read it, in seconds.
+    #[serde(default = "default_file_refresh")]
+    pub refresh: u64,
+}
+
+fn default_file_refresh() -> u64 {
     5
+}
+
+/// For clients that connect directly, over all listeners together. The
+/// defaults are what HAProxy allows.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ConnectionLimits {
+    /// Connections at the same time.
+    pub total: u32,
+    /// For each address, or network of 64 bits with IPv6.
+    pub address: ConnectionLimit,
+    pub tenant: ConnectionLimit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ConnectionLimit {
+    /// Connections at the same time.
+    pub open: u32,
+    /// New connections within `window`, which is in seconds.
+    pub new: u32,
+    pub window: u32,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            total: 5000,
+            address: ConnectionLimit {
+                open: 20,
+                new: 60,
+                window: 30,
+            },
+            tenant: ConnectionLimit {
+                open: 30,
+                new: 240,
+                window: 60,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

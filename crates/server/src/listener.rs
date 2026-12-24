@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
+use crate::bans::Bans;
+use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::http::Http;
 use crate::quic::QuicServer;
 use crate::tenants::{Status, TenantAccess};
@@ -41,6 +43,10 @@ pub struct Listener {
     pub allowed_net: Vec<IpNet>,
     /// If set, clients need a server name that belongs to a tenant.
     pub tenants: Option<TenantAccess>,
+    /// Clients that don't get answers.
+    pub bans: Option<Arc<Bans>>,
+    /// Shared by the listeners that clients connect to directly.
+    pub connections: Option<Arc<ConnectionLimits>>,
     pub limits: Limits,
     pub metrics: ListenerMetrics,
     pub transport: Transport,
@@ -170,21 +176,52 @@ impl Listener {
         }
     }
 
+    /// Decides whether a client may connect. The connection counts as long as
+    /// the permit exists. See [`ConnectionLimits::address`] for `proven`.
+    pub(crate) fn admit(&self, peer: IpAddr, proven: bool) -> Result<Option<Permit>, Refusal> {
+        let peer = peer.to_canonical();
+        // Many clients share the address of a proxy. It has its own limits.
+        if self.transport.is_proxy(peer) {
+            return Ok(None);
+        }
+        let result = if self.is_banned(peer) {
+            Err(Refusal::Reason("banned"))
+        } else {
+            let connections = self.connections.as_ref();
+            connections.map(|c| c.address(peer, proven)).transpose()
+        };
+        if let Err(Refusal::Reason(reason)) = result {
+            self.metrics.errors.inc(reason);
+        }
+        result
+    }
+
+    fn is_banned(&self, address: IpAddr) -> bool {
+        self.bans.as_ref().is_some_and(|b| b.contains(address))
+    }
+
     /// Finds out which tenant a client belongs to, once it has said which
     /// server it wants to talk to. The error is the reason to turn it away.
+    /// The connection counts for the tenant as long as the permit exists.
     pub(crate) fn identify(
         &self,
         client: &mut ClientInfo,
         server_name: Option<Arc<str>>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<Permit>, &'static str> {
         client.server_name = server_name;
         let Some(access) = &self.tenants else {
-            return Ok(());
+            return Ok(None);
         };
         let name = client.server_name.as_deref();
         client.tenant = name.and_then(|name| access.tenants.by_name(name));
         self.resolver_for(client)?;
-        Ok(())
+        let (Some(connections), Some(tenant)) = (&self.connections, &client.tenant) else {
+            return Ok(None);
+        };
+        let permit = connections.tenant(tenant);
+        permit
+            .map(Some)
+            .inspect_err(|reason| self.metrics.errors.inc(reason))
     }
 
     /// Who answers this client. Its tenant may have changed since it connected.
@@ -217,6 +254,12 @@ impl Listener {
     ) -> Option<Vec<u8>> {
         let metrics = &self.metrics;
         metrics.queries.inc();
+        // It may have been banned after it connected.
+        if self.is_banned(client.source_ip) {
+            metrics.errors.inc("banned");
+            metrics.dropped.inc();
+            return None;
+        }
         let mut response = if self.is_allowed(client.source_ip) {
             let Ok(resolver) = self.resolver_for(client) else {
                 metrics.dropped.inc();
@@ -326,6 +369,18 @@ impl Transport {
         }
     }
 
+    /// Whether this address is that of a proxy, not of a client.
+    fn is_proxy(&self, peer: IpAddr) -> bool {
+        let proxy_protocol = matches!(
+            self,
+            Self::Tcp {
+                proxy_protocol: true,
+                ..
+            }
+        );
+        proxy_protocol || self.http().is_some_and(|http| http.trusts(peer))
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Udp => "udp",
@@ -346,8 +401,13 @@ async fn accept_streams(
 ) {
     let connections = TaskTracker::new();
     while let Some((stream, peer)) = accept_stream(&listener.id, &socket, &shutdown).await {
+        // The address is proven, since TCP needs an answer from it.
+        let Ok(permit) = listener.admit(peer.ip(), true) else {
+            continue;
+        };
         let (listener, tls, shutdown) = (listener.clone(), tls.clone(), shutdown.clone());
         connections.spawn(async move {
+            let _permit = permit;
             let result = crate::tcp::connection(&listener, stream, peer, tls, shutdown).await;
             if let Err(error) = result {
                 debug!(listener = %listener.id, %peer, %error, "connection closed");

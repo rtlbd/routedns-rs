@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 
+use crate::connections::Refusal;
 use crate::http::{MAX_BODY, respond, status};
 use crate::listener::{Channel, Limits, Listener, accept};
 use crate::tcp::frame;
@@ -83,8 +84,22 @@ impl QuicServer {
                 incoming.refuse();
                 continue;
             }
+            let permit = match listener.admit(peer.ip(), incoming.remote_address_validated()) {
+                Ok(permit) => permit,
+                Err(Refusal::Unproven) => {
+                    // It connects again, with a token that it only gets if the
+                    // address is its own.
+                    let _ = incoming.retry();
+                    continue;
+                }
+                Err(Refusal::Reason(_)) => {
+                    incoming.refuse();
+                    continue;
+                }
+            };
             let (listener, shutdown) = (listener.clone(), shutdown.clone());
             connections.spawn(async move {
+                let _permit = permit;
                 if let Err(error) = connection(&listener, incoming, shutdown).await {
                     debug!(listener = %listener.id, %peer, %error, "connection closed");
                 }
@@ -111,7 +126,9 @@ async fn connection(
     let handshake = timeout(listener.limits.handshake, connecting.handshake_data());
     let data = handshake.await??.downcast::<HandshakeData>().ok();
     let server_name = data.and_then(|data| data.server_name).map(Into::into);
-    if let Err(reason) = listener.identify(&mut client, server_name) {
+    // Also has the permit, which has to live as long as the connection.
+    let identified = listener.identify(&mut client, server_name);
+    if let Err(reason) = identified {
         if let Ok((connection, _)) = connecting.into_0rtt() {
             let code = if is_http {
                 HTTP_REJECTED

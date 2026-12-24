@@ -104,10 +104,14 @@ impl Http {
         closed.map_err(io::Error::other)
     }
 
+    pub(crate) fn trusts(&self, peer: IpAddr) -> bool {
+        self.trusted_proxy.is_some_and(|net| net.contains(&peer))
+    }
+
     /// The client behind a trusted proxy. Only the last address was added by
     /// that proxy, the client can make up all others.
     fn forwarded_for(&self, peer: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
-        if !self.trusted_proxy?.contains(&peer) {
+        if !self.trusts(peer) {
             return None;
         }
         let last = headers.get_all("x-forwarded-for").iter().next_back()?;

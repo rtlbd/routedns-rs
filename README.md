@@ -19,6 +19,7 @@ hasn't run with the real upstream servers yet. Try it on staging first.
 | 3 | Listeners and clients for UDP, DoT, DoH (HTTP/1.1, 2 and 3) and DoQ | done |
 | 4 | Other groups and modifiers, conditions of routes, cache options | done |
 | | Tenants by server name (SNI), for DoT, DoH and DoQ without HAProxy | done |
+| | Bans and connection limits without HAProxy | done |
 | 5 | Other blocklist formats | next |
 | 6 | ODoH, DTLS, Lua | |
 
@@ -35,8 +36,9 @@ needs the environment variable `VALKEY_PASSWORD`.
 listener and client, and [examples/groups.toml](examples/groups.toml) every
 other group. `RUST_LOG=debug` shows why connections are closed.
 
-The number of connections isn't limited: a listener on the internet needs a
-firewall or proxy in front.
+A listener on the internet needs `[connection-limits]`, or a proxy in front:
+without either, the number of connections isn't limited. See
+[Bans and limits](#bans-and-limits).
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
@@ -68,10 +70,43 @@ start there are none. A change that is only made in the memory of HAProxy, as
 An HTTPS request for another host than the server name gets status 421, so
 that a client doesn't use the connection of one tenant for another.
 
-Clients that don't come through HAProxy also bypass what it checks: banned
-addresses, the device lock, limits for connections and traffic, and the
+Clients that don't come through HAProxy also bypass its device lock and the
 allowlist of RouteProxy. The certificate is only read at the start, so restart
 the server when it is renewed.
+
+## Bans and limits
+
+`[bans]` names the file in which `routedns-api` keeps banned addresses,
+`bans.json`. They get no answers from any listener, also on connections that
+are already open, and behind HAProxy as well. The file is read every 5 seconds
+(`refresh`). If it can't be read, the previous bans stay. As in HAProxy, a ban
+is for one address, also with IPv6, where clients can easily take another one.
+The volume with this file also has other data of the API, so mount it
+read-only, or give the bans their own directory with `FIREWALL_BAN_STORE`.
+
+`[connection-limits]` is for clients that connect directly. The defaults are
+those of HAProxy for DoT:
+
+| | At the same time | New |
+|---|---|---|
+| `address`, or a /64 network with IPv6 | 20 | 60 in 30 seconds |
+| `tenant`, if known by the server name | 30 | 240 in 60 seconds |
+| `total` | 5000 | |
+
+- All listeners count together, but HAProxy counts on its own. A tenant that
+  uses both can have 30 connections with each.
+- Listeners with `proxy-protocol` and connections from a `trusted-proxy` aren't
+  limited by address, and UDP has no connections. Limit its queries with a
+  `rate-limiter`.
+- QUIC clients have to prove their address (a Retry packet) once half of its
+  limit is used, so that forged packets can't lock others out.
+- HAProxy also limits the bytes of a tenant. Here, use a `tenant-rate-limiter`.
+- The server has to see the real addresses. If Docker forwards connections with
+  its userland proxy, all clients seem to have one address and share a limit.
+
+Refused clients are counted in `routedns.listener.<id>.error` as `banned`,
+`address-connections`, `address-rate`, `tenant-connections`, `tenant-rate` or
+`connections`.
 
 ## Docker
 

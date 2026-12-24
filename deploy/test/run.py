@@ -25,8 +25,8 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout
 
 
-def write_map(name, text):
-    """As the updater of the tenants does it: the file is replaced."""
+def replace(name, text):
+    """As the API and the updater of the tenants do it."""
     (CERTS / "new").write_text(text)
     (CERTS / "new").rename(CERTS / name)
 
@@ -168,8 +168,30 @@ def test():
     expect("expired tenant by server name", ask_sni("old", "www.gov.bd"), (NXDOMAIN, None))
     expect("suspended tenant by server name", ask_sni("bad", "www.example.com"), "refused")
     expect("unknown server name", ask_sni("nobody", "www.example.com"), "refused")
-    write_map("suspended.map", "bad 1\ndirect 1\n")
+    replace("suspended.map", "bad 1\ndirect 1\n")
     wait_until("suspended while it runs", lambda: ask_sni("direct", "www.gov.bd") == "refused", 5)
+
+    idle = [socket.create_connection(("127.0.0.1", port("routedns", 8854))) for _ in range(3)]
+    expect("too many connections", ask_sni("old", "www.example.com"), "refused")
+    for connection in idle:
+        connection.close()
+    wait_until("connections were closed", lambda: ask_sni("old", "www.example.com") == (NOERROR, 1), 5)
+
+    # The test connects through the gateway of the network.
+    haproxy = inspect("haproxy", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{end}}").split()
+
+    def ban(*addresses):
+        replace("bans.json", json.dumps({"version": 1, "bans": [{"ip": a, "expires_at": None} for a in addresses]}))
+
+    ban(haproxy[1])
+    wait_until("banned address", lambda: ask_sni("old", "www.example.com") == "refused", 5)
+    try:
+        answer = ask("expired", "www.example.com")
+    except (ConnectionError, ssl.SSLError):
+        answer = "refused"
+    expect("banned address behind HAProxy", answer, "refused")
+    ban()
+    wait_until("ban lifted", lambda: ask_sni("old", "www.example.com") == (NOERROR, 1), 5)
 
     codes = [ask("BUSY", "www.example.com")[0] for _ in range(6)]
     expect("tenant limit", codes, [NOERROR] * 5 + [REFUSED])
@@ -191,8 +213,6 @@ def test():
     direct = [e for e in events if e["tenant"] == "direct"]
     expect("query log of the tenant by server name", {e["protocol"] for e in direct}, {"sni"})
     expect("query log", [e["tenant"] for e in events if e not in direct], ["acme"] * 3 + ["busy"] * 6 + ["other"])
-    haproxy = inspect("haproxy", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{end}}").split()
-    # The test connects through the gateway of the network.
     expect("client address, not that of HAProxy", {e["client_ip"] for e in events}, {haproxy[1]})
 
     compose("stop", "upstream")
@@ -214,8 +234,8 @@ def test():
 
 os.environ["IMAGE"] = sys.argv[1]
 make_certificates()
-write_map("tenants.map", "direct 1\nold 0\nbad 1\n")
-write_map("suspended.map", "bad 1\n")
+replace("tenants.map", "direct 1\nold 0\nbad 1\n")
+replace("suspended.map", "bad 1\n")
 try:
     compose("up", "-d")
     test()

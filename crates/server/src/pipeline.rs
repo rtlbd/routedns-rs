@@ -33,10 +33,12 @@ use regex::Regex;
 use rustls::pki_types::ServerName;
 
 use crate::admin::AdminListener;
+use crate::bans::Bans;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
 };
+use crate::connections::{self, ConnectionLimits};
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::tenants::{TenantAccess, Tenants};
@@ -65,7 +67,19 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         metrics: metrics.clone(),
         system_tls: None,
         tenants: None,
+        bans: None,
+        connections: None,
     };
+    if let Some(bans) = config.bans {
+        ensure!(bans.refresh > 0, "bans: refresh must not be 0");
+        let bans = Arc::new(Bans::new(bans.file, Duration::from_secs(bans.refresh)));
+        builder.services.push(bans.clone());
+        builder.bans = Some(bans);
+    }
+    if let Some(limits) = config.connection_limits {
+        let limits = connection_limits(limits).context("connection-limits")?;
+        builder.connections = Some(Arc::new(limits));
+    }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
         ensure!(
@@ -104,6 +118,18 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     ensure!(
         builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
         "[tenants] has no effect without a listener with tenant-from-sni"
+    );
+    let connects_directly = |transport: &Transport| match transport {
+        Transport::Udp => false,
+        Transport::Tcp { proxy_protocol, .. } => !proxy_protocol,
+        Transport::Quic { .. } => true,
+    };
+    ensure!(
+        builder.connections.is_none()
+            || listeners
+                .iter()
+                .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
+        "[connection-limits] has no effect: clients only come over UDP or through a proxy"
     );
     Ok(Pipeline {
         listeners,
@@ -256,6 +282,8 @@ fn add_listener(
     };
     listeners.push(Listener {
         tenants,
+        bans: builder.bans.clone(),
+        connections: builder.connections.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
         id: id.into(),
@@ -265,6 +293,26 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn connection_limits(limits: config::ConnectionLimits) -> anyhow::Result<ConnectionLimits> {
+    let limit = |name, limit: config::ConnectionLimit| {
+        ensure!(
+            limit.open > 0 && limit.new > 0 && limit.window > 0,
+            "{name}: open, new and window must not be 0"
+        );
+        Ok(connections::Limit {
+            open: limit.open,
+            new: limit.new,
+            window: Duration::from_secs(limit.window.into()),
+        })
+    };
+    ensure!(limits.total > 0, "total must not be 0");
+    let (address, tenant) = (
+        limit("address", limits.address)?,
+        limit("tenant", limits.tenant)?,
+    );
+    Ok(ConnectionLimits::new(limits.total, address, tenant))
 }
 
 fn tls_files(
@@ -316,6 +364,8 @@ struct Builder {
     path: Vec<String>,
     services: Vec<Arc<dyn Service>>,
     tenants: Option<Arc<Tenants>>,
+    bans: Option<Arc<Bans>>,
+    connections: Option<Arc<ConnectionLimits>>,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -1276,7 +1326,47 @@ mod tests {
         let text = include_str!("../../../examples/sni.toml");
         let pipeline = build(Config::parse(text).unwrap()).unwrap();
         assert!(pipeline.listeners.iter().all(|l| l.tenants.is_some()));
-        assert_eq!(pipeline.services.len(), 2);
+        assert!(pipeline.listeners.iter().all(|l| l.bans.is_some()));
+        assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
+        assert_eq!(pipeline.services.len(), 3);
+    }
+
+    #[test]
+    fn rejects_inconsistent_bans_and_limits() {
+        const TCP: &str = "protocol = 'tcp'";
+        const PROXY: &str = "protocol = 'tcp'\nproxy-protocol = true";
+        let config = |tables: &str, listener: &str| {
+            format!(
+                "{tables}\n[listeners.a]\naddress = ':0'\nresolver = 'b'\n{listener}\n\
+                 [groups.b]\ntype = 'drop'"
+            )
+        };
+        for (tables, listener, expected) in [
+            ("[bans]\nfile = 'f'\nrefresh = 0", TCP, "refresh"),
+            ("[connection-limits]", PROXY, "no effect"),
+            ("[connection-limits]", "protocol = 'udp'", "no effect"),
+            ("[connection-limits]\ntotal = 0", TCP, "total"),
+            (
+                "[connection-limits]\naddress = { open = 0, new = 1, window = 1 }",
+                TCP,
+                "address: open",
+            ),
+            (
+                "[connection-limits]\ntenant = { open = 1, new = 1, window = 0 }",
+                TCP,
+                "tenant: open",
+            ),
+        ] {
+            let error = error(&config(tables, listener));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        for (tables, listener) in [
+            ("[connection-limits]", TCP),
+            ("[bans]\nfile = 'f'", PROXY),
+            ("[bans]\nfile = 'f'", "protocol = 'udp'"),
+        ] {
+            build(Config::parse(&config(tables, listener)).unwrap()).unwrap();
+        }
     }
 
     #[test]

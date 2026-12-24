@@ -17,6 +17,8 @@ use rdns_upstream::{
     UdpOptions, tls_config,
 };
 use reqwest::StatusCode;
+use routedns_rs::bans::Bans;
+use routedns_rs::connections::{ConnectionLimits, Limit};
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::tcp::TENANT_TLV;
@@ -130,26 +132,29 @@ struct Server {
 }
 
 async fn start(address: &str, transport: impl FnOnce(&Metrics) -> Transport) -> Server {
-    start_for(address, transport, None).await
+    start_with(address, transport, |_| {}).await
 }
 
-async fn start_for(
+async fn start_with(
     address: &str,
     transport: impl FnOnce(&Metrics) -> Transport,
-    tenants: Option<TenantAccess>,
+    edit: impl FnOnce(&mut Listener),
 ) -> Server {
     let probe = Arc::new(Probe::default());
     let metrics = Metrics::default();
-    let listener = Listener {
+    let mut listener = Listener {
         id: "test".into(),
         address: address.parse().unwrap(),
         resolver: probe.clone(),
         allowed_net: vec![],
-        tenants,
+        tenants: None,
+        bans: None,
+        connections: None,
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", &metrics),
         transport: transport(&metrics),
     };
+    edit(&mut listener);
     let listener = listener.bind().await.unwrap();
     let address = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
@@ -498,6 +503,8 @@ async fn closes_idle_http_connections() {
         resolver: probe,
         allowed_net: vec![],
         tenants: None,
+        bans: None,
+        connections: None,
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
         transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
@@ -551,6 +558,14 @@ async fn udp_answers_from_the_address_that_was_asked() {
 
 /// Two servers in one: `probe` for active tenants and `inactive` for others.
 async fn tenant_server(files: &Files, protocol: Protocol) -> (Server, Arc<Probe>) {
+    tenant_server_with(files, protocol, None).await
+}
+
+async fn tenant_server_with(
+    files: &Files,
+    protocol: Protocol,
+    connections: Option<Arc<ConnectionLimits>>,
+) -> (Server, Arc<Probe>) {
     let (map, suspended) = (files.path("tenants.map"), files.path("suspended.map"));
     std::fs::write(&map, "acme 1\nold 0\nbad 1\n").unwrap();
     std::fs::write(&suspended, "bad 1\n").unwrap();
@@ -563,7 +578,11 @@ async fn tenant_server(files: &Files, protocol: Protocol) -> (Server, Arc<Probe>
         inactive: inactive.clone(),
     };
     let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
-    let server = start_for(ANY, transport, Some(access)).await;
+    let server = start_with(ANY, transport, |listener| {
+        listener.tenants = Some(access);
+        listener.connections = connections;
+    })
+    .await;
     (server, inactive)
 }
 
@@ -643,5 +662,154 @@ async fn http_host_has_to_be_the_server_name() {
         let mut start = [0; 12];
         stream.read_exact(&mut start).await.unwrap();
         assert_eq!(&start[9..], expected.as_bytes(), "{host}");
+    }
+}
+
+fn connection_limits(total: u32, address: u32, tenant: u32) -> Arc<ConnectionLimits> {
+    let limit = |open| Limit {
+        open,
+        new: 1000,
+        window: Duration::from_secs(60),
+    };
+    Arc::new(ConnectionLimits::new(total, limit(address), limit(tenant)))
+}
+
+/// Asks with new clients until `expected` of them have an open connection and
+/// the next one is refused, then closes them and expects that others can
+/// connect again.
+async fn expect_limit(
+    server: &Server,
+    client: impl Fn() -> Box<dyn Resolver>,
+    expected: usize,
+    reason: &str,
+    context: &str,
+) {
+    let errors = server.metrics.map("listener.test.error");
+    let mut open = Vec::new();
+    for _ in 0..expected {
+        let client = client();
+        ask(&*client, "a.").await.unwrap();
+        open.push(client);
+    }
+    assert_eq!(errors.get(reason), 0, "{context}");
+    let started = Instant::now();
+    assert!(ask(&*client(), "a.").await.is_err(), "{context}");
+    assert!(started.elapsed() < TIMEOUT / 2, "{context}: has to wait");
+    assert!(errors.get(reason) >= 1, "{context}");
+    // Those that are connected don't notice.
+    for client in &open {
+        ask(&**client, "b.").await.unwrap();
+    }
+    drop(open);
+    let started = Instant::now();
+    while ask(&*client(), "a.").await.is_err() {
+        assert!(started.elapsed() < Duration::from_secs(5), "{context}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn limits_connections_with_every_protocol() {
+    let files = Files::new();
+    let tls = files.client(false);
+    for protocol in ENCRYPTED {
+        // The third one over QUIC has to prove its address.
+        for (limits, reason) in [
+            (connection_limits(100, 4, 100), "address-connections"),
+            (connection_limits(4, 100, 100), "connections"),
+        ] {
+            let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
+            let server = start_with(ANY, transport, |l| l.connections = Some(limits)).await;
+            let client = || protocol.client(server.address, tls.clone());
+            expect_limit(&server, client, 4, reason, &format!("{protocol:?}")).await;
+        }
+
+        let limits = connection_limits(100, 100, 2);
+        let (server, _) = tenant_server_with(&files, protocol, Some(limits)).await;
+        let client = |name| protocol.client_for(name, server.address, tls.clone());
+        let old = client("old.dns.test");
+        ask(&*old, "a.").await.unwrap();
+        let acme = || client("acme.dns.test");
+        let context = format!("{protocol:?}");
+        expect_limit(&server, acme, 2, "tenant-connections", &context).await;
+    }
+}
+
+/// The proxy has many clients, and limits them itself.
+#[tokio::test]
+async fn does_not_limit_proxies() {
+    let limit = |listener: &mut Listener| listener.connections = Some(connection_limits(1, 1, 1));
+    let server = start_with(ANY, |_| tcp(None, None, true), limit).await;
+    let mut header = encode_v2("192.0.2.7:1".parse().unwrap(), server.address, &[]).unwrap();
+    let wire = query("a.").to_vec().unwrap();
+    header.extend((wire.len() as u16).to_be_bytes());
+    header.extend(wire);
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        stream.write_all(&header).await.unwrap();
+        assert!(stream.read_u16().await.unwrap() > 0);
+        open.push(stream);
+    }
+}
+
+#[tokio::test]
+async fn banned_addresses_get_no_answers() {
+    let files = Files::new();
+    let tls = files.client(false);
+    let file = files.path("bans.json");
+    let write = |address: &str| {
+        let text = format!(r#"{{"version": 1, "bans": [{{"ip": "{address}"}}]}}"#);
+        let new = files.path("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(new, &file).unwrap();
+    };
+    for protocol in [Protocol::Udp].into_iter().chain(ENCRYPTED) {
+        write("192.0.2.1");
+        let bans = Arc::new(Bans::new(file.clone(), Duration::from_millis(20)));
+        bans.clone().start().await.unwrap();
+        let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
+        let server = start_with(ANY, transport, |l| l.bans = Some(bans)).await;
+        let client = || protocol.client(server.address, tls.clone());
+        let connected = client();
+        ask(&*connected, "a.").await.unwrap();
+
+        write("127.0.0.1");
+        let errors = server.metrics.map("listener.test.error");
+        let started = Instant::now();
+        while ask(&*connected, "a.").await.is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{protocol:?}");
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(errors.get("banned") >= 1, "{protocol:?}");
+        server.probe.clients.lock().unwrap().clear();
+        assert!(ask(&*client(), "a.").await.is_err(), "{protocol:?}");
+        assert!(server.probe.clients.lock().unwrap().is_empty());
+
+        write("192.0.2.1");
+        let started = Instant::now();
+        while ask(&*client(), "a.").await.is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{protocol:?}");
+        }
+    }
+}
+
+/// The address counts that the proxy reports, not that of the proxy.
+#[tokio::test]
+async fn bans_clients_behind_a_proxy() {
+    let files = Files::new();
+    let file = files.path("bans.json");
+    std::fs::write(&file, r#"{"version": 1, "bans": [{"ip": "192.0.2.7"}]}"#).unwrap();
+    let bans = Arc::new(Bans::new(file, Duration::MAX));
+    bans.clone().start().await.unwrap();
+    let server = start_with(ANY, |_| tcp(None, None, true), |l| l.bans = Some(bans)).await;
+    for (address, answered) in [("192.0.2.7:1", false), ("192.0.2.8:1", true)] {
+        let mut data = encode_v2(address.parse().unwrap(), server.address, &[]).unwrap();
+        let wire = query("a.").to_vec().unwrap();
+        data.extend((wire.len() as u16).to_be_bytes());
+        data.extend(wire);
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        stream.write_all(&data).await.unwrap();
+        assert_eq!(stream.read_u16().await.is_ok(), answered, "{address}");
     }
 }
