@@ -57,7 +57,7 @@ def config(base):
 
 def lists():
     """The addresses of all lists in the examples."""
-    texts = [path.read_text() for path in (ROOT / "examples").glob("*.toml")]
+    texts = [path.read_text() for path in (ROOT / "examples").rglob("*.toml")]
     return sorted({url for text in texts for url in re.findall(r'source = "(https://[^"]+)"', text)})
 
 

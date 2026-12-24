@@ -1,0 +1,31 @@
+# Plain DNS over UDP (port 53): what every device can use. Not encrypted.
+#
+#   kdig @192.168.1.2 example.com
+
+# Always limit the clients. A resolver that answers everyone over UDP is soon
+# used for attacks on others.
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+# Answers that are too long for UDP are asked for again over TCP, so UDP never
+# works alone.
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+# This resolver asks again over TCP by itself.
+[resolvers.upstream]
+address = "8.8.8.8:53"
+protocol = "udp"
+edns0-udp-size = 1232 # longest answer over UDP that gets through everywhere
+query-timeout = 3

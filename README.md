@@ -43,13 +43,27 @@ Complete configurations to start from:
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 
+One for each protocol, which takes queries with it and also asks the upstream
+server with it. To offer several, put their listeners into one file.
+
+| Example | Port | For |
+|---|---|---|
+| [udp](examples/protocols/udp.toml) | 53 UDP and TCP | Every device, in your own network |
+| [tcp](examples/protocols/tcp.toml) | 53 TCP | Behind HAProxy |
+| [dot](examples/protocols/dot.toml) | 853 TCP | Android |
+| [doh](examples/protocols/doh.toml) | 443 TCP | Browsers, Windows, Apple |
+| [doh3](examples/protocols/doh3.toml) | 443 UDP | Clients that are set to HTTP/3 |
+| [doq](examples/protocols/doq.toml) | 853 UDP | AdGuard's apps, other resolvers |
+| [dtls](examples/protocols/dtls.toml) | 853 UDP | Between RouteDNS servers |
+| [odoh](examples/protocols/odoh.toml) | 8443, 9443 TCP | Hiding who asks |
+
 [deploy/compose.standalone.yml](deploy/compose.standalone.yml) runs one of them
 with Docker.
 
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
 needs the environment variable `VALKEY_PASSWORD`.
 [examples/listeners.toml](examples/listeners.toml) has every other kind of
-listener and client except [ODoH](examples/odoh.toml), and
+listener and client except [ODoH](examples/protocols/odoh.toml), and
 [examples/groups.toml](examples/groups.toml) every other group except
 [Lua](examples/lua.toml). `RUST_LOG=debug` shows why connections are closed.
 
@@ -272,7 +286,7 @@ DTLS works in both directions with RouteDNS, also with client certificates. See
 ### Oblivious DNS
 
 ODoH works in both directions with RouteDNS, and the same `key-seed` results in
-the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
+the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). The differences:
 
 - A proxy only forwards to public addresses, so that clients can't reach servers
   in its own network. With `odoh-targets`, which is new, it only forwards to

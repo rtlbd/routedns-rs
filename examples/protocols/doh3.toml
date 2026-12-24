@@ -1,0 +1,37 @@
+# DNS over HTTPS with HTTP/3 (UDP port 443). Copes better with bad networks than
+# HTTP/2, as a lost packet only delays one query.
+#
+#   curl --http3-only "https://dns.example.com/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE" | xxd
+#
+# This is for clients that are set to HTTP/3. Browsers begin with HTTP/2 and
+# aren't told about HTTP/3, so they need the listener in doh.toml. Both can use
+# port 443 at the same time, as one is UDP and the other TCP.
+#
+# The certificate, for example from Let's Encrypt, has to be readable for the
+# user with ID 1000, which the image uses. Restart the server when it is renewed.
+
+# Without this, the number of connections isn't limited. "address" is for each
+# client. These are the defaults.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.doh3]
+address = ":443"
+protocol = "doh"
+transport = "quic"
+resolver = "cache"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+[resolvers.upstream]
+address = "https://dns.google/dns-query"
+protocol = "doh"
+transport = "quic"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

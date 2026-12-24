@@ -15,7 +15,8 @@ services:
     ports:
       - "0.0.0.0:53:53/udp"
       - "0.0.0.0:53:53/tcp"
-      # For public-server.toml, use these instead, and probe port 853 below:
+      # For public-server.toml, use these instead, and probe port 853 below.
+      # The examples in protocols/ need only some of them, see the README.
       # - "0.0.0.0:853:853/tcp"
       # - "0.0.0.0:853:853/udp"
       # - "0.0.0.0:443:443/tcp"

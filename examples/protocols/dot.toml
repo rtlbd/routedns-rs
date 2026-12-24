@@ -1,0 +1,33 @@
+# DNS over TLS (RFC 7858, TCP port 853): "Private DNS" of Android.
+#
+#   Android: Settings > Private DNS: dns.example.com
+#   kdig @dns.example.com +tls-ca +tls-hostname=dns.example.com example.com
+#
+# The certificate, for example from Let's Encrypt, has to be readable for the
+# user with ID 1000, which the image uses. Restart the server when it is renewed.
+
+# Without this, the number of connections isn't limited. "address" is for each
+# client. These are the defaults.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "cache"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+# With bootstrap-address, no other DNS server is needed to find this one. The
+# certificate has to be for the name in "address".
+[resolvers.upstream]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3

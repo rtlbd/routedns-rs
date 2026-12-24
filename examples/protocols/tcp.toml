@@ -1,0 +1,30 @@
+# Plain DNS over TCP (port 53). Not encrypted. Few devices use it alone, but it
+# is what a proxy such as HAProxy forwards after it has removed the TLS.
+#
+#   kdig @192.168.1.2 +tcp example.com
+
+# Without this, the number of connections isn't limited. "address" is for each
+# client. These are the defaults.
+[connection-limits]
+total = 5000
+address = { open = 20, new = 60, window = 30 }
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+# Behind HAProxy with "send-proxy-v2", which says who the client is. Those are
+# the clients that allowed-net is about then, and a firewall has to make sure
+# that only HAProxy can reach this port.
+# proxy-protocol = true
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 50000 }
+
+[resolvers.upstream]
+address = "8.8.8.8:53"
+protocol = "tcp"
+query-timeout = 3

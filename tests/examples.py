@@ -12,7 +12,8 @@ import threading
 import time
 import tomllib
 
-from common import NOERROR, NXDOMAIN, ROOT, SEED, Lab, Report, binary, make_query
+from common import LONG, NOERROR, NXDOMAIN, ROOT, SEED, Lab, Report, ask_tcp, ask_udp, binary, clients, front_ports
+from common import make_query, ports, servers
 
 REFUSED = 5
 NETWORKS = {"10.0.50.0/24": "127.50.0.0/24", "192.168.1.128/26": "127.0.1.128/26"}
@@ -71,6 +72,18 @@ def toml(value):
     return str(value)
 
 
+def dump(config):
+    """The configuration as a file."""
+    text = ""
+    for kind, entries in config.items():
+        if kind == "connection-limits":
+            entries = {None: entries}
+        for key, entry in entries.items():
+            text += f"[{kind}]\n" if key is None else f'[{kind}."{key}"]\n'
+            text += "".join(f'"{k}" = {toml(v)}\n' for k, v in entry.items())
+    return text
+
+
 class Example:
     """An example with other addresses, certificates and lists."""
 
@@ -94,14 +107,8 @@ class Example:
                 path = lab.path / f"{source['format']}.txt"
                 path.write_text(LISTS[source["format"]])
                 source["source"] = str(path)
-        text = "\n".join(
-            f'["{kind}"."{key}"]\n' + "\n".join(f'"{k}" = {toml(v)}' for k, v in entry.items())
-            if isinstance(entry, dict) and kind != "connection-limits"
-            else f'["{kind}"]\n"{key}" = {toml(entry)}'
-            for kind, entries in config.items()
-            if kind != "connection-limits"
-            for key, entry in entries.items()
-        )
+        config.pop("connection-limits", None)  # all clients have the same address
+        text = dump(config)
         for real, local in NETWORKS.items():
             text = text.replace(real, local)
         lab.resolver(f"{name}-{port}", text, env={"TZ": zone} if zone else None)
@@ -233,14 +240,60 @@ def nextdns(lab, check):
     check("has another way", lambda: [it.ask("b.test"), it.ask("c.test")][1], "nextdns-doh")
 
 
+def protocols(lab, check):
+    """Asks each example with its own protocol, and lets it ask a server with
+    the protocol that it uses for that."""
+    behind = ports(5500)
+    lab.resolver("behind", servers(lab, behind))
+    at, fronts = ports(5510) | {"udp": 5510}, front_ports(5520)
+    # The other side, in the same file
+    local = {("dtls", "local"): 5530, ("dtls", "local-tcp"): 5530, ("odoh", "local"): 5531, ("odoh", "proxy"): 5532}
+    files = {path.stem: path for path in (ROOT / "examples/protocols").glob("*.toml")}
+    check("has one for each", lambda: sorted(files), sorted(at))
+    for name, path in files.items():
+        config = tomllib.loads(path.read_text())
+        for key, listener in config["listeners"].items():
+            listener["address"] = f"127.0.0.1:{local.get((name, key), at[name])}"
+            if "server-crt" in listener:
+                listener |= {"server-crt": f"{lab.path}/cert.pem", "server-key": f"{lab.path}/key.pem"}
+        for key, resolver in config["resolvers"].items():
+            protocol = "doh3" if resolver.get("transport") == "quic" else resolver["protocol"]
+            port = at["dtls"] if key == "own-server" else behind[protocol]
+            if protocol == "odoh":
+                # The proxy only forwards to public addresses.
+                del resolver["address"]
+                resolver |= {"target": f"https://localhost:{at['odoh']}/dns-query", "ca": lab.ca}
+            elif protocol in ("udp", "tcp"):
+                resolver["address"] = f"127.0.0.1:{port}"
+            else:
+                host = f"localhost:{port}"
+                resolver["address"] = f"https://{host}/dns-query" if protocol.startswith("doh") else host
+                resolver |= {"ca": lab.ca, "bootstrap-address": "127.0.0.1"}
+                resolver.pop("server-name", None)
+        lab.resolver(f"protocol-{name}", dump(config), env={"ODOH_KEY_SEED": SEED})
+    lab.resolver("asking", clients(lab, fronts, at))
+    lab.wait_for(*behind_tcp(behind), *behind_tcp(at), *fronts.values(), at["udp"], 5530)
+    for name in files:
+        for question, expected in (("one.test", 1), ("long.test", LONG)):
+            check(f"{name}, {question}", lambda: ask_tcp(fronts[name], question), (NOERROR, expected))
+        check(f"{name}, missing.test", lambda: ask_tcp(fronts[name], "missing.test"), (NXDOMAIN, 0))
+    check("dtls, the other side", lambda: ask_tcp(5530, "long.test"), (NOERROR, LONG))
+    check("dtls, the other side over UDP", lambda: ask_udp(5530, "one.test"), (NOERROR, 1))
+    check("odoh, the other side", lambda: ask_udp(5531, "one.test"), (NOERROR, 1))
+
+
+def behind_tcp(at):
+    return [at[name] for name in ("tcp", "dot", "doh", "odoh")]
+
+
 def main():
     report = Report()
     environment = {"VALKEY_PASSWORD": "unused", "ODOH_KEY_SEED": SEED}
-    for path in sorted((ROOT / "examples").glob("*.toml")):
+    for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, protocols):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()
