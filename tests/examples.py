@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Validates all examples, and runs those that are complete configurations.
+
+Instead of the real upstream servers there is one that answers with the name of
+the server that was asked, and the client networks are parts of 127.0.0.0/8.
+"""
+
+import socket
+import struct
+import subprocess
+import threading
+import time
+import tomllib
+
+from common import NOERROR, NXDOMAIN, ROOT, SEED, Lab, Report, binary, make_query
+
+REFUSED = 5
+NETWORKS = {"10.0.50.0/24": "127.50.0.0/24", "192.168.1.128/26": "127.0.1.128/26"}
+#: What the lists from the web contain here
+LISTS = {"adblock": "||ads.test^\n", "hosts": "0.0.0.0 ads.test\n", "domain": "list.test\n"}
+
+
+class Upstream:
+    """Answers every A query with the address of the server, and remembers which
+    name it was asked for. Servers in `down` don't answer."""
+
+    def __init__(self, names):
+        self.asked = []
+        self.down = set()
+        self.ports = {}
+        self.names = {}
+        for number, name in enumerate(names, 1):
+            server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            server.bind(("127.0.0.1", 0))
+            self.ports[name] = server.getsockname()[1]
+            self.names[f"203.0.113.{number}"] = name
+            threading.Thread(target=self.serve, args=(server, name, number), daemon=True).start()
+
+    def serve(self, server, name, number):
+        while True:
+            query, client = server.recvfrom(4096)
+            if name in self.down:
+                continue
+            question = read_name(query, 12)
+            self.asked.append(question)
+            end = 12 + len(question) + 2 + 4
+            address = 1 if question.startswith("inside.") else None
+            data = bytes([10, 0, 0, address]) if address else bytes([203, 0, 113, number])
+            record = b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 300, 4) + data
+            server.sendto(query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + query[12:end] + record, client)
+
+
+def read_name(message, position):
+    labels = []
+    while message[position]:
+        length = message[position]
+        labels.append(message[position + 1 : position + 1 + length].decode())
+        position += 1 + length
+    return ".".join(labels)
+
+
+def toml(value):
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f'"{k}" = {toml(v)}' for k, v in value.items()) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(toml, value)) + "]"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, str):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return str(value)
+
+
+class Example:
+    """An example with other addresses, certificates and lists."""
+
+    def __init__(self, lab, name, port, zone=None):
+        self.port = port
+        config = tomllib.loads((ROOT / "examples" / f"{name}.toml").read_text())
+        self.upstream = Upstream(config["resolvers"])
+        for resolver, at in self.upstream.ports.items():
+            config["resolvers"][resolver] = {"protocol": "udp", "address": f"127.0.0.1:{at}", "query-timeout": 1}
+        for number, listener in enumerate(config["listeners"].values()):
+            if listener["protocol"] in ("udp", "tcp"):
+                listener["address"] = f"0.0.0.0:{port}"
+            else:
+                listener["address"] = f"127.0.0.1:{port + number}"
+            if "allowed-net" in listener:
+                listener["allowed-net"] = ["127.0.0.0/8"] if name != "private-dns" else ["127.0.0.1/32"]
+            if "server-crt" in listener:
+                listener |= {"server-crt": f"{lab.path}/cert.pem", "server-key": f"{lab.path}/key.pem"}
+        for group in config["groups"].values():
+            for source in group.get("blocklist-source", []):
+                path = lab.path / f"{source['format']}.txt"
+                path.write_text(LISTS[source["format"]])
+                source["source"] = str(path)
+        text = "\n".join(
+            f'["{kind}"."{key}"]\n' + "\n".join(f'"{k}" = {toml(v)}' for k, v in entry.items())
+            if isinstance(entry, dict) and kind != "connection-limits"
+            else f'["{kind}"]\n"{key}" = {toml(entry)}'
+            for kind, entries in config.items()
+            if kind != "connection-limits"
+            for key, entry in entries.items()
+        )
+        for real, local in NETWORKS.items():
+            text = text.replace(real, local)
+        lab.resolver(f"{name}-{port}", text, env={"TZ": zone} if zone else None)
+        lab.wait_for(port)
+
+    def ask(self, name, source="127.0.0.1"):
+        """The name of the server that answered, an address, or the response
+        code if there are no records."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(10)
+            client.bind((source, 0))
+            client.connect(("127.0.0.1", self.port))
+            client.send(make_query(name))
+            response = client.recv(4096)
+        _, flags, _, answers = struct.unpack("!4H", response[:8])
+        if not answers:
+            return flags & 15
+        # The address is behind the question and the start of the only record.
+        start = 12 + len(name) + 2 + 4
+        while response[start]:
+            if response[start] >= 0xC0:
+                start += 1
+                break
+            start += 1 + response[start]
+        address = socket.inet_ntoa(response[start + 11 : start + 15])
+        return self.upstream.names.get(address, address)
+
+
+def zone_for(hour):
+    """A time zone in which it is that hour now."""
+    behind = (time.gmtime().tm_hour - hour) % 24
+    behind = behind - 24 if behind > 12 else behind
+    return f"XXX{behind}"
+
+
+def private_dns(lab, check):
+    it = Example(lab, "private-dns", 5400)
+    check("answers", lambda: it.ask("a.test"), "cloudflare")
+    check("refuses others", lambda: it.ask("a.test", "127.0.0.2"), REFUSED)
+    it.upstream.down.add("cloudflare")
+    check("uses the second server", lambda: [it.ask("b.test"), it.ask("c.test")][1], "google")
+    check("still knows the first answer", lambda: it.ask("a.test"), "cloudflare")
+
+
+def home(lab, check):
+    it = Example(lab, "home", 5410)
+    check("knows a device", lambda: it.ask("nas.home.arpa"), "192.168.1.10")
+    check("keeps unknown devices to itself", lambda: it.ask("tv.home.arpa"), NXDOMAIN)
+    check("keeps private addresses to itself", lambda: it.ask("9.1.168.192.in-addr.arpa"), NXDOMAIN)
+    check("has asked nobody about these", lambda: it.upstream.asked, [])
+    check("blocks ads", lambda: it.ask("ads.test"), NXDOMAIN)
+    check("answers others", lambda: it.ask("a.test"), "quad9")
+
+
+def family(lab, check):
+    night = Example(lab, "family", 5420, zone_for(23))
+    morning = Example(lab, "family", 5421, zone_for(3))
+    day = Example(lab, "family", 5422, zone_for(12))
+    child, parent = "127.0.1.130", "127.0.1.10"
+    for what, it in (("at night", night), ("in the early morning", morning)):
+        check(f"{what}, blocks it for children", lambda: it.ask("www.tiktok.com", child), NXDOMAIN)
+        check(f"{what}, not for parents", lambda: it.ask("www.tiktok.com", parent), "cloudflare-family")
+        check(f"{what}, children can use others", lambda: it.ask("a.test", child), "cloudflare-family")
+    check("by day, children can use it", lambda: day.ask("www.tiktok.com", child), "cloudflare-family")
+    check("tells browsers to use this server", lambda: day.ask("use-application-dns.net"), NXDOMAIN)
+    check("blocks other DNS servers", lambda: day.ask("chrome.cloudflare-dns.com"), NXDOMAIN)
+    for name, safe in {
+        "www.google.com": "forcesafesearch.google.com",
+        "m.youtube.com": "restrict.youtube.com",
+        "www.bing.com": "strict.bing.com",
+        "duckduckgo.com": "safe.duckduckgo.com",
+    }.items():
+        day.upstream.asked.clear()
+        check(f"{name} has an answer", lambda: day.ask(name), "cloudflare-family")
+        check(f"it is that of {safe}", lambda: day.upstream.asked, [safe])
+    day.upstream.asked.clear()
+    check("www.google.com.bd has an answer", lambda: day.ask("www.google.com.bd"), "cloudflare-family")
+    check("it is the same, from the cache", lambda: day.upstream.asked, [])
+
+
+def office(lab, check):
+    it = Example(lab, "office", 5430)
+    guest = "127.50.0.7"
+    check("asks the internal server", lambda: it.ask("wiki.corp.example"), "internal-1")
+    check("and for internal addresses", lambda: it.ask("5.0.0.10.in-addr.arpa"), "internal-1")
+    check("guests don't see internal names", lambda: it.ask("wiki.corp.example", guest), NXDOMAIN)
+    check("guests see others", lambda: it.ask("a.test", guest), "cloudflare")
+    check("blocks malware", lambda: it.ask("ads.test"), NXDOMAIN)
+    check("blocks internal addresses from outside", lambda: it.ask("inside.test"), NXDOMAIN)
+    log = lab.path / "office-5430.log"
+    check("logs queries", lambda: "wiki.corp.example" in log.read_text(), True)
+
+
+def public_server(lab, check):
+    it = Example(lab, "public-server", 5440)
+    for number, (name, options) in enumerate(
+        {
+            "dot": 'protocol = "dot"\naddress = "localhost:{}"',
+            "doq": 'protocol = "doq"\naddress = "localhost:{}"',
+            "doh": 'protocol = "doh"\naddress = "https://localhost:{}/dns-query"',
+            "doh3": 'protocol = "doh"\ntransport = "quic"\naddress = "https://localhost:{}/dns-query"',
+        }.items()
+    ):
+        client = Example.__new__(Example)
+        client.port, client.upstream = 5450 + number, it.upstream
+        lab.resolver(
+            f"client-{name}",
+            f'[listeners.l]\nprotocol = "udp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+            f'[listeners.ready]\nprotocol = "tcp"\naddress = "127.0.0.1:{client.port}"\nresolver = "r"\n'
+            f'[resolvers.r]\n{options.format(it.port + number)}\nca = "{lab.ca}"\nbootstrap-address = "127.0.0.1"\n',
+        )
+        lab.wait_for(client.port)
+        check(f"answers over {name}", lambda: client.ask(f"{name}.test"), "quad9")
+
+
+def bangladesh(lab, check):
+    it = Example(lab, "bangladesh", 5460)
+    check("names with .bd are local", lambda: it.ask("www.gov.bd"), "isp-1")
+    check("and those on the list", lambda: it.ask("list.test"), "isp-1")
+    check("others are global", lambda: it.ask("a.test"), "cloudflare")
+    it.upstream.down |= {"isp-1", "isp-2"}
+    check("works without local servers", lambda: [it.ask(f"{n}.bd") for n in "abc"][2], "google")
+
+
+def nextdns(lab, check):
+    it = Example(lab, "nextdns", 5470)
+    check("answers", lambda: it.ask("a.test"), "nextdns-doq")
+    it.upstream.down.add("nextdns-doq")
+    check("has another way", lambda: [it.ask("b.test"), it.ask("c.test")][1], "nextdns-doh")
+
+
+def main():
+    report = Report()
+    environment = {"VALKEY_PASSWORD": "unused", "ODOH_KEY_SEED": SEED}
+    for path in sorted((ROOT / "examples").glob("*.toml")):
+        command = [binary(), "--check", str(path)]
+        report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
+    with Lab() as lab:
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns):
+            name = example.__name__.replace("_", "-")
+            example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
+        report.finish()
+
+
+if __name__ == "__main__":
+    main()

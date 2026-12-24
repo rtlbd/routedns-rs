@@ -1,0 +1,73 @@
+# Bangladeshi names from DNS servers in Bangladesh, which know the nearest
+# servers of local sites, and all others from global ones. Without tenants; the
+# complete pipeline is tenants.toml.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "split"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "split"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+# Here, the "blocklist" is a list of names that go to another resolver.
+[groups.split]
+type = "blocklist-v2"
+resolvers = ["global-cache"]
+blocklist-resolver = "bd-cache"
+blocklist-format = "domain"
+blocklist = [".bd"]
+blocklist-refresh = 3600
+blocklist-source = [
+  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
+]
+
+[groups.bd-cache]
+type = "cache"
+resolvers = ["bd"]
+backend = { type = "memory", size = 10000 }
+
+# Global servers are the last choice, so that local sites still work if both
+# local servers fail.
+[groups.bd]
+type = "fail-back"
+resolvers = ["isp-1", "isp-2", "google"]
+reset-after = 60
+servfail-error = true
+
+# Replace these with the DNS servers of your provider.
+[resolvers.isp-1]
+address = "192.0.2.53:53"
+protocol = "udp"
+query-timeout = 2
+
+[resolvers.isp-2]
+address = "192.0.2.54:53"
+protocol = "udp"
+query-timeout = 2
+
+[groups.global-cache]
+type = "cache"
+resolvers = ["global"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 50000 }
+
+[groups.global]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+
+[resolvers.cloudflare]
+address = "https://cloudflare-dns.com/dns-query"
+protocol = "doh"
+bootstrap-address = "1.1.1.1"
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"

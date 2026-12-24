@@ -1,0 +1,54 @@
+# A resolver for port 53 on a server in the internet, for your own devices or
+# offices only.
+#
+# Always limit the clients of UDP port 53. A resolver that answers everyone is
+# soon used for attacks on others, and the provider may then block the server.
+
+[listeners.udp]
+address = "0.0.0.0:53"
+protocol = "udp"
+resolver = "rate-limit"
+# Replace these with your public addresses. With Docker, don't add its own
+# networks (172.16.0.0/12): IPv6 clients can seem to come from there.
+allowed-net = ["127.0.0.0/8", "192.0.2.10/32", "198.51.100.0/24"]
+
+[listeners.tcp]
+address = "0.0.0.0:53"
+protocol = "tcp"
+resolver = "rate-limit"
+allowed-net = ["127.0.0.0/8", "192.0.2.10/32", "198.51.100.0/24"]
+
+# For each address in a minute. An office behind one address needs more.
+[groups.rate-limit]
+type = "rate-limiter"
+resolvers = ["cache"]
+requests = 3000
+window = 60
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 50000 }
+
+# Uses the second one if the first one doesn't answer, for a minute
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+# With bootstrap-address, no other DNS server is needed to find this one. That
+# matters if this server uses itself for its own lookups.
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

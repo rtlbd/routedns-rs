@@ -31,6 +31,21 @@ cargo run --bin routedns-rs -- --check examples/static.toml   # validate only
 cargo run --bin routedns-rs -- examples/static.toml           # refuses everything
 ```
 
+Complete configurations to start from:
+
+| Example | For |
+|---|---|
+| [private-dns](examples/private-dns.toml) | Port 53 on a server in the internet, for your own addresses only |
+| [home](examples/home.toml) | A home network: no ads, names for devices |
+| [family](examples/family.toml) | No adult sites, safe search, no social media at night |
+| [office](examples/office.toml) | Internal names, guests, logs |
+| [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
+| [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
+| [nextdns](examples/nextdns.toml) | A profile of NextDNS |
+
+[deploy/compose.standalone.yml](deploy/compose.standalone.yml) runs one of them
+with Docker.
+
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
 needs the environment variable `VALKEY_PASSWORD`.
 [examples/listeners.toml](examples/listeners.toml) has every other kind of
@@ -345,6 +360,7 @@ the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
 |---|---|---|
 | `cargo test --workspace` | every push | Our client and server with every protocol, and each part on its own |
 | `deploy/test/run.py IMAGE` | every push | The image behind HAProxy and with Valkey, on x86-64 and ARM64 |
+| `tests/examples.py` | every push | All examples are valid, and the complete ones do what they say |
 | `tests/interop.py` | pull requests | kdig, curl, dnsproxy and RouteDNS with our server, and our client with theirs |
 | `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
 | `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |

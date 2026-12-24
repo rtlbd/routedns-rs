@@ -18,17 +18,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo run --locked --bin routedns-rs -- --check examples/static.toml
-      - run: cargo run --locked --bin routedns-rs -- --check examples/listeners.toml
-      - run: cargo run --locked --bin routedns-rs -- --check examples/groups.toml
-      - run: cargo run --locked --bin routedns-rs -- --check examples/lua.toml
-      - run: cargo run --locked --bin routedns-rs -- --check examples/sni.toml
-      - run: cargo run --locked --bin routedns-rs -- --check examples/tenants.toml
-        env:
-          VALKEY_PASSWORD: unused
-      - run: cargo run --locked --bin routedns-rs -- --check examples/odoh.toml
-        env:
-          ODOH_KEY_SEED: 000102030405060708090a0b0c0d0e0f
+      - run: cargo build --locked --package routedns-rs
+      - run: python3 tests/examples.py
 
   dependencies:
     runs-on: ubuntu-latest
