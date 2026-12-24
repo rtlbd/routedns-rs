@@ -290,6 +290,10 @@ metrics.
 | `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
 | `POST lists/<id>/refresh` | Loads the list now |
 | `DELETE lists/<id>` | Removes the list |
+| `GET names` | Names that are blocked or allowed by hand |
+| `POST names` | Blocks or allows a name: `{"name": "*.example.com", "kind": "block", "note": "..."}`. `kind` can also be `allow`. |
+| `DELETE names/<name>` | Removes the name |
+| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so |
 
 ```sh
 curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
@@ -303,7 +307,7 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
 - `expires_in` of a device are the seconds until its place is free. It is `null`
   while the device is connected.
 - Lists are for the group of type `blocklist-v2` with a `lists-file`, such as
-  `/data/lists.json`, where they are kept. Copies are in `/data/lists.copies`, so
+  `/data/lists.json`, where they are kept, together with the names. Copies are in `/data/lists.copies`, so
   a restart doesn't need the web. Only one group can have it, and it has to be
   before the cache for changes to apply at once.
 - A list is only added if it can be loaded, with status 502 and the reason if
@@ -312,6 +316,14 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
   5 minutes. The source has to be `https://`, except on the same machine.
 - With the format `domain`, a name also stands for all below it. Lists in the
   configuration are shown with the `id` `null` and can't be changed.
+- `*.example.com` in `names` stands for `example.com` and everything below it, at
+  any depth. `example.com` and `https://example.com/page` mean the same there.
+  Names count more than all lists and the rules in the configuration of the
+  group. If two of them fit, the one further up counts: with `*.example.com`
+  blocked, allowing `*.a.example.com` has no effect. `covered_by` shows that.
+- Groups that come before this one, such as one for expired tenants, still decide
+  first, and `check` doesn't know them. An alias of a blocked name in another
+  domain isn't blocked.
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.

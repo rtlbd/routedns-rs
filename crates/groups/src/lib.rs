@@ -11,6 +11,7 @@ mod lists;
 mod log;
 mod modify;
 mod networks;
+mod own_names;
 mod patterns;
 mod query_log;
 mod rate_limit;
@@ -36,6 +37,7 @@ pub use modify::{
     TruncateRetry, TtlModifier, TtlSelect,
 };
 pub use networks::{NetworkFormat, Networks};
+pub use own_names::{Action, OwnNames};
 pub use query_log::{LogFormat, QueryLog};
 pub use rate_limit::{IpRateLimiter, Limit, TenantRateLimiter};
 pub use records::class as parse_class;

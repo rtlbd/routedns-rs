@@ -297,7 +297,8 @@ impl Lists<Rules> {
         self.decide(|rules| rules.judge(query))
     }
 
-    pub(crate) fn find_name(&self, name: &str) -> Option<(String, String)> {
+    /// The name of the list with this name, and its rule.
+    pub fn find_name(&self, name: &str) -> Option<(String, String)> {
         self.decide(|rules| rules.judge_name(name))
     }
 

@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -736,6 +737,10 @@ def admin_lists(lab, check):
     check("the reason", lambda: ("404" in add("block", "missing", "adblock")[1]["error"], "web page" in add("block", "page", "adblock")[1]["error"]), (True, True))
     check("nothing was added", lambda: (blocked(*names), (lab.path / "panel-lists.json").exists()), (["fixed"], False))
 
+    check("names count more than the configuration", lambda: (
+        call("POST", "names", name="fixed.test", kind="allow")[0], blocked(*names), call("DELETE", "names/fixed.test")[0], blocked(*names),
+    ), (200, [], 200, ["fixed"]))
+
     status, ads = add("block", "ads", "adblock")
     check("add a list", lambda: (status, ads["rules"], ads["enabled"], ads["error"]), (200, 2, True, None))
     # The answers were in the cache.
@@ -757,12 +762,39 @@ def admin_lists(lab, check):
     check("shows the problem", lambda: [(s["name"], bool(s["error"])) for s in call("GET")[1]["lists"]][1:], [("বিজ্ঞাপন", True), ("hosts", False), ("good", False)])
     call("PATCH", f"lists/{hosts['id']}", enabled=False)
 
+    def name(name, kind, **more):
+        return call("POST", "names", name=name, kind=kind, **more)[1]
+
+    def reason(name):
+        found = call("GET", f"check?name={urllib.parse.quote(name)}")[1]
+        return found["blocked"], found["by"], found["list"], found["rule"]
+
+    forms = ("example", "a.b.hell.example", "HELL.Example", "xexample")
+    check("block a name", lambda: (name("https://www.Example.TEST/x", "block")["name"], name("*.example.test", "block")["name"], blocked(*forms)),
+          ("*.www.example.test", "*.example.test", list(forms[:3])))
+    check("no exception below it", lambda: (name("*.hell.example.test", "allow")["covered_by"], blocked(*forms)), ("*.example.test", list(forms[:3])))
+    check("also for other types", lambda: ask_udp(5565, "x.hell.example.test", kind=65)[0], NXDOMAIN)
+    check("names count more than lists", lambda: (
+        name("fixed.test", "allow")["kind"], name("bad.test", "allow", note="x")["note"], name("shop.test", "block")["kind"], blocked(*names),
+    ), ("allow", "x", "block", ["shop", "other"]))
+    check("why", lambda: [reason(n) for n in ("a.shop.test", "*.fixed.test", "nothing.test")],
+          [(True, "names", None, "*.shop.test"), (False, "names", None, "*.fixed.test"), (False, None, None, None)])
+    call("DELETE", "names/shop.test")
+    call("DELETE", "names/%2A.fixed.test")
+    check("why, from the lists", lambda: [reason(n) for n in ("shop.test", "fixed.test", "other.test")],
+          [(False, "allowlist", "good", ".shop.test"), (False, "allowlist", "good", ".fixed.test"), (True, "blocklist", "বিজ্ঞাপন", "||other.test^")])
+    check("wrong names", lambda: [
+        call("POST", "names", name=n, kind="block")[0] for n in ("test", "*", "a*.b.test", "192.0.2.1", "")
+    ] + [call("DELETE", "names/none.test")[0], call("GET", "check")[0], call("POST", "names", key="r" * 32, name="a.test", kind="block")[0], call("PUT", "names")[0]],
+          [400] * 5 + [404, 400, 403, 405])
+
     server = lab.processes.pop("admin-lists")
     server.terminate()
     server.wait(10)
     lab.resolver("admin-lists", config)
     lab.wait_for(5566)
-    check("the same after a restart without the site", lambda: (blocked(*names), [s["enabled"] for s in call("GET")[1]["lists"]]), (["other"], [True, True, False, True]))
+    check("the same after a restart without the site", lambda: (blocked(*names), [s["enabled"] for s in call("GET")[1]["lists"]], blocked(*forms), [n["name"] for n in call("GET", "names")[1]["names"]]),
+          (["other"], [True, True, False, True], list(forms[:3]), ["*.bad.test", "*.example.test", "*.hell.example.test", "*.www.example.test"]))
     check("remove", lambda: ([call("DELETE", f"lists/{s['id']}")[0] for s in (ads, hosts, good)], blocked(*names)), ([200] * 3, ["fixed"]))
     check("leaves no copies", lambda: list((lab.path / "panel-lists.copies").iterdir()), [])
 

@@ -201,11 +201,11 @@ def ask_tcp(port, name, host="127.0.0.1", timeout=10, kind=A):
         return parse(file.read(struct.unpack("!H", file.read(2))[0]))
 
 
-def ask_udp(port, name, host="127.0.0.1", timeout=10):
+def ask_udp(port, name, host="127.0.0.1", timeout=10, kind=A):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(timeout)
         client.connect((host, port))
-        client.send(make_query(name))
+        client.send(make_query(name, kind=kind))
         return parse(client.recv(4096))
 
 

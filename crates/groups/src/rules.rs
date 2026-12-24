@@ -254,7 +254,7 @@ fn parse_mac(text: &str) -> Option<Mac> {
     parts.next().is_none().then_some(mac)
 }
 
-fn lookup_form(name: &str) -> String {
+pub(crate) fn lookup_form(name: &str) -> String {
     let mut name = name.to_ascii_lowercase();
     name.truncate(name.trim_end_matches('.').len());
     name

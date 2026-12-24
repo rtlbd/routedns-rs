@@ -104,6 +104,7 @@ impl Control {
         let path = head.uri.path().strip_prefix(PREFIX).unwrap_or_default();
         // Clients may encode the address in a path.
         let path = path.replace("%3A", ":").replace("%3a", ":");
+        let path = path.replace("%2A", "*").replace("%2a", "*");
         let path: Vec<_> = path.split('/').collect();
         let change = |what: &str| info!(%peer, "admin API: {what}");
         let method = head.method.as_str();
@@ -166,6 +167,32 @@ impl Control {
                 change(&format!("unban {address}"));
                 Ok(json!({ "ip": address, "banned": false }))
             }
+            ("GET", ["names"]) => {
+                let lists = self.lists()?.clone();
+                let names = finish(async move { lists.list_names() }).await?;
+                Ok(json!({ "names": names }))
+            }
+            ("POST", ["names"]) => {
+                let lists = self.lists()?.clone();
+                let new = read(body).await?;
+                let own = finish(async move { lists.set_name(new).await }).await?;
+                change(&format!("{:?} {}", own.kind, own.name).to_lowercase());
+                Ok(json!(own))
+            }
+            ("DELETE", ["names", name]) => {
+                let (lists, owned) = (self.lists()?.clone(), (*name).to_owned());
+                finish(async move { lists.remove_name(&owned).await }).await?;
+                change(&format!("remove name {name}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("GET", ["check"]) => {
+                let query = head.uri.query().unwrap_or_default().as_bytes();
+                let mut query = form_urlencoded::parse(query);
+                let name = query.find_map(|(key, value)| (key == "name").then_some(value));
+                let name = name.unwrap_or_default().into_owned();
+                let lists = self.lists()?.clone();
+                Ok(json!(finish(async move { lists.check(&name) }).await?))
+            }
             ("GET", ["lists"]) => {
                 let lists = self.lists()?.clone();
                 let lists = finish(async move { lists.list() }).await?;
@@ -200,8 +227,8 @@ impl Control {
             }
             (
                 _,
-                ["status" | "metrics" | "tenants" | "bans" | "lists"]
-                | ["tenants" | "bans" | "lists", _]
+                ["status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check"]
+                | ["tenants" | "bans" | "lists" | "names", _]
                 | ["lists", _, "refresh"]
                 | ["tenants", _, "suspend" | "unsuspend" | "devices"]
                 | ["tenants", _, "devices", _],

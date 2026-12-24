@@ -1,4 +1,5 @@
-//! Lists from the web that the admin API adds to a blocklist or its allowlist.
+//! Lists from the web and single names that the admin API adds to a blocklist or
+//! its allowlist.
 
 use std::collections::HashSet;
 use std::io;
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use aws_lc_rs::digest::{SHA256, digest};
 use jiff::Timestamp;
 use rdns_core::Service;
-use rdns_groups::{Format, List, Location, NameLists, Rules};
+use rdns_groups::{Action, Format, List, Location, NameLists, OwnNames, Rules};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -28,6 +29,8 @@ const CHECK: Duration = Duration::from_secs(5);
 const MAX_REFRESH: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_LISTS: usize = 100;
 const MAX_NAME: usize = 100;
+const MAX_OWN_NAMES: usize = 10_000;
+const MAX_NOTE: usize = 200;
 const MAX_URL: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,9 +79,22 @@ impl Saved {
     }
 }
 
+/// A name with all below it, as it is in the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnName {
+    kind: Kind,
+    /// In lower case and ASCII, without `*.`.
+    name: String,
+    #[serde(default)]
+    note: String,
+    since: Option<Timestamp>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
+    #[serde(default)]
+    names: Vec<OwnName>,
     lists: Vec<Saved>,
 }
 
@@ -123,9 +139,41 @@ pub(crate) struct Shown {
     pub error: Option<String>,
 }
 
+/// A name that the API shall block or allow.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewName {
+    kind: Kind,
+    name: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ShownName {
+    /// Such as `*.a.example`, which includes `a.example` itself.
+    pub name: String,
+    pub kind: Kind,
+    pub note: String,
+    pub since: Option<Timestamp>,
+    /// The entry further up that counts instead of this one.
+    pub covered_by: Option<String>,
+}
+
+/// What happens to a name, and why.
+#[derive(Debug, Serialize)]
+pub(crate) struct Checked {
+    pub name: String,
+    pub blocked: bool,
+    /// `names`, `allowlist` or `blocklist`, or `null` if it is nowhere.
+    pub by: Option<&'static str>,
+    pub list: Option<String>,
+    pub rule: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ListError {
-    #[error("no such list")]
+    #[error("not found")]
     Missing,
     #[error("this list was added already")]
     Exists,
@@ -172,7 +220,7 @@ struct Loaded {
     is_current: bool,
 }
 
-/// The lists that were added to one group. There are none until this service is
+/// What was added to one group. There are none until this service is
 /// started.
 pub struct ManagedLists {
     file: PathBuf,
@@ -181,8 +229,11 @@ pub struct ManagedLists {
     refresh: Duration,
     block: Arc<NameLists>,
     allow: Arc<NameLists>,
+    names: Arc<OwnNames>,
     /// `None` until the file was read.
     entries: RwLock<Option<Vec<Entry>>>,
+    /// In the order of the names. Only changed while `changing` is held.
+    own_names: RwLock<Vec<OwnName>>,
     /// Held while the file changes.
     changing: tokio::sync::Mutex<()>,
 }
@@ -193,6 +244,7 @@ impl ManagedLists {
         refresh: Duration,
         block: Arc<NameLists>,
         allow: Arc<NameLists>,
+        names: Arc<OwnNames>,
     ) -> Self {
         Self {
             copies: file.with_extension("copies"),
@@ -200,7 +252,9 @@ impl ManagedLists {
             refresh: refresh.min(MAX_REFRESH),
             block,
             allow,
+            names,
             entries: RwLock::default(),
+            own_names: RwLock::default(),
             changing: tokio::sync::Mutex::default(),
         }
     }
@@ -265,7 +319,7 @@ impl ManagedLists {
         // Someone else may have been faster.
         self.with_entries(|entries| check(entries))??;
         all.push(saved.clone());
-        self.save(all).await?;
+        self.save_lists(all).await?;
         self.with_entries(|entries| {
             let state = State::new(Instant::now());
             let mut entry = Entry { id, saved, state };
@@ -300,7 +354,7 @@ impl ManagedLists {
                 other.clone_from(&saved);
             }
         }
-        self.save(all).await?;
+        self.save_lists(all).await?;
         self.with_entries(|entries| {
             let entry = find(entries, id)?;
             entry.saved = saved;
@@ -322,7 +376,7 @@ impl ManagedLists {
         let removed = self.get(id)?;
         let mut all = self.saved()?;
         all.retain(|saved| saved.id() != id);
-        self.save(all).await?;
+        self.save_lists(all).await?;
         self.with_entries(|entries| entries.retain(|entry| entry.id != id))?;
         self.lists(removed.kind).remove(id);
         self.clean_up().await;
@@ -355,6 +409,108 @@ impl ManagedLists {
                 }
             }
         })?
+    }
+
+    pub(crate) fn list_names(&self) -> Result<Vec<ShownName>, ListError> {
+        // Otherwise the file couldn't be read.
+        self.with_entries(|_| ())?;
+        let names = self.own_names.read().unwrap();
+        Ok(names.iter().map(|own| self.show_name(own)).collect())
+    }
+
+    /// Blocks or allows a name, also if it was the other way around.
+    pub(crate) async fn set_name(&self, new: NewName) -> Result<ShownName, ListError> {
+        let name = domain(&new.name)?;
+        let note = new.note.trim().to_owned();
+        if note.chars().count() > MAX_NOTE || note.chars().any(char::is_control) {
+            return Err(ListError::Invalid("the note is invalid".into()));
+        }
+        let own = OwnName {
+            kind: new.kind,
+            name,
+            note,
+            since: Some(Timestamp::now()),
+        };
+        let _changing = self.changing.lock().await;
+        let mut names = self.own_names.read().unwrap().clone();
+        names.retain(|other| other.name != own.name);
+        if names.len() >= MAX_OWN_NAMES {
+            let text = format!("there can't be more than {MAX_OWN_NAMES} names");
+            return Err(ListError::Invalid(text));
+        }
+        names.push(own.clone());
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        self.save_names(names).await?;
+        Ok(self.show_name(&own))
+    }
+
+    pub(crate) async fn remove_name(&self, name: &str) -> Result<(), ListError> {
+        let name = domain(name)?;
+        let _changing = self.changing.lock().await;
+        let mut names = self.own_names.read().unwrap().clone();
+        let before = names.len();
+        names.retain(|other| other.name != name);
+        if names.len() == before {
+            return Err(ListError::Missing);
+        }
+        self.save_names(names).await
+    }
+
+    /// What this group does with a name.
+    pub(crate) fn check(&self, name: &str) -> Result<Checked, ListError> {
+        self.with_entries(|_| ())?;
+        let name = domain(name)?;
+        let checked = |blocked, by, list, rule| Checked {
+            name: name.clone(),
+            blocked,
+            by,
+            list,
+            rule,
+        };
+        if let Some((rule, action)) = self.names.find(&name) {
+            let rule = Some(format!("*.{rule}"));
+            return Ok(checked(action == Action::Block, Some("names"), None, rule));
+        }
+        // Where names have a dot at the end
+        let full = format!("{name}.");
+        if let Some((list, rule)) = self.allow.find_name(&full) {
+            return Ok(checked(false, Some("allowlist"), Some(list), Some(rule)));
+        }
+        Ok(match self.block.find_name(&full) {
+            Some((list, rule)) => checked(true, Some("blocklist"), Some(list), Some(rule)),
+            None => checked(false, None, None, None),
+        })
+    }
+
+    fn show_name(&self, own: &OwnName) -> ShownName {
+        let counts = self.names.find(&own.name).map(|(name, _)| name);
+        let covered_by = counts.filter(|name| *name != own.name);
+        ShownName {
+            name: format!("*.{}", own.name),
+            kind: own.kind,
+            note: own.note.clone(),
+            since: own.since,
+            covered_by: covered_by.map(|name| format!("*.{name}")),
+        }
+    }
+
+    /// Only while `changing` is held.
+    async fn save_names(&self, names: Vec<OwnName>) -> Result<(), ListError> {
+        self.save(self.saved()?, names.clone()).await?;
+        self.apply_names(names);
+        Ok(())
+    }
+
+    fn apply_names(&self, names: Vec<OwnName>) {
+        let action = |kind| match kind {
+            Kind::Block => Action::Block,
+            Kind::Allow => Action::Allow,
+        };
+        let entries = names
+            .iter()
+            .map(|own| (own.name.as_str().into(), action(own.kind)));
+        self.names.replace(entries);
+        *self.own_names.write().unwrap() = names;
     }
 
     fn lists(&self, kind: Kind) -> &NameLists {
@@ -429,10 +585,20 @@ impl ManagedLists {
     }
 
     /// Only while `changing` is held.
-    async fn save(&self, lists: Vec<Saved>) -> Result<(), ListError> {
-        let version = VERSION;
+    async fn save_lists(&self, lists: Vec<Saved>) -> Result<(), ListError> {
+        let names = self.own_names.read().unwrap().clone();
+        self.save(lists, names).await
+    }
+
+    /// Only while `changing` is held.
+    async fn save(&self, lists: Vec<Saved>, names: Vec<OwnName>) -> Result<(), ListError> {
+        let file = File {
+            version: VERSION,
+            names,
+            lists,
+        };
         let write = async {
-            let text = serde_json::to_string_pretty(&File { version, lists })?;
+            let text = serde_json::to_string_pretty(&file)?;
             reload::replace(&self.file, &(text + "\n")).await?;
             anyhow::Ok(())
         };
@@ -459,10 +625,10 @@ impl ManagedLists {
         }
     }
 
-    async fn read(&self) -> anyhow::Result<Vec<Entry>> {
+    async fn read(&self) -> anyhow::Result<(Vec<Entry>, Vec<OwnName>)> {
         let text = match tokio::fs::read(&self.file).await {
             // It is only created with the first list.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             result => result?,
         };
         let file: File = serde_json::from_slice(&text)?;
@@ -481,7 +647,11 @@ impl ManagedLists {
             let state = State::new(Instant::now());
             entries.push(Entry { id, saved, state });
         }
-        Ok(entries)
+        let mut names = file.names;
+        for own in &mut names {
+            own.name = domain(&own.name)?;
+        }
+        Ok((entries, names))
     }
 }
 
@@ -494,14 +664,18 @@ impl Service for ManagedLists {
             let copies = self.copies.display();
             warn!("can't create {copies}, so lists won't have copies: {error}");
         }
-        let mut entries = match self.read().await {
-            Ok(entries) => entries,
+        let (mut entries, names) = match self.read().await {
+            Ok(contents) => contents,
             Err(error) => {
                 let file = self.file.display();
-                warn!("starting without the lists of the admin API: reading {file}: {error:#}");
+                warn!(
+                    "starting without the lists and names of the admin API: reading {file}: {error:#}"
+                );
                 return Ok(());
             }
         };
+        info!(count = names.len(), "own names loaded");
+        self.apply_names(names);
         for entry in entries.iter_mut().filter(|entry| entry.saved.enabled) {
             match self.load_copy(&entry.saved).await {
                 Ok(loaded) => self.apply(entry, loaded),
@@ -576,6 +750,32 @@ fn checked_name(name: &str) -> Result<String, ListError> {
     Ok(name.to_owned())
 }
 
+/// The name in something like `*.a.example`, `a.example` or
+/// `https://a.example/b`, in the form in which names are stored.
+fn domain(text: &str) -> Result<String, ListError> {
+    let invalid = |text: &str| ListError::Invalid(text.into());
+    let text = text.trim();
+    let text = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let text = text.strip_prefix('*').unwrap_or(text);
+    let text = text.strip_prefix('.').unwrap_or(text);
+    // This also converts names in other alphabets.
+    let url = Url::parse(&format!("https://{text}")).ok();
+    let url = url.filter(|url| url.username().is_empty() && url.password().is_none());
+    let name = url.as_ref().and_then(Url::domain).unwrap_or_default();
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let is_label = |label: &str| {
+        let is_valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        (1..=63).contains(&label.len()) && label.bytes().all(is_valid)
+    };
+    if name.len() > 253 || !name.split('.').all(is_label) {
+        return Err(invalid("this isn't a name such as *.example.com"));
+    }
+    if !name.contains('.') {
+        return Err(invalid("this would be a whole top-level domain"));
+    }
+    Ok(name.to_owned())
+}
+
 /// Nobody on the way may change a list, unless it is from this machine.
 fn web_address(text: &str) -> Result<String, ListError> {
     let invalid = |text: &str| ListError::Invalid(text.into());
@@ -635,7 +835,8 @@ mod tests {
         async fn start(&self, refresh: Duration) -> Arc<ManagedLists> {
             let lists = || Arc::new(NameLists::new("b", Vec::new(), None));
             let file = self.0.join("lists.json");
-            let lists = Arc::new(ManagedLists::new(file, refresh, lists(), lists()));
+            let lists = ManagedLists::new(file, refresh, lists(), lists(), Arc::default());
+            let lists = Arc::new(lists);
             lists.clone().start().await.unwrap();
             lists
         }
@@ -747,6 +948,75 @@ mod tests {
             let new = new("block", "https://a.example/");
             assert!(matches!(lists.add(new).await, Err(ListError::Failed(_))));
             assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_own_names() {
+        let directory = Directory::new("names");
+        let lists = directory.start(Duration::MAX).await;
+        let set = async |lists: &ManagedLists, kind, name: &str| {
+            let (name, note) = (name.to_owned(), " why ".to_owned());
+            lists.set_name(NewName { kind, name, note }).await
+        };
+        let shown = set(&lists, Kind::Block, "https://Example.com/x?y")
+            .await
+            .unwrap();
+        assert_eq!(
+            (shown.name.as_str(), shown.note.as_str()),
+            ("*.example.com", "why")
+        );
+        let shown = set(&lists, Kind::Allow, "*.hell.example.com")
+            .await
+            .unwrap();
+        assert_eq!(shown.covered_by.as_deref(), Some("*.example.com"));
+        set(&lists, Kind::Allow, "a.example.org").await.unwrap();
+        // Not twice
+        set(&lists, Kind::Block, "*.a.example.org").await.unwrap();
+
+        let lists = directory.start(Duration::MAX).await;
+        let names = lists.list_names().unwrap();
+        let names: Vec<_> = names
+            .iter()
+            .map(|own| (own.name.as_str(), own.kind))
+            .collect();
+        let expected = [
+            ("*.a.example.org", Kind::Block),
+            ("*.example.com", Kind::Block),
+            ("*.hell.example.com", Kind::Allow),
+        ];
+        assert_eq!(names, expected);
+        let blocked = |name| lists.check(name).unwrap().blocked;
+        assert!(blocked("x.hell.example.com") && !blocked("example.org"));
+        lists.remove_name("example.com").await.unwrap();
+        assert!(!blocked("x.hell.example.com") && !blocked("example.com"));
+        assert!(lists.list_names().unwrap()[1].covered_by.is_none());
+        let missing = lists.remove_name("*.example.com").await;
+        assert!(matches!(missing, Err(ListError::Missing)));
+    }
+
+    #[test]
+    fn reads_names_in_any_form() {
+        for (text, expected) in [
+            ("example.com", Some("example.com")),
+            (" *.Hell.Example.COM. ", Some("hell.example.com")),
+            (".example.com", Some("example.com")),
+            ("http://www.example.com:8080/a?b#c", Some("www.example.com")),
+            ("_dns.example.com", Some("_dns.example.com")),
+            ("উদাহরণ.বাংলা", Some("xn--d5b6ci4b4b3a.xn--54b7fta0cc")),
+            ("com", None),
+            ("*.com", None),
+            ("*", None),
+            ("", None),
+            ("ads*.example.com", None),
+            ("*.*.example.com", None),
+            ("a..example.com", None),
+            ("192.0.2.1", None),
+            ("[2001:db8::1]", None),
+            ("user@example.com", None),
+            ("a example.com", None),
+        ] {
+            assert_eq!(domain(text).ok().as_deref(), expected, "{text}");
         }
     }
 

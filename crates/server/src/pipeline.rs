@@ -20,10 +20,10 @@ use rdns_groups::{
     Blocklist, BlocklistOptions, ClientBlocklist, Conditions, DropAll, EcsModifier, EcsOperation,
     EdnsModifier, ExtendedError, FailBack, Failures, Fastest, FastestTcp, Format, IpRateLimiter,
     Limit, List, Lists, Location, LogFormat, LogWriter, NameLists, NetworkFormat, NetworkLists,
-    QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions, ResponseCollapse,
-    ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source, StaticOptions,
-    StaticResponder, Syslog, SyslogOptions, SyslogServer, Template, TenantRateLimiter,
-    TruncateRetry, TtlModifier, TtlSelect,
+    OwnNames, QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions,
+    ResponseCollapse, ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source,
+    StaticOptions, StaticResponder, Syslog, SyslogOptions, SyslogServer, Template,
+    TenantRateLimiter, TruncateRetry, TtlModifier, TtlSelect,
 };
 use rdns_lua::{Script, ScriptOptions};
 use rdns_upstream::{
@@ -1073,6 +1073,7 @@ impl Builder {
                 );
                 let blocklist = self.lists(id, sources, blocklist_refresh);
                 let allowlist = has_allowlist.then(|| self.lists(id, allowed, allowlist_refresh));
+                let mut names = None;
                 if let (Some(file), Some(allowlist)) = (lists_file, &allowlist) {
                     let refresh = match blocklist_refresh {
                         0 => LISTS_REFRESH,
@@ -1080,7 +1081,9 @@ impl Builder {
                     };
                     let refresh = Duration::from_secs(refresh);
                     let (block, allow) = (blocklist.clone(), allowlist.clone());
-                    let lists = Arc::new(ManagedLists::new(file, refresh, block, allow));
+                    let own = names.insert(Arc::<OwnNames>::default()).clone();
+                    let lists = ManagedLists::new(file, refresh, block, allow, own);
+                    let lists = Arc::new(lists);
                     self.services.push(lists.clone());
                     ensure!(
                         self.managed_lists.replace(lists).is_none(),
@@ -1092,6 +1095,7 @@ impl Builder {
                     allowlist,
                     on_allowed: self.optional(allowlist_resolver)?,
                     error: extended_error(edns0_ede)?,
+                    names,
                 };
                 self.blocklist(id, &resolvers, blocklist, options)?
             }
