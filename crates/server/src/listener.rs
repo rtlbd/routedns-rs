@@ -30,7 +30,7 @@ use crate::udp::UdpServer;
 const DNS_HEADER_LEN: usize = 12;
 /// Responses over encrypted connections are padded to a multiple of this
 /// (RFC 8467).
-const PADDING_BLOCK: usize = 468;
+pub(crate) const PADDING_BLOCK: usize = 468;
 /// Longer UDP packets may get lost on the way, whatever the client says.
 const MAX_UDP_RESPONSE: u16 = 1232;
 const MIN_UDP_RESPONSE: u16 = 512;
@@ -282,6 +282,17 @@ impl Listener {
         self.allowed_net.is_empty() || self.allowed_net.iter().any(|net| net.contains(&ip))
     }
 
+    /// Whether the client may no longer send anything, because it was banned
+    /// after it connected.
+    pub(crate) fn refuses(&self, client: &ClientInfo) -> bool {
+        let is_banned = self.is_banned(client.source_ip);
+        if is_banned {
+            self.metrics.errors.inc("banned");
+            self.metrics.dropped.inc();
+        }
+        is_banned
+    }
+
     /// The response to send, or `None` to drop the client.
     pub(crate) async fn respond(
         &self,
@@ -291,10 +302,7 @@ impl Listener {
     ) -> Option<Vec<u8>> {
         let metrics = &self.metrics;
         metrics.queries.inc();
-        // It may have been banned after it connected.
-        if self.is_banned(client.source_ip) {
-            metrics.errors.inc("banned");
-            metrics.dropped.inc();
+        if self.refuses(client) {
             return None;
         }
         let mut response = if self.is_allowed(client.source_ip) {
@@ -421,6 +429,7 @@ impl Transport {
     fn name(&self) -> &'static str {
         match self {
             Self::Udp => "udp",
+            Self::Tcp { http: Some(h), .. } if h.is_oblivious() => "odoh",
             Self::Tcp { http: Some(_), .. } => "doh",
             Self::Tcp { tls: Some(_), .. } => "dot",
             Self::Tcp { .. } => "tcp",

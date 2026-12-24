@@ -208,6 +208,29 @@ pub enum Listener {
         /// Answers the queries of expired tenants.
         inactive_resolver: Option<String>,
     },
+    /// Oblivious DNS over HTTPS.
+    Odoh {
+        address: ListenAddress,
+        /// Answers the queries for the target.
+        resolver: String,
+        #[serde(default)]
+        allowed_net: Vec<IpNet>,
+        server_crt: PathBuf,
+        server_key: PathBuf,
+        #[serde(default)]
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+        #[serde(default)]
+        odoh_mode: OdohMode,
+        /// The key of the target is made from it, in hexadecimal. Without it,
+        /// there is a new key after every start.
+        key_seed: Option<String>,
+        /// The target also answers queries that aren't oblivious.
+        #[serde(default)]
+        allow_doh: bool,
+        /// The only targets that the proxy forwards to.
+        odoh_targets: Option<Vec<String>>,
+    },
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
@@ -271,6 +294,15 @@ pub enum HttpTransport {
     Quic,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OdohMode {
+    #[default]
+    Target,
+    Proxy,
+    Dual,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Frontend {
@@ -281,9 +313,15 @@ pub struct Frontend {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Upstream {
-    /// Host and optional port, or a URL for HTTPS.
+    /// Host and optional port, or a URL for HTTPS. With oblivious DNS it is
+    /// that of the proxy, and optional.
+    #[serde(default)]
     pub address: String,
     pub protocol: UpstreamProtocol,
+    /// URL of the server that answers oblivious queries.
+    pub target: Option<String>,
+    /// Its public key as it publishes it, in hexadecimal.
+    pub target_config: Option<String>,
     /// Name to verify in the certificate, if it isn't the host.
     pub server_name: Option<String>,
     /// Certificates to trust instead of those of the system.
@@ -329,6 +367,7 @@ pub enum UpstreamProtocol {
     Tcp,
     Dot,
     Doh,
+    Odoh,
     Doq,
 }
 

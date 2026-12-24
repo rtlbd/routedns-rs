@@ -25,7 +25,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::listener::{Channel, Listener, accept};
+use crate::odoh::Odoh;
 
+pub(crate) const DNS_MESSAGE: &str = "application/dns-message";
 /// The longest DNS message.
 pub(crate) const MAX_BODY: usize = u16::MAX as usize;
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,6 +37,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Http {
     /// Reverse proxies whose `X-Forwarded-For` header is believed.
     trusted_proxy: Option<IpNet>,
+    /// If set, only some paths exist, and they are for oblivious DNS.
+    odoh: Option<Odoh>,
     get: Counter,
     post: Counter,
 }
@@ -43,9 +47,21 @@ impl Http {
     pub fn new(id: &str, trusted_proxy: Option<IpNet>, metrics: &Metrics) -> Self {
         Self {
             trusted_proxy,
+            odoh: None,
             get: metrics.counter(&format!("listener.{id}.get")),
             post: metrics.counter(&format!("listener.{id}.post")),
         }
+    }
+
+    pub fn oblivious(id: &str, odoh: Odoh, metrics: &Metrics) -> Self {
+        Self {
+            odoh: Some(odoh),
+            ..Self::new(id, None, metrics)
+        }
+    }
+
+    pub(crate) fn is_oblivious(&self) -> bool {
+        self.odoh.is_some()
     }
 
     /// Serves HTTP/1.1 or HTTP/2.
@@ -122,7 +138,7 @@ impl Http {
     }
 }
 
-/// Answers a request, whatever its path is.
+/// Answers a request.
 pub(crate) async fn respond(
     listener: &Listener,
     head: &Parts,
@@ -134,6 +150,20 @@ pub(crate) async fn respond(
         listener.metrics.errors.inc("misdirected");
         return status(StatusCode::MISDIRECTED_REQUEST);
     }
+    match &http.odoh {
+        Some(odoh) => odoh.respond(listener, head, body, client).await,
+        None => resolve(listener, http, head, body, client).await,
+    }
+}
+
+/// Answers a DNS query, whatever the path is.
+pub(crate) async fn resolve(
+    listener: &Listener,
+    http: &Http,
+    head: &Parts,
+    body: Bytes,
+    client: &ClientInfo,
+) -> Response<Bytes> {
     let wire = match head.method {
         Method::GET => {
             http.get.inc();
@@ -166,9 +196,13 @@ pub(crate) async fn respond(
     let Some(wire) = answer else {
         return status(StatusCode::FORBIDDEN);
     };
-    let mut response = Response::new(wire.into());
-    let dns = HeaderValue::from_static("application/dns-message");
-    response.headers_mut().insert(CONTENT_TYPE, dns);
+    content(wire.into(), DNS_MESSAGE)
+}
+
+pub(crate) fn content(body: Bytes, media_type: &'static str) -> Response<Bytes> {
+    let mut response = Response::new(body);
+    let media_type = HeaderValue::from_static(media_type);
+    response.headers_mut().insert(CONTENT_TYPE, media_type);
     response
 }
 

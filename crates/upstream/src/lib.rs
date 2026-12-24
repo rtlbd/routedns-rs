@@ -1,9 +1,11 @@
-//! Clients for upstream servers: DNS over UDP, TCP, TLS, HTTPS and QUIC.
+//! Clients for upstream servers: DNS over UDP, TCP, TLS, HTTPS and QUIC, and
+//! oblivious DNS over HTTPS.
 //!
 //! Except with UDP, queries to a server share a connection, which is opened when
 //! needed and closed after a while without responses.
 
 mod https;
+mod odoh;
 mod quic;
 mod udp;
 
@@ -31,6 +33,10 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 pub use https::{HttpMethod, HttpsClient, HttpsOptions};
+pub use odoh::{
+    CONFIG_PATH as ODOH_CONFIG_PATH, ForwardError, MEDIA_TYPE as ODOH_MEDIA_TYPE, OdohClient,
+    OdohForwarder, OdohOptions,
+};
 pub use quic::{QuicClient, QuicOptions};
 pub use udp::{UdpClient, UdpOptions};
 

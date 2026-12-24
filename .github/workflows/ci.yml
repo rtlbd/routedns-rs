@@ -25,6 +25,9 @@ jobs:
       - run: cargo run --locked --bin routedns-rs -- --check examples/tenants.toml
         env:
           VALKEY_PASSWORD: unused
+      - run: cargo run --locked --bin routedns-rs -- --check examples/odoh.toml
+        env:
+          ODOH_KEY_SEED: 000102030405060708090a0b0c0d0e0f
 
   dependencies:
     runs-on: ubuntu-latest

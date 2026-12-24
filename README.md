@@ -33,7 +33,8 @@ cargo run --bin routedns-rs -- examples/static.toml           # refuses everythi
 [examples/tenants.toml](examples/tenants.toml) is the production pipeline. It
 needs the environment variable `VALKEY_PASSWORD`.
 [examples/listeners.toml](examples/listeners.toml) has every other kind of
-listener and client, and [examples/groups.toml](examples/groups.toml) every
+listener and client except
+[ODoH](examples/odoh.toml), and [examples/groups.toml](examples/groups.toml) every
 other group. `RUST_LOG=debug` shows why connections are closed.
 
 A listener on the internet needs `[connection-limits]`, or a proxy in front:
@@ -232,6 +233,24 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   records in the first place. RouteDNS turns it into NXDOMAIN.
 - `edns0-ede` also works in `response-blocklist-name`. A client only gets it if
   its query had EDNS.
+
+### Oblivious DNS
+
+ODoH works in both directions with RouteDNS, and the same `key-seed` results in
+the same key. See [examples/odoh.toml](examples/odoh.toml). The differences:
+
+- A proxy only forwards to public addresses, so that clients can't reach servers
+  in its own network. With `odoh-targets`, which is new, it only forwards to
+  those hosts, whatever their address is. They can have a port, as in
+  `dns.example:8443`.
+- If the target has a new key, it answers with status 401 and the client gets
+  that key at once. In RouteDNS, queries fail for up to 24 hours. This doesn't
+  help if the key is fixed with `target-config`.
+- Answers are always padded, so that their length says less.
+- `key-seed` can be `"${NAME}"`, which is read from the environment, and has to
+  have at least 16 bytes.
+- The target sees the address of the proxy as that of the client. This matters
+  for rate limits and routes that depend on addresses.
 
 ### Groups
 

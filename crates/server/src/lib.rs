@@ -5,6 +5,7 @@ pub mod connections;
 pub mod device_lock;
 pub mod http;
 pub mod listener;
+pub mod odoh;
 pub mod pipeline;
 mod quic;
 mod reload;

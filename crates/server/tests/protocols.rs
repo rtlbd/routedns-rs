@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hickory_proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -13,8 +15,8 @@ use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, Service, reply};
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use rdns_upstream::{
-    HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
-    UdpOptions, tls_config,
+    HttpMethod, HttpsClient, HttpsOptions, ODOH_MEDIA_TYPE, OdohClient, OdohForwarder, OdohOptions,
+    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, tls_config,
 };
 use reqwest::StatusCode;
 use routedns_rs::admin::{AdminListener, DeviceReset};
@@ -23,6 +25,7 @@ use routedns_rs::connections::{ConnectionLimits, Limit};
 use routedns_rs::device_lock::DeviceLock;
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
+use routedns_rs::odoh::{Odoh, Target};
 use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
@@ -58,7 +61,10 @@ impl Files {
         std::fs::write(files.path("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
         let issuer = Issuer::new(ca, ca_key);
         for name in ["dns.test", "client.test"] {
-            let names = vec![name.to_owned(), format!("*.{name}")];
+            let mut names = vec![name.to_owned(), format!("*.{name}")];
+            if name == "dns.test" {
+                names.push("localhost".into());
+            }
             let key = KeyPair::generate().unwrap();
             let leaf = CertificateParams::new(names).unwrap();
             let leaf = leaf.signed_by(&key, &issuer).unwrap();
@@ -963,4 +969,200 @@ async fn forged_packets_do_not_count_for_a_tenant() {
         assert_eq!(errors.get("tenant-connections"), 0, "{protocol:?}");
         assert_eq!(errors.get("device-lock"), 0, "{protocol:?}");
     }
+}
+
+fn odoh(files: &Files, metrics: &Metrics, odoh: Odoh) -> Transport {
+    let http = Http::oblivious("test", odoh, metrics);
+    tcp(Some(files.server(false)), Some(http), false)
+}
+
+async fn odoh_target(files: &Files, address: &str, seed: u8, allow_doh: bool) -> Server {
+    let target = Target::new(&[seed; 32], allow_doh).unwrap();
+    let parts = Odoh {
+        target: Some(target),
+        proxy: None,
+    };
+    start(address, |metrics| odoh(files, metrics, parts)).await
+}
+
+async fn odoh_proxy(files: &Files, target: &str, edit: impl FnOnce(&mut Listener)) -> Server {
+    let proxy = OdohForwarder::new(vec![target.into()], &files.client(false)).unwrap();
+    let parts = Odoh {
+        target: None,
+        proxy: Some(proxy),
+    };
+    start_with(ANY, |metrics| odoh(files, metrics, parts), edit).await
+}
+
+fn odoh_client(
+    files: &Files,
+    proxy: Option<&Server>,
+    target: SocketAddr,
+    config: Option<Vec<u8>>,
+) -> OdohClient {
+    let target = format!("https://localhost:{}/dns-query", target.port());
+    let url = match proxy {
+        Some(proxy) => format!("https://localhost:{}/proxy", proxy.address.port()),
+        None => target.clone(),
+    };
+    let http = HttpsOptions {
+        url,
+        bootstrap: Some("127.0.0.1".parse().unwrap()),
+        method: HttpMethod::Post,
+        timeout: TIMEOUT,
+        idle_timeout: None,
+        tls: files.client(true),
+        quic: false,
+    };
+    let options = OdohOptions {
+        target,
+        target_config: config,
+        target_tls: files.client(false),
+        proxied: proxy.is_some(),
+        http,
+    };
+    OdohClient::new("up", options, &Metrics::default()).unwrap()
+}
+
+#[tokio::test]
+async fn odoh_works_with_and_without_a_proxy() {
+    let files = Files::new();
+    let target = odoh_target(&files, ANY, 1, false).await;
+    let host = format!("localhost:{}", target.address.port());
+    let proxy = odoh_proxy(&files, &host, |_| ()).await;
+    for proxy in [None, Some(&proxy)] {
+        let client = odoh_client(&files, proxy, target.address, None);
+        let (a, b) = tokio::join!(ask(&client, "a."), ask(&client, "b."));
+        assert_eq!(a.unwrap().answers.len(), 1);
+        b.unwrap();
+        assert_eq!(ask(&client, "long.").await.unwrap().answers.len(), 200);
+        let error = ask(&client, "drop.").await.unwrap_err().to_string();
+        assert!(error.contains("403"), "{error}");
+        let clients = std::mem::take(&mut *target.probe.clients.lock().unwrap());
+        assert_eq!(clients.len(), 4);
+        assert_eq!(clients[0].server_name.as_deref(), Some("localhost"));
+    }
+    // It only forwards, and the key comes from the target itself.
+    assert!(proxy.probe.clients.lock().unwrap().is_empty());
+    assert_eq!(proxy.metrics.counter("listener.test.query").get(), 4);
+    let errors = proxy.metrics.map("listener.test.error");
+    assert_eq!(errors.get("target403"), 1);
+}
+
+#[tokio::test]
+async fn odoh_client_notices_a_new_key() {
+    let files = Files::new();
+    let target = odoh_target(&files, ANY, 1, false).await;
+    let address = target.address;
+    let client = odoh_client(&files, None, address, None);
+    ask(&client, "a.").await.unwrap();
+    let url = format!("https://localhost:{}", address.port());
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(rustls::ClientConfig::clone(&files.client(false)))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let config = http.get(format!("{url}/.well-known/odohconfigs"));
+    let old = config.send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(old.len(), 46);
+    let fixed = odoh_client(&files, None, address, Some(old.into()));
+    ask(&fixed, "a.").await.unwrap();
+
+    target.shutdown.cancel();
+    target.task.await.unwrap();
+    let _target = odoh_target(&files, &address.to_string(), 2, false).await;
+    ask(&client, "a.").await.unwrap();
+    let error = ask(&fixed, "a.").await.unwrap_err().to_string();
+    assert!(error.contains("401"), "{error}");
+}
+
+#[tokio::test]
+async fn odoh_rejects_other_requests() {
+    let files = Files::new();
+    let strict = odoh_target(&files, ANY, 1, false).await;
+    let open = odoh_target(&files, ANY, 1, true).await;
+    let host = format!("localhost:{}", strict.address.port());
+    let proxy = odoh_proxy(&files, &host, |_| ()).await;
+    let private = |listener: &mut Listener| {
+        listener.allowed_net = vec!["192.0.2.0/24".parse().unwrap()];
+    };
+    let private = odoh_proxy(&files, &host, private).await;
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(rustls::ClientConfig::clone(&files.client(false)))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let send = async |server: &Server, path: &str, media_type: &str, body: Vec<u8>| {
+        let url = format!("https://localhost:{}{path}", server.address.port());
+        let request = http.post(url).header("content-type", media_type);
+        request.body(body).send().await.unwrap().status().as_u16()
+    };
+    let doh = "application/dns-message";
+    let wire = query("a.").to_vec().unwrap();
+    for (server, path, media_type, body, expected) in [
+        (&strict, "/dns-query", doh, wire.clone(), 405),
+        (&open, "/dns-query", doh, wire.clone(), 200),
+        (&open, "/dns-query", ODOH_MEDIA_TYPE, wire.clone(), 400),
+        (&strict, "/dns-query", ODOH_MEDIA_TYPE, vec![], 400),
+        (&strict, "/dns-query", ODOH_MEDIA_TYPE, vec![1; 4097], 413),
+        // Well-formed, but for an unknown key
+        (
+            &strict,
+            "/dns-query",
+            ODOH_MEDIA_TYPE,
+            vec![1, 0, 1, 7, 0, 1, 7],
+            401,
+        ),
+        (&strict, "/dns-query", "text/plain", wire.clone(), 415),
+        (&strict, "/proxy", ODOH_MEDIA_TYPE, wire.clone(), 404),
+        (&strict, "/", doh, wire.clone(), 404),
+        (&proxy, "/dns-query", ODOH_MEDIA_TYPE, wire.clone(), 404),
+        (&proxy, "/proxy", ODOH_MEDIA_TYPE, wire.clone(), 400),
+    ] {
+        let status = send(server, path, media_type, body).await;
+        assert_eq!(status, expected, "{path} {media_type}");
+    }
+    let get = |server: &Server, path: &str| {
+        let port = server.address.port();
+        http.get(format!("https://localhost:{port}{path}")).send()
+    };
+    assert_eq!(get(&strict, "/dns-query").await.unwrap().status(), 405);
+    assert_eq!(get(&proxy, "/proxy").await.unwrap().status(), 405);
+    let dns = URL_SAFE_NO_PAD.encode(&wire);
+    let response = get(&open, &format!("/dns-query?dns={dns}")).await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let ok = format!("targethost={host}&targetpath=/dns-query");
+    for (server, query, media_type, expected) in [
+        // The target doesn't understand it.
+        (&proxy, ok.clone(), ODOH_MEDIA_TYPE, 400),
+        (&proxy, ok.clone(), doh, 400),
+        (&private, ok.clone(), ODOH_MEDIA_TYPE, 403),
+        (
+            &proxy,
+            ok.replace("/dns-query", "/other"),
+            ODOH_MEDIA_TYPE,
+            404,
+        ),
+        (
+            &proxy,
+            ok.replace("/dns-query", "/a/../b"),
+            ODOH_MEDIA_TYPE,
+            400,
+        ),
+        (
+            &proxy,
+            ok.replace("localhost", "127.0.0.1"),
+            ODOH_MEDIA_TYPE,
+            400,
+        ),
+        (&proxy, "targetpath=/".into(), ODOH_MEDIA_TYPE, 400),
+    ] {
+        let path = format!("/proxy?{query}");
+        let status = send(server, &path, media_type, wire.clone()).await;
+        assert_eq!(status, expected, "{query}");
+    }
+    let errors = proxy.metrics.map("listener.test.error");
+    assert_eq!(errors.get("target404"), 1);
+    assert_eq!(errors.get("target"), 1);
 }

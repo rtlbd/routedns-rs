@@ -50,11 +50,16 @@ pub struct HttpsOptions {
 /// A resolver that forwards queries to one server.
 pub struct HttpsClient {
     id: String,
-    url: Url,
     method: HttpMethod,
     timeout: Duration,
-    transport: Transport,
+    server: Server,
     stats: Stats,
+}
+
+/// Sends requests to one server.
+pub(crate) struct Server {
+    pub(crate) url: Url,
+    transport: Transport,
 }
 
 enum Transport {
@@ -63,16 +68,10 @@ enum Transport {
 }
 
 /// The name for the metrics, and what happened.
-type Failure = (String, String);
+pub(crate) type Failure = (String, String);
 
-impl HttpsClient {
-    /// Doesn't connect yet.
-    pub fn new(
-        id: impl Into<String>,
-        options: HttpsOptions,
-        metrics: &Metrics,
-    ) -> anyhow::Result<Self> {
-        let id = id.into();
+impl Server {
+    pub(crate) fn new(options: &HttpsOptions) -> anyhow::Result<Self> {
         let text = options.url.strip_suffix("{?dns}").unwrap_or(&options.url);
         ensure!(
             !text.contains('{'),
@@ -117,36 +116,20 @@ impl HttpsClient {
             }
             Transport::Tcp(client.build()?)
         };
-        Ok(Self {
-            stats: Stats::new(&id, metrics),
-            id,
-            url,
-            method: options.method,
-            timeout: options.timeout,
-            transport,
-        })
+        Ok(Self { url, transport })
     }
 
-    fn request(&self, wire: Vec<u8>) -> Request {
-        let mut request = match self.method {
-            HttpMethod::Get => {
-                let mut url = self.url.clone();
-                let value = URL_SAFE_NO_PAD.encode(wire);
-                url.query_pairs_mut().append_pair("dns", &value);
-                Request::new(Method::GET, url)
-            }
-            HttpMethod::Post => {
-                let mut request = Request::new(Method::POST, self.url.clone());
-                *request.body_mut() = Some(wire.into());
-                request.headers_mut().insert(CONTENT_TYPE, DNS_MESSAGE);
-                request
-            }
-        };
-        request.headers_mut().insert(ACCEPT, DNS_MESSAGE);
+    pub(crate) fn post(&self, body: Vec<u8>, media_type: HeaderValue) -> Request {
+        let mut request = Request::new(Method::POST, self.url.clone());
+        *request.body_mut() = Some(body.into());
+        let headers = request.headers_mut();
+        headers.insert(CONTENT_TYPE, media_type.clone());
+        headers.insert(ACCEPT, media_type);
         request
     }
 
-    async fn exchange(&self, request: Request) -> Result<Vec<u8>, Failure> {
+    /// The body of the response, if the request succeeded.
+    pub(crate) async fn exchange(&self, request: Request) -> Result<Vec<u8>, Failure> {
         let method = request.method().to_string();
         let fail = |error: anyhow::Error| (method.clone(), format!("{error:#}"));
         match &self.transport {
@@ -170,6 +153,38 @@ impl HttpsClient {
                     failure.unwrap_or_else(|| fail(anyhow::anyhow!("connection closed")))
                 })
             }
+        }
+    }
+}
+
+impl HttpsClient {
+    /// Doesn't connect yet.
+    pub fn new(
+        id: impl Into<String>,
+        options: HttpsOptions,
+        metrics: &Metrics,
+    ) -> anyhow::Result<Self> {
+        let id = id.into();
+        Ok(Self {
+            stats: Stats::new(&id, metrics),
+            id,
+            method: options.method,
+            timeout: options.timeout,
+            server: Server::new(&options)?,
+        })
+    }
+
+    fn request(&self, wire: Vec<u8>) -> Request {
+        match self.method {
+            HttpMethod::Get => {
+                let mut url = self.server.url.clone();
+                let value = URL_SAFE_NO_PAD.encode(wire);
+                url.query_pairs_mut().append_pair("dns", &value);
+                let mut request = Request::new(Method::GET, url);
+                request.headers_mut().insert(ACCEPT, DNS_MESSAGE);
+                request
+            }
+            HttpMethod::Post => self.server.post(wire, DNS_MESSAGE),
         }
     }
 }
@@ -274,7 +289,7 @@ impl Resolver for HttpsClient {
         let wire = outgoing.to_vec().map_err(|e| fail(e.to_string()))?;
         self.stats.queries.inc();
         let request = self.request(wire);
-        let wire = match timeout(self.timeout, self.exchange(request)).await {
+        let wire = match timeout(self.timeout, self.server.exchange(request)).await {
             Ok(result) => result.map_err(|(name, error)| {
                 self.stats.errors.inc(&name);
                 fail(error)

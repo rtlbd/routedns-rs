@@ -26,22 +26,24 @@ use rdns_groups::{
     TruncateRetry, TtlModifier, TtlSelect,
 };
 use rdns_upstream::{
-    HttpMethod, HttpsClient, HttpsOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient,
-    UdpOptions,
+    HttpMethod, HttpsClient, HttpsOptions, OdohClient, OdohForwarder, OdohOptions, QuicClient,
+    QuicOptions, StreamClient, Tls, UdpClient, UdpOptions,
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
+use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
 use crate::bans::Bans;
 use crate::config::{
-    self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next,
+    self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::device_lock::DeviceLock;
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::odoh::{self, Odoh};
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
@@ -278,6 +280,54 @@ fn add_listener(
             };
             (address.with_default(443), resolver, allowed_net, transport)
         }
+        config::Listener::Odoh {
+            address,
+            resolver,
+            allowed_net,
+            server_crt,
+            server_key,
+            mutual_tls,
+            ca,
+            odoh_mode,
+            key_seed,
+            allow_doh,
+            odoh_targets,
+        } => {
+            let has_target = odoh_mode != OdohMode::Proxy;
+            ensure!(
+                has_target || (key_seed.is_none() && !allow_doh),
+                "key-seed and allow-doh have no effect without a target"
+            );
+            let target = if has_target {
+                let seed = key_seed.map(odoh_seed).transpose().context("key-seed")?;
+                let seed = seed.unwrap_or_else(|| rand::random::<[u8; 32]>().into());
+                Some(odoh::Target::new(&seed, allow_doh)?)
+            } else {
+                None
+            };
+            let proxy = if odoh_mode == OdohMode::Target {
+                ensure!(
+                    odoh_targets.is_none(),
+                    "odoh-targets has no effect without a proxy"
+                );
+                None
+            } else {
+                ensure!(
+                    odoh_targets.as_ref().is_none_or(|t| !t.is_empty()),
+                    "odoh-targets is empty"
+                );
+                let tls = builder.tls(None, None)?;
+                let targets = odoh_targets.unwrap_or_default();
+                Some(OdohForwarder::new(targets, &tls).context("odoh-targets")?)
+            };
+            let odoh = Odoh { target, proxy };
+            let transport = Transport::Tcp {
+                proxy_protocol: false,
+                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                http: Some(Http::oblivious(&id, odoh, &metrics)),
+            };
+            (address.with_default(443), resolver, allowed_net, transport)
+        }
         config::Listener::Admin {
             address,
             allowed_net,
@@ -326,6 +376,23 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+/// Reads a seed that is written in hexadecimal.
+fn odoh_seed(text: String) -> anyhow::Result<Vec<u8>> {
+    let text = from_environment(text, |name| std::env::var(name).ok())?;
+    let seed = from_hex(&text)?;
+    // As many as `openssl rand -hex 16`, which RouteDNS recommends.
+    ensure!(seed.len() >= 16, "has less than 16 bytes");
+    Ok(seed)
+}
+
+fn from_hex(text: &str) -> anyhow::Result<Vec<u8>> {
+    let digits: Option<Vec<_>> = text.chars().map(|c| c.to_digit(16)).collect();
+    let digits = digits.filter(|digits| digits.len().is_multiple_of(2));
+    let digits = digits.context("isn't valid hexadecimal")?;
+    let bytes = digits.chunks(2).map(|pair| (pair[0] << 4 | pair[1]) as u8);
+    Ok(bytes.collect())
 }
 
 fn connection_limits(limits: config::ConnectionLimits) -> anyhow::Result<ConnectionLimits> {
@@ -435,7 +502,7 @@ impl Builder {
     }
 
     fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
-        use UpstreamProtocol::{Doh, Doq, Dot, Tcp, Udp};
+        use UpstreamProtocol::{Doh, Doq, Dot, Odoh, Tcp, Udp};
         let protocol = upstream.protocol;
         // Options that would be ignored are most likely mistakes.
         for (option, is_set, protocols) in [
@@ -444,20 +511,22 @@ impl Builder {
                 upstream.server_name.is_some(),
                 &[Dot, Doq][..],
             ),
-            ("ca", upstream.ca.is_some(), &[Dot, Doh, Doq]),
+            ("ca", upstream.ca.is_some(), &[Dot, Doh, Odoh, Doq]),
             (
                 "client-crt",
                 upstream.client_crt.is_some(),
-                &[Dot, Doh, Doq],
+                &[Dot, Doh, Odoh, Doq],
             ),
             (
                 "client-key",
                 upstream.client_key.is_some(),
-                &[Dot, Doh, Doq],
+                &[Dot, Doh, Odoh, Doq],
             ),
             ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
-            ("transport", upstream.transport.is_some(), &[Doh]),
-            ("doh", upstream.doh.is_some(), &[Doh]),
+            ("transport", upstream.transport.is_some(), &[Doh, Odoh]),
+            ("doh", upstream.doh.is_some(), &[Doh, Odoh]),
+            ("target", upstream.target.is_some(), &[Odoh]),
+            ("target-config", upstream.target_config.is_some(), &[Odoh]),
             ("edns0-udp-size", upstream.edns0_udp_size.is_some(), &[Udp]),
         ] {
             ensure!(
@@ -465,6 +534,10 @@ impl Builder {
                 "{option} has no effect with this protocol"
             );
         }
+        ensure!(
+            protocol == Odoh || !upstream.address.is_empty(),
+            "address is missing"
+        );
         let timeout = match upstream.query_timeout {
             Some(0) => bail!("query-timeout must not be 0"),
             Some(seconds) => Duration::from_secs(seconds),
@@ -481,10 +554,10 @@ impl Builder {
             Some(self.tls(upstream.ca.as_deref(), client)?)
         };
         let bootstrap = upstream.bootstrap_address;
-        if protocol == Doh {
+        if matches!(protocol, Doh | Odoh) {
             let doh = upstream.doh.unwrap_or_default();
             ensure!(doh.idle_timeout != Some(0), "idle-timeout must not be 0");
-            let options = HttpsOptions {
+            let mut options = HttpsOptions {
                 url: upstream.address,
                 bootstrap,
                 method: match doh.method {
@@ -496,7 +569,31 @@ impl Builder {
                 tls: tls.expect("set above"),
                 quic: upstream.transport == Some(HttpTransport::Quic),
             };
-            return Ok(Arc::new(HttpsClient::new(id, options, &self.metrics)?));
+            if protocol == Doh {
+                return Ok(Arc::new(HttpsClient::new(id, options, &self.metrics)?));
+            }
+            ensure!(
+                options.method == HttpMethod::Post,
+                "ODoH only works with POST"
+            );
+            let target = upstream.target.context("target is missing")?;
+            let config = upstream.target_config.as_deref().map(from_hex);
+            let proxied = !options.url.is_empty();
+            if !proxied {
+                warn!(
+                    resolver = id,
+                    "without a proxy as address, the target sees who asks"
+                );
+                options.url.clone_from(&target);
+            }
+            let options = OdohOptions {
+                target,
+                target_config: config.transpose().context("target-config")?,
+                target_tls: self.tls(upstream.ca.as_deref(), None)?,
+                proxied,
+                http: options,
+            };
+            return Ok(Arc::new(OdohClient::new(id, options, &self.metrics)?));
         }
 
         let default_port = if tls.is_some() { 853 } else { 53 };
@@ -1621,6 +1718,23 @@ mod tests {
                 "mutual-tls",
             ),
             (format!("protocol = 'doq'\nca = 'ca'\n{TLS}"), "mutual-tls"),
+            (
+                format!("protocol = 'odoh'\nkey-seed = 'xy'\n{TLS}"),
+                "hexadecimal",
+            ),
+            (format!("protocol = 'odoh'\nkey-seed = '00'\n{TLS}"), "16"),
+            (
+                format!("protocol = 'odoh'\nodoh-mode = 'proxy'\nallow-doh = true\n{TLS}"),
+                "without a target",
+            ),
+            (
+                format!("protocol = 'odoh'\nodoh-targets = ['a.b']\n{TLS}"),
+                "without a proxy",
+            ),
+            (
+                format!("protocol = 'odoh'\nodoh-mode = 'dual'\nodoh-targets = []\n{TLS}"),
+                "odoh-targets",
+            ),
         ] {
             let error = error(&format!(
                 "[listeners.a]\naddress = '127.0.0.1:0'\nresolver = 'b'\n{listener}\n\
@@ -1635,6 +1749,12 @@ mod tests {
             ("protocol = 'dot'\nclient-crt = 'c'", "client-key"),
             ("protocol = 'doh'\nenable-0rtt = true", "enable-0rtt"),
             ("protocol = 'doh'", "invalid URL"),
+            ("protocol = 'doh'\ntarget = 'a'", "target"),
+            ("protocol = 'odoh'", "target is missing"),
+            (
+                "protocol = 'odoh'\ntarget = 'a'\ndoh = { method = 'GET' }",
+                "POST",
+            ),
         ] {
             let error = error(&format!(
                 "{LISTENER}\n[resolvers.b]\naddress = 'dns.test'\n{resolver}"
