@@ -26,7 +26,7 @@
 - দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
 - `v0.2.2`-এর পরের রিলিজ। তার আগের image-এ এটা নেই।
 - DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
-- `*.dns.example.com`-এর wildcard সার্টিফিকেট, দুই সার্ভারেই। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে এটা শুধু admin API-র জন্য।
+- `*.dns.example.com`-এর wildcard সার্টিফিকেট, **শুধু DNS সার্ভারে**। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে সার্টিফিকেট লাগে না: ট্রাফিক সেখানে খোলা হয় না, গ্রাহক সাইটের আসল সার্টিফিকেটই পায়।
 - গ্রাহকের তালিকার API: `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY`
 - **বাংলাদেশি IP।** Proxy সার্ভার বাংলাদেশে হলে আর কিছু লাগে না, সেটা নিজেই সরাসরি BD সাইটে যায়। বিদেশে হলে বাংলাদেশি IP-র একটা SOCKS5 বা HTTP proxy লাগে।
 
@@ -91,7 +91,7 @@ sudo systemctl daemon-reload
 
 ## ৪. সার্টিফিকেট
 
-দুই সার্ভারেই `certs/`-এ `fullchain.pem` আর `privkey.pem` রাখুন। Container চলে 1000 নম্বর user হিসেবে:
+শুধু DNS সার্ভারে, `certs/`-এ `fullchain.pem` আর `privkey.pem` রাখুন। Container চলে 1000 নম্বর user হিসেবে:
 
 ```sh
 sudo chown 1000:1000 certs/*.pem
@@ -99,6 +99,12 @@ sudo chmod 600 certs/privkey.pem
 ```
 
 নবায়নের পর একই নামে নতুন ফাইল রাখলেই হয়, restart লাগে না।
+
+ফাইলটা পুরো কি না দেখুন। `1` এলে মাঝের সার্টিফিকেট নেই, আর Android-এর Private DNS যুক্ত হবে না:
+
+```sh
+grep -c 'BEGIN CERTIFICATE' certs/fullchain.pem      # 2 বা বেশি চাই
+```
 
 ## ৫. `.env`
 
@@ -158,11 +164,13 @@ curl -sSI --resolve BD_DOMAIN:443:PROXY_SERVER_PUBLIC_IP https://BD_DOMAIN/
 
 ```sh
 set -a; . ./.env; set +a
-api() { curl -sS --resolve "api.$ZONE:8443:127.0.0.1" -H "X-API-Key: $ADMIN_KEY" "$@"; }
-api "https://api.$ZONE:8443/api/v1/passes"
+api() { curl -sS -H "X-API-Key: $ADMIN_KEY" "$@"; }
+api http://127.0.0.1:8443/api/v1/passes
 ```
 
 `passes`-এ আপনার IP আর কোড থাকবে। `api` নিচের কমান্ডগুলোতেও লাগবে।
+
+Proxy সার্ভারের admin API-তে TLS নেই, কারণ `8443` পোর্ট শুধু এই মেশিনের ভেতরে খোলে। তাই চালু হওয়ার সময় লগে `others may see the key of the API` আসে, এটা ঠিক আছে। কিন্তু **পোর্টটা বাইরে খুলবেন না**। দূরের প্যানেল থেকে লাগলে আগে `config.toml`-এ `server-crt` আর `server-key` দিন।
 
 ## ৮. `log` থেকে `enforce`
 
@@ -175,8 +183,8 @@ api "https://api.$ZONE:8443/api/v1/passes"
 | `inactive`, `suspended` | ঠিকই আছে, মেয়াদ নেই |
 
 ```sh
-api -X PATCH -d '{"mode": "enforce"}' "https://api.$ZONE:8443/api/v1/passes"    # চালু
-api -X PATCH -d '{"mode": "log"}' "https://api.$ZONE:8443/api/v1/passes"        # ফেরত
+api -X PATCH -d '{"mode": "enforce"}' http://127.0.0.1:8443/api/v1/passes    # চালু
+api -X PATCH -d '{"mode": "log"}' http://127.0.0.1:8443/api/v1/passes        # ফেরত
 ```
 
 মুড restart-এর পরেও থাকে।
@@ -209,7 +217,7 @@ DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দ
 | `address already in use` | অন্য প্রোগ্রাম ওই পোর্টে আছে: `sudo ss -ltnup` |
 | `write it to .env` | লেখার শুরুতে যে নাম আছে, `.env`-এ সেটা নেই |
 | DNS ঠিক, কিন্তু BD সাইট খোলে না | Proxy সার্ভার থেকে `curl -sSI -m 10 https://BD_DOMAIN/`। না খুললে `.env`-এ বাংলাদেশি IP-র proxy দিন |
-| Container বারবার বন্ধ হচ্ছে | `docker compose logs`। বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
+| Container বারবার বন্ধ হচ্ছে | `docker compose logs`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |
 | সব গ্রাহক আটকে যাচ্ছে | মুড `log`-এ ফেরান, তারপর `refused`-এর কারণ দেখুন |

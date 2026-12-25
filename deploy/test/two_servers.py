@@ -153,7 +153,9 @@ class Server:
         self.docker_folder = folder / f"docker-{name}"
         self.docker_folder.mkdir()
         shutil.copytree(EXAMPLE / name, self.home)
-        for file, copy in (("server.pem", "fullchain.pem"), ("server.key", "privkey.pem")):
+        # The proxy server has no use for a certificate.
+        certificate = (("server.pem", "fullchain.pem"), ("server.key", "privkey.pem"))
+        for file, copy in certificate if name == "dns" else ():
             shutil.copy(folder / file, self.home / "certs" / copy)
             os.chown(self.home / "certs" / copy, 1000, 1000)
         try:
@@ -208,9 +210,10 @@ class Server:
     def api(self, method, path, body=None):
         """The command of README.md."""
         data = ("-d", json.dumps(body)) if body else ()
+        url = "https://api.dns.test:8443" if self.name == "dns" else "http://127.0.0.1:8443"
         answer = self.here("curl", "-sS", "-X", method, "--noproxy", "*", "--cacert", self.home.parent / "ca.pem",
                            "--resolve", "api.dns.test:8443:127.0.0.1", "-H", f"X-API-Key: {KEYS['ADMIN_KEY']}", *data,
-                           f"https://api.dns.test:8443/api/v1/{path}")
+                           f"{url}/api/v1/{path}")
         return json.loads(answer)
 
     def stop(self):
