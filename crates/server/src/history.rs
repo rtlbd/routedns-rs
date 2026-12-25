@@ -218,10 +218,11 @@ enum Top {
     /// Those that blocked something.
     Lists,
     Upstreams,
+    Listeners,
 }
 
 /// In the order of [`Top`].
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "names",
     "blocked_names",
     "clients",
@@ -230,6 +231,7 @@ const TABLES: [&str; 8] = [
     "rcodes",
     "lists",
     "upstreams",
+    "listeners",
 ];
 
 #[derive(Clone, Default)]
@@ -264,6 +266,7 @@ impl Period {
         count(Top::Tenants, &entry.tenant, entry.elapsed);
         count(Top::Types, &entry.record_type, entry.elapsed);
         count(Top::Rcodes, entry.rcode, entry.elapsed);
+        count(Top::Listeners, &entry.listener, entry.elapsed);
         if status == Status::Blocked {
             count(Top::BlockedNames, &entry.name, entry.elapsed);
             if let Some(rule) = &notes.rule {
@@ -603,6 +606,7 @@ mod tests {
         assert_eq!(top["blocked_names"], row("b.example", 2, 10.0));
         assert_eq!(top["lists"], row("list", 2, 10.0));
         assert_eq!(top["upstreams"], row("up", 2, 20.0));
+        assert_eq!(top["listeners"], row("l", 4, 20.0));
 
         let statistics = history.statistics_at(at(3700), 24, 10);
         assert_eq!(statistics["step_seconds"], 600);

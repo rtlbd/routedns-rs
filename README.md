@@ -195,7 +195,7 @@ in the browser and talks to this API directly, so its address has to be in
 | `GET /api/v1/...` | Answer | Parameters |
 |---|---|---|
 | `status` | Version, start, listeners | |
-| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists and upstream servers | `hours` (1 to 24, default 24), `top` (up to 100, default 10) |
+| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 24, default 24), `top` (up to 100, default 10) |
 | `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
 | `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
 | `upstreams` | Queries, response codes and errors of each upstream server since the start | |
