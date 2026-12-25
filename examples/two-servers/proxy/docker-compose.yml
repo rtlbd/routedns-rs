@@ -14,12 +14,13 @@ services:
       # Queries of the DNS server. Never without an address: Docker opens ports in
       # spite of ufw.
       - "${DNS_LISTEN_IP:?write it to .env}:53:53/tcp"
-      # The admin API, only from this machine
+      # The admin API, only from this machine, as it isn't encrypted
       - "127.0.0.1:8443:8443/tcp"
     environment:
       ZONE: ${ZONE:?write it to .env}
       PUBLIC_IP: ${PUBLIC_IP:?write it to .env}
       DNS_SERVER_IP: ${DNS_SERVER_IP:?write it to .env}
+      LINK_SECRET: ${LINK_SECRET?write it to .env, it can be empty}
       # With only one of them, it is used for both. Without any, this server
       # connects to the sites itself.
       BD_SOCKS5: ${BD_SOCKS5:-${BD_HTTP:-direct}}
@@ -27,10 +28,10 @@ services:
       MAP_BASE_URL: ${MAP_BASE_URL:?write it to .env}
       API_KEY: ${API_KEY:?write it to .env}
       ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+      TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
     volumes:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
-      # fullchain.pem and privkey.pem, readable for the user with ID 1000
-      - ./certs:/certs:ro
       - data:/data
     # For the lists from the web, before this server can answer itself
     dns: [1.1.1.1, 8.8.8.8]

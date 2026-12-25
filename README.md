@@ -288,8 +288,15 @@ for the metrics.
 | `GET bans` | Banned addresses |
 | `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
 | `DELETE bans/<ip>` | Ends a ban |
+| `GET tenants/<code>/diagnose` | Why something [doesn't work](#why-it-doesnt-work) for a customer. `?ip=<ip>` says where the customer is now. |
 | `GET passes` | For [subscribers](#subscribers): the mode, the addresses that have a pass, and those that were turned away or would be |
 | `PATCH passes` | Changes the mode: `{"mode": "enforce"}`. It can also be `log` or `off`. |
+| `PUT passes/<ip>` | Lets an address through for a while, whoever is there. The body can be `{"note": "...", "seconds": 86400}`. Without `seconds`, it is an hour, and at most 30 days. |
+| `DELETE passes/<ip>` | Ends that before |
+| `GET links` | For [DNS on another server](#dns-on-another-server): the servers that this one asks, and whether they work, and those that ask this one |
+| `PATCH links/<resolver>` | Changes the encryption: `{"encrypted": false}` |
+| `GET alerts` | The [alerts](#alerts) that there are, up to 100 of the past, and whether they can be sent: `telegram` is `ok`, `failing`, `unused` or `off` |
+| `POST alerts/test` | Sends a test message now, with status 502 and the reason if that doesn't work, or 409 without Telegram |
 | `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
 | `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
 | `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
@@ -340,6 +347,70 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.
+
+### Why it doesn't work
+
+`GET tenants/<code>/diagnose` has a list of `problems`, each with an `id` and a
+`text`. If it is empty, this server would serve the customer. With DNS on another
+server, ask both, since each only knows its own part.
+
+| `id` | |
+|---|---|
+| `unknown` | There is no such tenant |
+| `suspended` | |
+| `expired`, `switched-off` | The subscription has ended, or `is_active` isn't 1 |
+| `no-date` | `is_active` is 1, but `expires_at` is empty or can't be read. That doesn't count as active. |
+| `banned` | The address is banned |
+| `devices`, `connections` | A device was turned away in the last hour, because of `[device-lock]` or `[connection-limits]` |
+| `not-seen` | No device has connected for DNS since the start |
+| `no-pass` | The SNI proxy doesn't know the address |
+
+`last_seen` and `last_refused` say when and from where, since the start.
+
+## Alerts
+
+The server can tell you about trouble before your customers do, with Telegram
+and in the [admin API](#admin-api):
+
+```toml
+[alerts]
+name = "Proxy"                 # which server it is, for the messages
+file = "/data/alerts.json"     # so that a restart doesn't repeat them
+
+[alerts.telegram]
+token = "${TELEGRAM_TOKEN}"
+chat = "${TELEGRAM_CHAT}"
+```
+
+For the token, write `/newbot` to [@BotFather](https://t.me/BotFather). Then write
+something to the new bot, and look for `"chat":{"id":...}` in
+`https://api.telegram.org/bot<token>/getUpdates`. Groups have a negative number.
+Try it with `POST alerts/test`. If both variables are there but empty, nothing is
+sent.
+
+| Alert | When |
+|---|---|
+| A certificate expires | Within 14 days, or already |
+| New files of a certificate can't be used | After a minute |
+| The list of tenants can't be updated | For 10 minutes |
+| A list can't be loaded: blocklists, allowlists, Bangladeshi names | For an hour |
+| [DNS on another server](#dns-on-another-server): the other one doesn't answer, or doesn't ask any more | After 2 minutes, or 5 |
+| A server of a route of the [SNI proxy](#sni-proxy) can't be reached, or refuses the login | 3 times in a row, and for 2 minutes |
+| Most sites can't be reached through a route | 5 sites or more, for 3 clients or more, within 10 minutes |
+| Most questions to a DNS server fail, or to a group such as `fail-back` | 5 names or more, for 3 clients or more, within 10 minutes |
+
+- There is one message when it starts, one when it is over, and one each day in
+  between. It is over after 5 minutes without the problem. That takes longer
+  each time if it comes back within 2 hours, up to an hour.
+- Only the last attempt of each name counts, so an app that repeats the same
+  question doesn't cause an alert. With few clients, some trouble stays unseen.
+- Clients without a subscription don't count for the sites of a route.
+- A DNS server that you have removed is forgotten after a week.
+- Without any traffic, an alert about it goes on, since nobody knows.
+- If Telegram can't be reached, messages are sent later, with a pause of up to 10
+  minutes between attempts.
+- Messages don't say who uses the server or which sites. They do have the
+  addresses of your own servers and the names of your lists.
 
 ## Panel
 
@@ -553,16 +624,21 @@ a folder for each, with a compose file, and only `.env` to fill in.
 ```toml
 # On the DNS server
 [resolvers.proxy-server]
-address = "10.77.0.2:53"
+address = "198.51.100.1:53"
 protocol = "tcp"
 proxy-protocol = true
+shared-secret = "${LINK_SECRET}"
+
+[links]
+file = "/data/links.json"
 
 # On the server with the SNI proxy
 [listeners.dns]
 protocol = "tcp"
 resolver = "bd"
 proxy-protocol = true
-trusted-proxy = ["10.77.0.1"]
+trusted-proxy = ["198.51.100.5"]
+shared-secret = "${LINK_SECRET}"
 ```
 
 - `proxy-protocol` in a resolver, for `tcp` and `dot`, sends the address and the
@@ -574,8 +650,18 @@ trusted-proxy = ["10.77.0.1"]
   tenant get a pass. `allowed-net` is about the addresses of the clients.
 - The answer doesn't depend on the tenant, since the DNS server has already
   decided. The SNI proxy checks the subscription, so it needs the same `[tenants]`.
-- This header isn't encrypted, not even with `dot`. Use a network of your own, or
-  WireGuard.
+- `shared-secret` encrypts these connections, with the address and the tenant of the
+  client. Both servers need the same one, with at least 32 characters, such as from
+  `openssl rand -hex 32`. It is TLS 1.3, and the keys of both sides are made from the
+  secret, so there are no certificates. If the variable is empty, there is no
+  encryption.
+- The server with the SNI proxy takes both, encrypted or not, on the same port. The
+  DNS server decides, with `PATCH links/proxy-server` in the [admin API](#admin-api)
+  while it runs. That is kept in `file`, and refused if the other server doesn't
+  answer that way.
+- Without `shared-secret`, others on the way can read the header, also with `dot`.
+- `[links]` checks every `interval` seconds, or 60, and at most 120, whether the
+  other server answers.
 - Several DNS servers can use one proxy server. With several proxy servers, the
   one that answers is the one that gets the pass and the traffic.
 

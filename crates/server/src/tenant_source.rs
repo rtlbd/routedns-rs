@@ -58,6 +58,18 @@ pub struct Source {
 struct Known {
     is_active: bool,
     until: Option<Timestamp>,
+    /// Whether the database says that it is active, but not until when. It isn't
+    /// active here then.
+    lacks_date: bool,
+}
+
+/// What the database says about a subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subscription {
+    Until(Timestamp),
+    /// It has no date that can be read.
+    NoDate,
+    SwitchedOff,
 }
 
 #[derive(Deserialize)]
@@ -100,12 +112,32 @@ impl Source {
         })
     }
 
+    /// `None` if it isn't known, such as after a restart without the API.
+    pub(crate) fn subscription(&self, code: &str) -> Option<Subscription> {
+        // Before that, there is only the copy, which doesn't say why someone
+        // isn't active.
+        let is_copy = self.updated.get() == 0;
+        let tenants = self.tenants.lock().unwrap();
+        let known = tenants.as_ref()?.get(code)?;
+        match known.until {
+            Some(until) => Some(Subscription::Until(until)),
+            None if is_copy => None,
+            None if known.lacks_date => Some(Subscription::NoDate),
+            None => (!known.is_active).then_some(Subscription::SwitchedOff),
+        }
+    }
+
     /// How long to wait before the next update.
     pub(crate) fn pause(&self) -> Duration {
         match *self.tenants.lock().unwrap() {
             Some(_) => self.interval,
             None => self.interval.min(RETRY),
         }
+    }
+
+    /// Whether the last update failed.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.has_failed.load(Ordering::Relaxed)
     }
 
     /// Gets the list. If that fails, the previous one stays.
@@ -182,6 +214,7 @@ impl Source {
             let known = Known {
                 is_active: value == "1",
                 until: None,
+                lacks_date: false,
             };
             tenants.insert(code, known);
         }
@@ -252,11 +285,13 @@ fn read(entries: Vec<Entry>, zone: &TimeZone) -> (BTreeMap<String, Known>, Vec<S
         let mut known = Known {
             is_active: entry.is_active == Some(1),
             until: None,
+            lacks_date: false,
         };
         if known.is_active {
             let time = entry.expires_at.unwrap_or_default();
             known.until = expiry(&time, zone);
             known.is_active = known.until.is_some();
+            known.lacks_date = !known.is_active;
             if !known.is_active {
                 problems.push(format!("{code} is not active: expires_at is {time:?}"));
             }

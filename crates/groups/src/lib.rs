@@ -32,7 +32,7 @@ pub use blocklist::{
 pub use fail_back::FailBack;
 pub use failure::Failures;
 pub use fastest_tcp::FastestTcp;
-pub use lists::{List, Lists, Location, NameLists, NetworkLists, Source};
+pub use lists::{List, ListFailure, Lists, Location, NameLists, NetworkLists, Source};
 pub use log::LogWriter;
 pub use modify::{
     EcsModifier, EcsOperation, EdnsModifier, Replace, ResponseCollapse, ResponseMinimize,

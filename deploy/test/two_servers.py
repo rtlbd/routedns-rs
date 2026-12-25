@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests examples/two-servers as it is, only with other values in .env.
 
-Both servers have a network and a Docker of their own on this machine, with
-WireGuard between them. Needs root, Python 3.12 and wireguard-tools.
+Both servers have a network and a Docker of their own on this machine, and at the
+end WireGuard between them. Needs root, Python 3.12 and wireguard-tools.
 
 Usage: deploy/test/two_servers.py IMAGE
 """
@@ -29,6 +29,7 @@ SERVERS = {"dns": "198.51.100.5", "proxy": "198.51.100.1"}
 WORLD = "198.51.100.30"
 PAID, EXPIRED, STRANGER, LATER = (f"198.51.100.{number}" for number in range(21, 25))
 KEYS = {"API_KEY": "customers", "ADMIN_KEY": "k$" * 16}
+SECRET = "s$" * 16
 SITE = "app.bank.bd"
 # The DNS server of the example, which is every site as well when it is asked directly
 INTERNET = "1.1.1.1"
@@ -153,7 +154,9 @@ class Server:
         self.docker_folder = folder / f"docker-{name}"
         self.docker_folder.mkdir()
         shutil.copytree(EXAMPLE / name, self.home)
-        for file, copy in (("server.pem", "fullchain.pem"), ("server.key", "privkey.pem")):
+        # The proxy server has no use for a certificate.
+        certificate = (("server.pem", "fullchain.pem"), ("server.key", "privkey.pem"))
+        for file, copy in certificate if name == "dns" else ():
             shutil.copy(folder / file, self.home / "certs" / copy)
             os.chown(self.home / "certs" / copy, 1000, 1000)
         try:
@@ -208,9 +211,10 @@ class Server:
     def api(self, method, path, body=None):
         """The command of README.md."""
         data = ("-d", json.dumps(body)) if body else ()
+        url = "https://api.dns.test:8443" if self.name == "dns" else "http://127.0.0.1:8443"
         answer = self.here("curl", "-sS", "-X", method, "--noproxy", "*", "--cacert", self.home.parent / "ca.pem",
                            "--resolve", "api.dns.test:8443:127.0.0.1", "-H", f"X-API-Key: {KEYS['ADMIN_KEY']}", *data,
-                           f"https://api.dns.test:8443/api/v1/{path}")
+                           f"{url}/api/v1/{path}")
         return json.loads(answer)
 
     def stop(self):
@@ -261,6 +265,33 @@ def port_53():
         return "closed"
 
 
+class Wire:
+    """Someone between the servers, who reads what the DNS server and port 53 of the
+    proxy server say to each other."""
+
+    def __init__(self):
+        self.seen = b""
+        # Everything that goes through the port of the proxy server
+        self.socket = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+        self.socket.bind(("to-proxy", 0))
+        in_background(self.read)
+
+    def read(self):
+        while True:
+            packet = self.socket.recv(65535)[14:]
+            size = (packet[0] & 15) * 4
+            if packet[0] >> 4 == 4 and packet[9] == 6 and 53 in struct.unpack("!2H", packet[size : size + 4]):
+                self.seen += packet[size:]
+
+    def shows(self, action, text):
+        """The result of the action, and whether this could be read meanwhile."""
+        self.seen = b""
+        result = action()
+        time.sleep(0.2)
+        assert self.seen, "nothing was sent"
+        return result, text in self.seen
+
+
 def make_networks():
     ip = lambda *args: run("ip", *args)
     ip("netns", "add", "two-world")
@@ -299,9 +330,10 @@ def wireguard(folder, servers, action):
 
 
 def test(folder, dns, proxy):
-    wireguard(folder, (servers := {"dns": dns, "proxy": proxy}), "up")
-    proxy.set(ZONE="dns.test", PUBLIC_IP=SERVERS["proxy"], BD_SOCKS5=f"socks5://{WORLD}:1080")
-    dns.set(ZONE="dns.test", BIND_BASE_URL=f"http://{WORLD}:8000/bind")
+    servers, wire = {"dns": dns, "proxy": proxy}, Wire()
+    proxy.set(ZONE="dns.test", PUBLIC_IP=SERVERS["proxy"], BD_SOCKS5=f"socks5://{WORLD}:1080",
+              DNS_SERVER_IP=SERVERS["dns"], DNS_LISTEN_IP=SERVERS["proxy"], LINK_SECRET=SECRET)
+    dns.set(ZONE="dns.test", BIND_BASE_URL=f"http://{WORLD}:8000/bind", PROXY_SERVER_IP=SERVERS["proxy"], LINK_SECRET=SECRET)
     for server in servers.values():
         result = subprocess.run(["docker", "compose", "--project-directory", server.home, "config"], capture_output=True, text=True)
         expect(f"{server.name}: says what is missing in .env", "write it to .env" in result.stderr, True)
@@ -310,7 +342,8 @@ def test(folder, dns, proxy):
         server.start()
         print(f"ok  {server.name}: is healthy", flush=True)
 
-    expect("a customer gets the address of the proxy server", dot(folder, PAID, "482913"), (NOERROR, SERVERS["proxy"]))
+    answer = (NOERROR, SERVERS["proxy"])
+    expect("a customer gets the address of the proxy server", wire.shows(lambda: dot(folder, PAID, "482913"), b"482913"), (answer, False))
     expect("not without a subscription", dot(folder, EXPIRED, "900001"), (NXDOMAIN, None))
     passes = [[p["ip"], p["tenant"], p["verdict"]] for p in proxy.api("GET", "passes")["passes"]]
     expect("the pass has the address of the customer", passes, [[PAID, "482913", "ok"]])
@@ -322,7 +355,24 @@ def test(folder, dns, proxy):
     for port in (443, 20002):
         expected = [f"{SITE}:{port}", "closed", "closed"]
         expect(f"lets only the customer through on port {port}", [visit(folder, c, port=port) for c in everyone], expected)
-    expect("port 53 can't be reached from outside", port_53(), "refused")
+    expect("port 53 doesn't answer others", port_53(), "closed")
+
+    path = "links/proxy-server"
+    expect("the encryption can be switched off", dns.api("PATCH", path, {"encrypted": False})["encrypted"], False)
+    expect("then others can read who asks", wire.shows(lambda: dot(folder, PAID, "482913"), b"482913"), (answer, True))
+    dns.compose("restart")
+    dns.start()
+    expect("a restart keeps that", wire.shows(lambda: dot(folder, PAID, "482913"), b"482913"), (answer, True))
+    expect("and on again", dns.api("PATCH", path, {"encrypted": True})["encrypted"], True)
+    expect("so that nobody can read it", wire.shows(lambda: dot(folder, PAID, "482913"), b"482913"), (answer, False))
+
+    expect("someone without a subscription gets a pass", proxy.api("PUT", f"passes/{STRANGER}", {"note": "monitor"})["ip"], STRANGER)
+    expect("as long as it lasts", [visit(folder, STRANGER), proxy.api("DELETE", f"passes/{STRANGER}")["removed"], visit(folder, STRANGER)],
+           [f"{SITE}:443", 1, "closed"])
+    problems = lambda server, code: [problem["id"] for problem in server.api("GET", f"tenants/{code}/diagnose")["problems"]]
+    expect("nothing is wrong with the servers", [server.api("GET", "alerts")["alerts"] for server in (dns, proxy)], [[], []])
+    expect("both know what is wrong", [problems(server, code) for server in (dns, proxy) for code in ("482913", "900001", "1")],
+           [[], ["switched-off"], ["unknown"]] * 2)
 
     expect("other sites aren't forwarded", visit(folder, PAID, "shop.example"), "closed")
     for server in (proxy, dns):
@@ -339,14 +389,14 @@ def test(folder, dns, proxy):
         proxy.api("POST", f"tenants/482913/{action}")
         expect(action, visit(folder, LATER), expected)
 
-    wireguard(folder, servers, "down")
-    proxy.set(DNS_SERVER_IP=SERVERS["dns"], DNS_LISTEN_IP=SERVERS["proxy"])
-    dns.set(PROXY_SERVER_IP=SERVERS["proxy"])
+    wireguard(folder, servers, "up")
+    proxy.set(DNS_SERVER_IP="10.77.0.1", DNS_LISTEN_IP="10.77.0.2", LINK_SECRET="")
+    dns.set(PROXY_SERVER_IP="10.77.0.2", LINK_SECRET="")
     for server in (proxy, dns):
         server.start()
-    expect("without WireGuard", dot(folder, PAID, "482913"), (NOERROR, SERVERS["proxy"]))
+    expect("with WireGuard instead", dot(folder, PAID, "482913"), answer)
     expect("only customers", [visit(folder, client) for client in everyone], [f"{SITE}:443", "closed", "closed"])
-    expect("port 53 doesn't answer others", port_53(), "closed")
+    expect("port 53 can't be reached from outside", port_53(), "refused")
 
     proxy.set(BD_SOCKS5="")
     proxy.start()

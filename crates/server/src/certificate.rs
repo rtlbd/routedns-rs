@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use rdns_core::Service;
 use rdns_core::metrics::{CounterMap, Metrics};
+use rdns_upstream::private_key;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -22,14 +23,16 @@ use crate::reload::{self, Reload};
 /// with everything that containers get their files from.
 const REFRESH: Duration = Duration::from_secs(5);
 /// Most are renewed long before.
-const WARNING_DAYS: i64 = 14;
+pub(crate) const WARNING_DAYS: i64 = 14;
 
 /// A certificate with its key, for all listeners that use these files.
 #[derive(Debug)]
 pub struct Certificate {
-    chain: PathBuf,
+    pub(crate) chain: PathBuf,
     key: PathBuf,
     current: RwLock<Option<Arc<Loaded>>>,
+    /// What couldn't be done with the files the last time.
+    failure: RwLock<Option<String>>,
     /// The days that were left at the last warning.
     warned: AtomicI64,
     days: CounterMap,
@@ -49,6 +52,7 @@ impl Certificate {
             chain,
             key,
             current: RwLock::default(),
+            failure: RwLock::default(),
             warned: AtomicI64::new(i64::MAX),
             days: metrics.map("certificate.days"),
         }
@@ -68,11 +72,29 @@ impl Certificate {
         self.current.read().unwrap().clone()
     }
 
+    /// When the current one expires.
+    pub(crate) fn end(&self) -> Option<Timestamp> {
+        self.current().map(|loaded| loaded.end)
+    }
+
+    /// What can't be done with the files at the moment. The reason is missing,
+    /// since it could have a part of the key in it.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.read().unwrap().clone()
+    }
+
     /// Reads the files, and uses them for new connections if they have changed.
     pub fn read(&self) -> anyhow::Result<()> {
+        let result = self.try_read();
+        // Only what was added as the context.
+        let failure = result.as_ref().err().map(ToString::to_string);
+        *self.failure.write().unwrap() = failure;
+        result
+    }
+
+    fn try_read(&self) -> anyhow::Result<()> {
         let chain = certificates(&self.chain)?;
-        let key = PrivateKeyDer::from_pem_file(&self.key)
-            .with_context(|| format!("reading {}", self.key.display()))?;
+        let key = private_key(&self.key)?;
         let old = self.current();
         let is_same = |old: &Arc<Loaded>| old.chain == chain && old.key == key;
         let loaded = match old.clone().filter(is_same) {
@@ -218,6 +240,13 @@ mod tests {
         is_kept("other key");
         std::fs::write(path("key.pem"), &new_key[..new_key.len() / 2]).unwrap();
         is_kept("half a key");
+        // Line breaks can get lost when it is copied.
+        std::fs::write(path("key.pem"), "-----BEGIN PRIVATE KEY-----MIIE").unwrap();
+        let error = format!("{:#}", certificate.read().unwrap_err());
+        assert!(
+            error.ends_with("key.pem: it isn't a valid PEM file"),
+            "{error}"
+        );
         std::fs::write(path("key.pem"), &new_key).unwrap();
         let chain = std::fs::read(path("chain.pem")).unwrap();
         std::fs::write(path("chain.pem"), "").unwrap();

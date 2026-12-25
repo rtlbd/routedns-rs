@@ -429,13 +429,19 @@ impl NamePattern {
 }
 
 pub(crate) async fn dial(address: SocketAddr, timeouts: &Timeouts) -> Result<TcpStream, Failure> {
-    let stream = timeout(timeouts.connect, TcpStream::connect(address)).await??;
+    let stream = timeout(timeouts.connect, TcpStream::connect(address)).await;
+    let late = |_| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+    let stream = stream.unwrap_or_else(late);
+    let stream = stream.map_err(Failure::Unreachable)?;
     stream.set_nodelay(true)?;
     Ok(stream)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
+    /// There is no connection to the server.
+    #[error("{0}")]
+    Unreachable(io::Error),
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("timed out")]

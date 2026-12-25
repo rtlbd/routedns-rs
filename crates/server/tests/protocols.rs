@@ -1001,7 +1001,7 @@ async fn the_admin_api_closes_connections() {
         let edit = |listener: &mut Listener| {
             let (file, sessions) = (files.path("bans.json"), listener.sessions.clone());
             let bans = Arc::new(Bans::new(file, Duration::MAX, sessions.clone()));
-            let lock = Arc::new(DeviceLock::new(3, Duration::from_secs(600)));
+            let lock = Arc::new(DeviceLock::new(2, Duration::from_secs(600)));
             listener.bans = Some(bans.clone());
             listener.device_lock = Some(lock.clone());
             control = Some(Control {
@@ -1019,6 +1019,10 @@ async fn the_admin_api_closes_connections() {
                     let passes = Passes::new(access.tenants.clone(), mode, hour, None);
                     access.passes.insert(Arc::new(passes)).clone()
                 }),
+                links: None,
+                incoming: Arc::default(),
+                serves_tenants: true,
+                alerts: None,
                 sessions,
                 metrics: Arc::default(),
                 started: jiff::Timestamp::now(),
@@ -1060,6 +1064,14 @@ async fn the_admin_api_closes_connections() {
             assert!(open.0 >= 1 && open.1 >= 1, "{protocol:?} {open:?}");
             (acme, old)
         };
+        // What is wrong, and where the customer was seen and turned away last.
+        let diagnose = async |code: &str| {
+            let answer = call("GET", &format!("tenants/{code}/diagnose")).await;
+            let problems = answer["problems"].as_array().unwrap().iter();
+            let problems: Vec<_> = problems.map(|p| p["id"].as_str().unwrap()).collect();
+            let (seen, refused) = (&answer["last_seen"], &answer["last_refused"]);
+            json!([problems, seen["ip"], refused["reason"]])
+        };
         // Without another query.
         let is_closed = async |code| {
             let closed = async {
@@ -1072,7 +1084,12 @@ async fn the_admin_api_closes_connections() {
 
         assert_eq!(call("GET", "passes").await["passes"], json!([]));
         assert!(ask(&*client("nobody.dns.test"), "a.").await.is_err());
+        assert_eq!(diagnose("nobody").await, json!([["unknown"], null, null]));
+        assert_eq!(diagnose("acme").await[0], json!(["not-seen", "no-pass"]));
         let (acme, _old) = connect().await;
+        assert_eq!(diagnose("ACME").await, json!([[], "127.0.0.1", null]));
+        let old = diagnose("old").await;
+        assert_eq!(old, json!([["expired"], "127.0.0.1", null]));
         // They have one before the first answer.
         let list = call("GET", "passes").await["passes"].clone();
         let list = list.as_array().unwrap().iter();
@@ -1088,6 +1105,8 @@ async fn the_admin_api_closes_connections() {
         assert!(is_closed("acme").await, "{protocol:?}");
         assert!(connections("old").await >= 1, "{protocol:?}");
         assert!(ask(&*acme, "a.").await.is_err(), "{protocol:?}");
+        let suspended = json!([["suspended"], "127.0.0.1", "tenant-suspended"]);
+        assert_eq!(diagnose("acme").await, suspended, "{protocol:?}");
         call("POST", "tenants/acme/unsuspend").await;
 
         let (_acme, _old) = connect().await;
@@ -1102,8 +1121,17 @@ async fn the_admin_api_closes_connections() {
         assert!(is_closed("acme").await, "{protocol:?}");
         assert!(is_closed("old").await, "{protocol:?}");
         assert!(ask(&*acme, "a.").await.is_err(), "{protocol:?}");
+        assert_eq!(diagnose("acme").await[0], json!(["banned"]));
         call("DELETE", "bans/127.0.0.1").await;
         connect().await;
+
+        call("DELETE", "tenants/acme/devices").await;
+        for device in 0..3 {
+            let client = protocol.client_for("acme.dns.test", server.address, files.device(device));
+            assert_eq!(ask(&*client, "a.").await.is_err(), device == 2);
+        }
+        let devices = json!([["devices"], "127.0.0.1", "device-lock"]);
+        assert_eq!(diagnose("acme").await, devices, "{protocol:?}");
     }
 }
 

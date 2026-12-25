@@ -12,6 +12,7 @@ use ipnet::IpNet;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{ClientInfo, Resolver, pad, rcode_name, reply, strip_padding};
 use rdns_dtls::MAX_MESSAGE;
+use rdns_upstream::Link;
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
@@ -25,6 +26,7 @@ use crate::device_lock::{DeviceLock, Held};
 use crate::dtls::DtlsServer;
 use crate::history::History;
 use crate::http::Http;
+use crate::links::Contacts;
 use crate::passes::{self, Passes};
 use crate::quic::QuicServer;
 use crate::sessions::{Sessions, Tracked};
@@ -69,6 +71,9 @@ pub struct Front {
     pub networks: Vec<IpNet>,
     /// Lets clients through the SNI proxy if their server names a tenant.
     pub passes: Option<Arc<Passes>>,
+    /// They can encrypt their connections with it.
+    pub link: Option<Link>,
+    pub incoming: Arc<Contacts>,
 }
 
 pub enum Transport {
@@ -247,8 +252,11 @@ impl Listener {
         };
         let name = client.server_name.as_deref();
         client.tenant = name.and_then(|name| access.tenants.by_name(name));
-        self.resolver_for(client)?;
-        Ok(())
+        let result = self.resolver_for(client).map(|_| ());
+        if let (Err(_), Some(tenant)) = (result, &client.tenant) {
+            (access.tenants).note(tenant, client.source_ip, &self.id, result);
+        }
+        result
     }
 
     /// Lists the connection of a client as long as the result exists. `close`
@@ -256,6 +264,9 @@ impl Listener {
     pub(crate) fn track(&self, client: &ClientInfo, close: &CancellationToken) -> Tracked {
         // Those of others aren't in our list.
         let tenant = client.tenant.clone().filter(|_| self.tenants.is_some());
+        if let (Some(access), Some(tenant)) = (&self.tenants, &tenant) {
+            (access.tenants).note(tenant, client.source_ip, &self.id, Ok(()));
+        }
         self.sessions
             .track(client.source_ip, tenant, self.id.clone(), close.clone())
     }
@@ -306,7 +317,10 @@ impl Listener {
             }
             Ok(Counted(permit, device, pass()))
         };
-        counted().inspect_err(|reason| self.metrics.errors.inc(reason))
+        counted().inspect_err(|reason| {
+            self.metrics.errors.inc(reason);
+            (access.tenants).note(tenant, client.source_ip, &self.id, Err(reason));
+        })
     }
 
     /// Who answers this client. Its tenant may have changed since it connected.

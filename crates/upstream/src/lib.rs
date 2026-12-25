@@ -5,6 +5,7 @@
 //! needed and closed after a while without responses.
 
 mod https;
+mod link;
 mod odoh;
 mod quic;
 mod udp;
@@ -13,13 +14,15 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, BytesMut};
-use hickory_proto::op::{Edns, Message, MessageType};
+use hickory_proto::op::{Edns, Message, MessageType, Query};
+use hickory_proto::rr::{Name, RecordType};
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{
     Answer, ClientInfo, ResolveError, Resolver, TenantId, UpstreamAnswer, pad, rcode_name,
@@ -29,7 +32,7 @@ pub use rdns_dtls::MAX_MESSAGE;
 use rdns_dtls::{Session, Settings};
 use rdns_proxy_protocol::{TENANT_TLV, Tlv, encode_v2};
 use rustls::RootCertStore;
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,6 +42,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 pub use https::{HttpMethod, HttpsClient, HttpsOptions};
+pub use link::{Link, MIN_SECRET};
 pub use odoh::{
     CONFIG_PATH as ODOH_CONFIG_PATH, ForwardError, MEDIA_TYPE as ODOH_MEDIA_TYPE, OdohClient,
     OdohForwarder, OdohOptions, is_public,
@@ -64,6 +68,10 @@ pub struct Options {
 pub enum Transport {
     Tcp,
     Tls(Tls),
+    /// To another server of ours, as in [`Link`]. Unlike with TLS, the PROXY
+    /// header is encrypted as well. [`StreamClient::encrypt`] switches between
+    /// this and plain TCP.
+    Link(Link),
     Dtls {
         settings: Settings,
         /// The longest response to ask for, up to [`MAX_MESSAGE`]. A longer
@@ -134,8 +142,18 @@ fn identity((certificate, key): (&Path, &Path)) -> anyhow::Result<Identity> {
     let certificates = CertificateDer::pem_file_iter(certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .with_context(|| read(certificate))?;
-    let key = PrivateKeyDer::from_pem_file(key).with_context(|| read(key))?;
+    let key = private_key(key)?;
     Ok((certificates, key))
+}
+
+/// Reads a private key. The errors don't have any part of the file in them.
+pub fn private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let key = PrivateKeyDer::from_pem_file(path).map_err(|error| match error {
+        pem::Error::Io(error) => error.into(),
+        pem::Error::NoItemsFound => anyhow::anyhow!("there is no private key in it"),
+        _ => anyhow::anyhow!("it isn't a valid PEM file"),
+    });
+    key.with_context(|| format!("reading {}", path.display()))
 }
 
 /// A resolver that forwards queries to one server.
@@ -164,6 +182,8 @@ struct Source {
 
 struct Shared {
     options: Options,
+    /// Whether to use the encryption of a link.
+    encrypt: AtomicBool,
     stats: Stats,
 }
 
@@ -215,6 +235,7 @@ impl StreamClient {
     pub fn new(id: impl Into<String>, options: Options, metrics: &Metrics) -> Self {
         let id = id.into();
         let shared = Shared {
+            encrypt: matches!(options.transport, Transport::Link(_)).into(),
             options,
             stats: Stats::new(&id, metrics),
         };
@@ -223,6 +244,61 @@ impl StreamClient {
             shared: Arc::new(shared),
             connections: Mutex::default(),
         }
+    }
+
+    /// Whether the connections are encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        match self.shared.options.transport {
+            Transport::Tcp => false,
+            Transport::Link(_) => self.shared.encrypt.load(Ordering::Relaxed),
+            Transport::Tls(_) | Transport::Dtls { .. } => true,
+        }
+    }
+
+    /// Whether [`Self::encrypt`] can switch it on and off.
+    pub fn is_link(&self) -> bool {
+        matches!(self.shared.options.transport, Transport::Link(_))
+    }
+
+    /// Whether to use the encryption of a link. Queries go through new
+    /// connections from now on.
+    pub fn encrypt(&self, encrypt: bool) {
+        let mut connections = self.connections.lock().unwrap();
+        if self.shared.encrypt.swap(encrypt, Ordering::Relaxed) != encrypt {
+            // Queries that are lost with them are sent again.
+            connections.queues.clear();
+        }
+    }
+
+    /// Asks the server something over a connection of its own, to find out
+    /// whether it works with or without the encryption of a link. Returns how
+    /// long that took.
+    pub async fn check(&self, encrypt: bool) -> Result<Duration, ResolveError> {
+        let fail = |error: String| ResolveError(format!("{}: {error}", self.id));
+        let shared = &self.shared;
+        let start = Instant::now();
+        let mut query = Message::query();
+        query.add_query(Query::query(Name::root(), RecordType::NS));
+        let wire = query.to_vec().map_err(|e| fail(e.to_string()))?;
+        let exchange = async {
+            // The server gets our own address, since no client asks.
+            let source = shared.options.proxy_protocol.then_some(None);
+            let mut stream = shared.connect(source, encrypt).await?;
+            stream.write_u16(wire.len() as u16).await?;
+            stream.write_all(&wire).await?;
+            stream.flush().await?;
+            let mut answer = vec![0; stream.read_u16().await?.into()];
+            stream.read_exact(&mut answer).await?;
+            io::Result::Ok(answer)
+        };
+        let answer = match timeout(shared.options.timeout, exchange).await {
+            Ok(answer) => answer.map_err(|e| fail(e.to_string()))?,
+            Err(_) => return Err(fail("no answer in time".into())),
+        };
+        let took = start.elapsed();
+        // Even a failure shows that the server is there.
+        shared.stats.response(&answer, &query).map_err(fail)?;
+        Ok(took)
     }
 
     /// The queue of the open connection for this source, or of a new one.
@@ -276,7 +352,8 @@ impl Resolver for StreamClient {
         let mut outgoing = query.clone();
         match self.shared.options.transport {
             Transport::Tcp => strip_padding(&mut outgoing),
-            Transport::Tls(_) => pad(&mut outgoing, PADDING_BLOCK),
+            Transport::Link(_) if !self.is_encrypted() => strip_padding(&mut outgoing),
+            Transport::Tls(_) | Transport::Link(_) => pad(&mut outgoing, PADDING_BLOCK),
             Transport::Dtls { payload, .. } => {
                 let edns = outgoing.edns.get_or_insert_with(Edns::new);
                 edns.set_max_payload(payload);
@@ -307,7 +384,12 @@ trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 impl Shared {
-    async fn connect(&self, source: Option<&Source>) -> io::Result<Box<dyn Stream>> {
+    /// `source` is for the PROXY protocol: a client, or `None` for ourselves.
+    async fn connect(
+        &self,
+        source: Option<Option<&Source>>,
+        encrypt: bool,
+    ) -> io::Result<Box<dyn Stream>> {
         let options = &self.options;
         let server = (options.host.as_str(), options.port);
         if let Transport::Dtls { settings, .. } = &options.transport {
@@ -316,11 +398,27 @@ impl Shared {
         }
         let mut stream = TcpStream::connect(server).await?;
         stream.set_nodelay(true)?;
-        if let Some(source) = source {
-            stream
-                .write_all(&header(source, stream.peer_addr()?)?)
-                .await?;
+        let header = match source {
+            None => Vec::new(),
+            Some(Some(source)) => header(source, stream.peer_addr()?)?,
+            Some(None) => {
+                let source = Source {
+                    ip: stream.local_addr()?.ip().to_canonical(),
+                    tenant: None,
+                };
+                header(&source, stream.peer_addr()?)?
+            }
+        };
+        if let Transport::Link(link) = &options.transport
+            && encrypt
+        {
+            let connector = TlsConnector::from(link.client.clone());
+            let stream = connector.connect(Link::server_name(), stream).await;
+            let mut stream = stream.map_err(link::explain)?;
+            stream.write_all(&header).await?;
+            return Ok(Box::new(stream));
         }
+        stream.write_all(&header).await?;
         let Transport::Tls(tls) = &options.transport else {
             return Ok(Box::new(stream));
         };
@@ -338,7 +436,10 @@ impl Shared {
         mut requests: mpsc::Receiver<Request>,
     ) {
         let host = &self.options.host;
-        let connected = timeout(self.options.timeout, self.connect(source.as_ref())).await;
+        // For this connection, also if it changes meanwhile.
+        let encrypt = self.encrypt.load(Ordering::Relaxed);
+        let source = self.options.proxy_protocol.then_some(source.as_ref());
+        let connected = timeout(self.options.timeout, self.connect(source, encrypt)).await;
         let stream = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok(stream) => stream,
             Err(error) => {
