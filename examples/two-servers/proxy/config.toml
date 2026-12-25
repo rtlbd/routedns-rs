@@ -1,0 +1,142 @@
+# The proxy server of two: it carries the traffic for Bangladeshi names, only for
+# customers with a subscription. They use the DNS server in ../dns, which sends the
+# queries for these names here, and says who asks.
+#
+# The ports for the traffic are open for everyone, since customers can have any
+# address. But with "enforce", connections from an address without a pass are
+# closed at once.
+#
+# Nothing has to be changed here: "${NAME}" comes from .env, by way of
+# docker-compose.yml. README.md says how to set it all up.
+
+# The same customers as on the DNS server, to know when a subscription ends.
+[tenants]
+zone = "${ZONE}"
+# Written by this server. It is used after a restart if the API doesn't work.
+map = "/data/tenants.map"
+# Lines with a tenant and 1. These can't connect. The file can be missing.
+suspended-map = "/data/suspended.map"
+
+[tenants.source]
+url = "${MAP_BASE_URL}"
+key = "${API_KEY}"
+interval = 60
+
+[connection-limits]
+total = 10000
+# Many customers can share an address.
+address = { open = 200, new = 1000, window = 30 }
+
+# Addresses from which customers have asked for these names. They are kept for an
+# hour after the last question, and in this file for a restart.
+[passes]
+ttl = 3600
+file = "/data/passes.json"
+
+# Changed with the API below. A ban ends all connections of an address.
+[bans]
+file = "/data/bans.json"
+
+# The API for an admin panel. Suspend customers on both servers. Only programs on
+# this machine reach it with the port in docker-compose.yml.
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+# Get a key with: openssl rand -hex 32
+api = { key = "${ADMIN_KEY}" }
+
+
+# --- DNS ---
+
+[listeners.dns]
+address = ":53"
+protocol = "tcp"
+resolver = "bd"
+# Each connection has to begin with who asks.
+proxy-protocol = true
+# Only these may connect. Anyone else could say that they are a customer.
+trusted-proxy = ["${DNS_SERVER_IP}"]
+
+[groups.bd]
+type = "bd-domain-list"
+# All other names get their real address.
+resolvers = ["cache"]
+# How names can be forwarded. The first is for all that say nothing else.
+routes = ["through-socks", "through-http", "direct"]
+lists = [
+  { name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" },
+]
+list-refresh = 3600
+# Used until the list was loaded for the first time, as on the DNS server.
+fallback-names = [".bd"]
+# Copies of the lists for a restart without the web, and what the API changes.
+# In the image, /data is meant for it.
+lists-file = "/data/bd.json"
+
+# For DNS, all three are the same: the address of this server. There are no IPv6
+# addresses or HTTPS records, or clients would go around it.
+[routers.through-socks]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.through-http]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.direct]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[groups.this-server]
+type = "static-responder"
+answer = ["IN 60 A ${PUBLIC_IP}"]
+
+[groups.no-records]
+type = "static-responder"
+rcode = 0
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 100000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+
+[resolvers.cloudflare]
+address = "1.1.1.1:53"
+protocol = "tcp"
+query-timeout = 3
+
+[resolvers.google]
+address = "8.8.8.8:53"
+protocol = "tcp"
+query-timeout = 3
+
+
+# --- Traffic ---
+
+# Who used which site, one line for each connection, on the standard output
+[proxy-log]
+output-format = "json"
+
+[listeners.https]
+address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
+protocol = "sni-proxy"
+# "log" serves everyone, and the API lists who has no subscription. When no
+# customers are among them, change it to "enforce", here or with the API.
+subscribers = "log"
+# Names that aren't on the list are turned away, or anyone could use this server
+# for any site.
+routes = [
+  # Both kinds of proxies get the name, and look it up themselves. If there is
+  # only one of them in .env, both routes use it. If there is none, these are
+  # "direct", and this server connects to the site itself. "cache" finds its
+  # address, not ours.
+  { bd-route = "through-socks", servers = ["${BD_SOCKS5}"], resolver = "cache" },
+  { bd-route = "through-http", servers = ["${BD_HTTP}"], resolver = "cache" },
+  { bd-route = "direct", resolver = "cache" },
+]

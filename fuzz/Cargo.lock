@@ -2500,6 +2500,7 @@ dependencies = [
  "rand 0.10.5",
  "rdns-core",
  "rdns-dtls",
+ "rdns-proxy-protocol",
  "reqwest",
  "rustls",
  "rustls-native-certs",

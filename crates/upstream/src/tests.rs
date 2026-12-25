@@ -81,6 +81,7 @@ async fn start(tls: Option<(TlsAcceptor, Tls)>) -> Server {
         port,
         timeout: Duration::from_millis(300),
         transport: tls.map_or(Transport::Tcp, Transport::Tls),
+        proxy_protocol: false,
     };
     Server {
         client: Arc::new(StreamClient::new("up", options, &metrics)),
@@ -135,6 +136,75 @@ async fn shares_a_connection_and_matches_answers() {
 }
 
 #[tokio::test]
+async fn tells_the_server_who_asks() {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = Options {
+        host: "127.0.0.1".into(),
+        port: socket.local_addr().unwrap().port(),
+        timeout: Duration::from_secs(5),
+        transport: Transport::Tcp,
+        proxy_protocol: true,
+    };
+    let sources = Arc::new(Mutex::new(Vec::new()));
+    let seen = sources.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut wire = vec![0; 16];
+            stream.read_exact(&mut wire).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([wire[14], wire[15]]));
+            wire.resize(16 + length, 0);
+            stream.read_exact(&mut wire[16..]).await.unwrap();
+            let (header, _) = rdns_proxy_protocol::parse(&wire).unwrap().unwrap();
+            let tenant = header
+                .tlv(TENANT_TLV)
+                .map(|code| String::from_utf8(code.into()));
+            let ip = header.source.unwrap().ip().to_string();
+            seen.lock().unwrap().push((ip, tenant.map(Result::unwrap)));
+            tokio::spawn(serve(stream, Arc::default()));
+        }
+    });
+    let client = StreamClient::new("up", options, &Metrics::default());
+    let ask = async |ip: &str, tenant: Option<&str>, name: &str| {
+        let mut query = Message::query();
+        query.add_query(Query::query(Name::from_str(name).unwrap(), RecordType::A));
+        let info = ClientInfo {
+            source_ip: ip.parse().unwrap(),
+            tenant: tenant.and_then(TenantId::new),
+            listener: "test".into(),
+            server_name: None,
+            http_path: None,
+        };
+        client.resolve(&query, &info).await
+    };
+    let clients = [
+        ("192.0.2.1", Some("482913")),
+        ("192.0.2.1", Some("117755")),
+        ("192.0.2.2", Some("482913")),
+        ("2001:db8::1", None),
+    ];
+    // Those with the same address and tenant share a connection.
+    for (ip, tenant) in clients.into_iter().chain(clients) {
+        ask(ip, tenant, "a.").await.unwrap();
+    }
+    // Each new connection says it again.
+    assert!(ask("192.0.2.9", Some("1"), "close.").await.is_err());
+    let mut expected: Vec<_> = clients.to_vec();
+    expected.extend([("192.0.2.9", Some("1")); 2]);
+    let expected = expected
+        .into_iter()
+        .map(|(ip, t)| (ip.to_owned(), t.map(str::to_owned)));
+    assert_eq!(*sources.lock().unwrap(), expected.collect::<Vec<_>>());
+
+    // Connections that are closed aren't kept.
+    for number in 0..200 {
+        let ip = format!("198.51.100.{number}");
+        assert!(ask(&ip, None, "close.").await.is_err());
+    }
+    assert!(client.connections.lock().unwrap().queues.len() <= 64);
+}
+
+#[tokio::test]
 async fn retries_once_when_the_server_closes() {
     let server = start(None).await;
     server.ask(1, "a.").await.unwrap();
@@ -165,6 +235,7 @@ async fn reports_failures() {
         port,
         timeout: Duration::from_secs(5),
         transport: Transport::Tcp,
+        proxy_protocol: false,
     };
     let client = StreamClient::new("down", options, &server.metrics);
     let error = ask(&client, 1, "a.").await.unwrap_err();

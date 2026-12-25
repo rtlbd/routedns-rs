@@ -1,0 +1,56 @@
+# The proxy server. Fill in .env first, see README.md, and then:
+#   docker compose up -d
+name: routedns-proxy
+
+services:
+  proxy:
+    image: ${ROUTEDNS_RS_IMAGE:-ghcr.io/rtlbd/routedns-rs:latest}
+    restart: unless-stopped
+    ports:
+      # The traffic of customers. For more ports, add them here, and to
+      # additional-ports in config.toml.
+      - "0.0.0.0:443:443/tcp"
+      - "0.0.0.0:20002:20002/tcp"
+      # Queries of the DNS server. Never without an address: Docker opens ports in
+      # spite of ufw.
+      - "${DNS_LISTEN_IP:?write it to .env}:53:53/tcp"
+      # The admin API, only from this machine
+      - "127.0.0.1:8443:8443/tcp"
+    environment:
+      ZONE: ${ZONE:?write it to .env}
+      PUBLIC_IP: ${PUBLIC_IP:?write it to .env}
+      DNS_SERVER_IP: ${DNS_SERVER_IP:?write it to .env}
+      # With only one of them, it is used for both. Without any, this server
+      # connects to the sites itself.
+      BD_SOCKS5: ${BD_SOCKS5:-${BD_HTTP:-direct}}
+      BD_HTTP: ${BD_HTTP:-${BD_SOCKS5:-direct}}
+      MAP_BASE_URL: ${MAP_BASE_URL:?write it to .env}
+      API_KEY: ${API_KEY:?write it to .env}
+      ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
+    volumes:
+      - ./config.toml:/etc/routedns-rs/config.toml:ro
+      # fullchain.pem and privkey.pem, readable for the user with ID 1000
+      - ./certs:/certs:ro
+      - data:/data
+    # For the lists from the web, before this server can answer itself
+    dns: [1.1.1.1, 8.8.8.8]
+    healthcheck:
+      test: ["CMD", "/routedns-rs", "--probe", "127.0.0.1:53"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      start_interval: 1s
+      retries: 5
+    ulimits:
+      nofile: { soft: 100000, hard: 100000 }
+    # At most 1 GB, then the oldest part is removed.
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "20" }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  # Customers, lists, bans and passes. They have to survive an update.
+  data:

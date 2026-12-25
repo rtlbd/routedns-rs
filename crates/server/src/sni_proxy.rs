@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::passes::{Entered, Passes};
+use crate::passes::{Entered, Mode, Passes};
 use crate::proxy::{
     Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, Visit, dial,
     relay,
@@ -77,7 +77,7 @@ impl SniProxy {
         if matches!(route.names, Names::All) || passes.is_for_dns(name) {
             return Ok(None);
         }
-        let entered = passes.enter(peer.ip(), name);
+        let entered = passes.enter(peer.ip(), Some(name));
         let result = entered.verdict.name();
         results.inc(result);
         visit.tenant.clone_from(&entered.tenant);
@@ -86,6 +86,28 @@ impl SniProxy {
             true => Ok(Some(entered)),
             false => Err(Closed::Subscription(result)),
         }
+    }
+
+    /// Turns clients away before they have said anything, if there is nothing
+    /// here for them, whatever they ask for.
+    fn check_early(&self, peer: SocketAddr, visit: &mut Visit) -> Result<(), Closed> {
+        let Some((passes, results)) = &self.passes else {
+            return Ok(());
+        };
+        let is_for_all = |route: &Route| matches!(route.names, Names::All);
+        if passes.mode() != Mode::Enforce || self.routes.iter().any(is_for_all) {
+            return Ok(());
+        }
+        let entered = passes.enter(peer.ip(), None);
+        if entered.is_welcome {
+            // It is checked and counted again with the name.
+            return Ok(());
+        }
+        let result = entered.verdict.name();
+        results.inc(result);
+        visit.tenant.clone_from(&entered.tenant);
+        visit.pass = result;
+        Err(Closed::Subscription(result))
     }
 }
 
@@ -393,12 +415,12 @@ impl SniProxy {
         visit: &mut Visit,
     ) -> Result<(), Closed> {
         let listener = &self.listener;
+        visit.port = Some(client.local_addr()?.port());
+        self.check_early(peer, visit)?;
         client.set_nodelay(true)?;
         let hello = timeout(listener.timeouts.hello, client_hello(&mut client));
         let (hello, name) = hello.await.map_err(io::Error::from)??;
-        let local = client.local_addr()?;
         visit.site = name.clone();
-        visit.port = Some(local.port());
         let _passing = self.passing.enter(&hello).ok_or(Closed::Loop)?;
         let name = name.as_deref();
         let route = self.routes.iter().find(|route| route.names.contain(name));

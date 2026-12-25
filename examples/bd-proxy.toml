@@ -8,6 +8,9 @@
 # without a restart. With an admin listener, the API can add names and choose
 # how each of them is forwarded, see "Bangladeshi names" in the README.
 #
+# This one doesn't know the customers, so everyone who knows its address can use
+# it for these names. For customers only, see two-servers.
+#
 # Change: 203.0.113.5 (the DNS server that may ask), 198.51.100.1 (the public
 # address of this server) and the addresses of the proxies. The ports of the
 # second listener have to be reachable.

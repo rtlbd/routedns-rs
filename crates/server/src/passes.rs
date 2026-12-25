@@ -106,7 +106,7 @@ struct Client {
 struct Refused {
     tenant: Option<TenantId>,
     verdict: Verdict,
-    site: String,
+    site: Option<String>,
     count: u64,
     last: Timestamp,
 }
@@ -161,8 +161,9 @@ pub(crate) struct ShownRefused {
     pub reason: Verdict,
     /// The one that has used DNS from there.
     pub tenant: Option<String>,
-    /// The last site that the client has asked for.
-    pub site: String,
+    /// The last site that the client has asked for, unless it was turned away
+    /// before that.
+    pub site: Option<String>,
     pub count: u64,
     pub last_at: Timestamp,
 }
@@ -241,7 +242,7 @@ impl Passes {
     }
 
     /// Decides about a connection through the proxy.
-    pub(crate) fn enter(self: &Arc<Self>, address: IpAddr, site: &str) -> Entered {
+    pub(crate) fn enter(self: &Arc<Self>, address: IpAddr, site: Option<&str>) -> Entered {
         let network = client_network(address.to_canonical());
         let now = Timestamp::now();
         let close = CancellationToken::new();
@@ -476,7 +477,7 @@ impl State {
         network: IpNet,
         verdict: Verdict,
         tenant: Option<TenantId>,
-        site: &str,
+        site: Option<&str>,
         now: Timestamp,
     ) {
         if self.refused.len() >= MAX_REFUSED && !self.refused.contains_key(&network) {
@@ -489,7 +490,7 @@ impl State {
         let refused = Refused {
             tenant,
             verdict,
-            site: site.to_owned(),
+            site: site.map(Into::into),
             count,
             last: now,
         };
@@ -623,7 +624,7 @@ mod tests {
     }
 
     fn enter(passes: &Arc<Passes>, address: &str) -> (Verdict, Option<String>, bool) {
-        let entered = passes.enter(ip(address), "bank.test");
+        let entered = passes.enter(ip(address), Some("bank.test"));
         let tenant = entered.tenant.as_ref().map(|t| t.as_str().to_owned());
         (entered.verdict, tenant, entered.is_welcome)
     }
@@ -678,7 +679,7 @@ mod tests {
         // Not while the tenant is connected.
         passes.tidy();
         assert_eq!(enter(&passes, "192.0.2.1").0, Verdict::Ok);
-        let entered = passes.enter(ip("192.0.2.1"), "bank.test");
+        let entered = passes.enter(ip("192.0.2.1"), Some("bank.test"));
         drop(held);
         assert_eq!(enter(&passes, "192.0.2.1").0, Verdict::Ok);
         tokio::time::sleep(ttl * 2).await;
@@ -711,8 +712,8 @@ mod tests {
 
         let _held = passes.hold(&tenant("a"), ip("192.0.2.3"));
         let (paid, other) = (
-            passes.enter(ip("192.0.2.3"), "x"),
-            passes.enter(ip("192.0.2.1"), "x"),
+            passes.enter(ip("192.0.2.3"), None),
+            passes.enter(ip("192.0.2.1"), None),
         );
         passes.check();
         assert!(!other.close.is_cancelled());

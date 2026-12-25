@@ -84,7 +84,8 @@ impl Visit {
         }
         // Browsers first try it without a login. And many scan the internet for
         // open ports, without asking for a site.
-        let is_nothing = self.site.is_none() && !matches!(error, Closed::Login);
+        let is_unknown = self.site.is_none() && self.tenant.is_none();
+        let is_nothing = is_unknown && !matches!(error, Closed::Login);
         if is_nothing || matches!(error, Closed::NoLogin) {
             self.ignore();
         }

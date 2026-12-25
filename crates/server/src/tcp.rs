@@ -20,10 +20,6 @@ use crate::http::Http;
 use crate::listener::{Channel, Listener, Transport, accept};
 use crate::tls::{Seen, observe};
 
-/// PROXY protocol v2 TLV that carries the tenant code. HAProxy sets it with
-/// `set-proxy-v2-tlv-fmt(0xE1)`.
-pub const TENANT_TLV: u8 = 0xE1;
-
 pub(crate) async fn connection(
     listener: &Arc<Listener>,
     stream: TcpStream,
@@ -54,6 +50,8 @@ pub(crate) async fn connection(
         }
         client.tenant = tenant(&header)?;
     }
+    // Before the first answer, since the client comes to the SNI proxy with it.
+    let _pass = listener.pass_from_proxy(&client);
     let shutdown = shutdown.child_token();
     if tls.is_none() && http.is_none() {
         let _tracked = listener.track(&client, &shutdown);
@@ -184,7 +182,7 @@ pub(crate) fn frame(wire: &[u8]) -> Vec<u8> {
 /// The tenant code in the header, if there is one. An unreadable code is an
 /// error, since ignoring it would exempt the client from its tenant's limits.
 fn tenant(header: &proxy::Header) -> io::Result<Option<TenantId>> {
-    let Some(value) = header.tlv(TENANT_TLV) else {
+    let Some(value) = header.tlv(proxy::TENANT_TLV) else {
         return Ok(None);
     };
     let code = std::str::from_utf8(value).map_err(io::Error::other)?;
