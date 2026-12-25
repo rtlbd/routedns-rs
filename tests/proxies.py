@@ -5,6 +5,7 @@ Sites need public addresses, so this runs in a network namespace of its own,
 where the internet is only this machine. Needs root, Linux, and Python 3.12.
 """
 
+import http.client
 import json
 import os
 import resource
@@ -74,7 +75,11 @@ def addresses(host, name, kind=A):
     with socket.create_connection((host, 53), 5) as stream:
         stream.sendall(struct.pack("!H", len(query)) + query)
         file = stream.makefile("rb")
-        response = file.read(struct.unpack("!H", file.read(2))[0])
+        return answers(file.read(struct.unpack("!H", file.read(2))[0]), name)
+
+
+def answers(response, name):
+    """The addresses in a response."""
     count, position, found = struct.unpack("!H", response[6:8])[0], 12 + len(name) + 2 + 4, []
     for _ in range(count):
         # The name is a reference to that of the question.
@@ -308,6 +313,152 @@ answer = ["IN A {SITE}"]
     check("logs nothing else", lambda: {line["site"] for line in log}, {"app.bank.example"})
 
 
+def two_servers(lab, report, ask):
+    """The examples for DNS and the traffic on two servers, and a second DNS server."""
+    here, dns, second, key = "127.0.0.7", "127.0.0.5", "127.0.0.6", "k" * 32
+    paid, expired, other = "127.0.2.1", "127.0.2.2", "127.0.2.3"
+    tenants = lab.path / "two-tenants"
+    names = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt"
+
+    def example(name, address, *changes):
+        text = (ROOT / f"examples/two-servers/{name}.toml").read_text()
+        # Files instead of the API of the customers.
+        start, end = text.index("[tenants.source]"), text.index("[connection-limits]")
+        text = text[:start] + "[connection-limits]" + text[end + len("[connection-limits]") :]
+        for old, new in (
+            ('zone = "dns.example.com"', 'zone = "dns.test"\nrefresh = 1'),
+            ("/data/tenants.map", str(tenants)),
+            ("/data/", f"{lab.path}/two-{address}-"),
+            ("/certs/fullchain.pem", f"{lab.path}/cert.pem"),
+            ("/certs/privkey.pem", f"{lab.path}/key.pem"),
+            ('address = ":', f'address = "{address}:'),
+            ("${ADMIN_KEY}", key),
+            (names, "http://127.0.0.1:8000/bd.txt"),
+            *changes,
+        ):
+            assert old in text, old
+            text = text.replace(old, new)
+        return text
+
+    def static(text, end):
+        """The site instead of the internet."""
+        start = text.index("[groups.cache]")
+        end = text.index(end) if end else len(text)
+        return text[:start] + f'[groups.cache]\ntype = "static-responder"\nanswer = ["IN A {SITE}"]\n' + text[end:]
+
+    def dns_server(address):
+        text = static(example("dns", address, ("10.77.0.2", here)), None)
+        start, end = text.index("# So that the API can list the devices"), text.index("# Changed with the API")
+        return text[:start] + text[end:]
+
+    # On this machine, connections to others come from 127.0.0.1.
+    proxy = static(example("proxy", here, ("10.77.0.1", "127.0.0.1"), ("198.51.100.1", here)), "# --- Traffic ---")
+    trust = ssl.create_default_context(cafile=lab.ca)
+
+    def start():
+        lab.resolver("two-proxy", proxy)
+        lab.wait_for(53, 443, 20002, 8443, host=here)
+
+    def call(method, path, **body):
+        data = json.dumps(body).encode() if body else None
+        stream = trust.wrap_socket(socket.create_connection((here, 8443), 5), server_hostname="localhost")
+        connection = http.client.HTTPConnection("localhost")
+        connection.sock = stream
+        connection.request(method, f"/api/v1/{path}", data, {"X-API-Key": key})
+        return json.load(connection.getresponse())
+
+    def dot(client, tenant, name="app.bank.example", server=dns):
+        """The code and the addresses of the answer."""
+        query = make_query(name)
+        plain = socket.create_connection((server, 853), 5, (client, 0))
+        with trust.wrap_socket(plain, server_hostname=f"{tenant}.dns.test") as stream:
+            stream.sendall(struct.pack("!H", len(query)) + query)
+            response = stream.recv(4096)[2:]
+        return response[3] & 15, answers(response, name)
+
+    def site(client, port=443):
+        there = ("--interface", client, "--connect-to", f"::{here}:")
+        return ask(f"https://app.bank.example:{port}/x", *there) == f"{port} /x"
+
+    def raw(source, data):
+        """What the proxy server says on port 53 to someone who isn't a DNS server."""
+        try:
+            with socket.create_connection((here, 53), 2, (source, 0)) as stream:
+                stream.settimeout(2)
+                stream.sendall(data)
+                return stream.recv(100)
+        except ConnectionError:
+            return b""
+
+    def soon(action, expected):
+        """Files are read every second."""
+        for _ in range(60):
+            if (actual := action()) == expected:
+                break
+            time.sleep(0.1)
+        return actual
+
+    def check(what, action, expected):
+        report.check(f"two servers: {what}", action, expected)
+
+    tenants.write_text("482913 1\n117755 1\n900001 0\n")
+    start()
+    for address in (dns, second):
+        lab.resolver(f"two-dns-{address}", dns_server(address))
+    for address in (dns, second):
+        lab.wait_for(853, 443, 8443, host=address)
+
+    check("the address of the proxy server", lambda: dot(paid, "482913"), (0, [here]))
+    check("not without a subscription", lambda: dot(expired, "900001"), (3, []))
+    check("others get their real address", lambda: dot(expired, "900001", "news.example"), (0, [SITE]))
+    passes = lambda: [[p["ip"], p["tenant"], p["verdict"]] for p in call("GET", "passes")["passes"]]
+    check("only the first one has a pass", passes, [[paid, "482913", "ok"]])
+    check("the mode log lets everyone through", lambda: [site(ip) for ip in (paid, expired, other)], [True] * 3)
+    check("and lists those without", lambda: sorted([r["ip"], r["site"]] for r in call("GET", "passes")["refused"]),
+          [[expired, "app.bank.example"], [other, "app.bank.example"]])
+    check("change the mode", lambda: call("PATCH", "passes", mode="enforce"), {"mode": "enforce"})
+    check("only the one with a pass", lambda: [site(ip) for ip in (paid, expired, other)], [True, False, False])
+    check("another port", lambda: [site(ip, 20002) for ip in (paid, other)], [True, False])
+    check("a second customer of the same DNS server", lambda: (dot(other, "117755"), site(other)), ((0, [here]), True))
+
+    header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11" + struct.pack("!H", 12 + 3 + 6) + socket.inet_aton(expired) + bytes(8)
+    forged = header + b"\xe1\0\x06117755" + struct.pack("!H", len(make_query("a.bank.example"))) + make_query("a.bank.example")
+    check("others can't say that they are customers", lambda: (raw("127.0.2.9", forged), site(expired)), (b"", False))
+    check("but the DNS server can", lambda: (raw("127.0.0.1", forged) != b"", site(expired)), (True, True))
+
+    with trust.wrap_socket(socket.create_connection((here, 443), 5, (paid, 0)), server_hostname="app.bank.example") as stream:
+        tenants.write_text("482913 0\n117755 1\n900001 1\n")
+        stream.settimeout(8)
+        check("the end of the subscription closes connections", lambda: closed(stream), True)
+    check("and nothing works any more", lambda: (site(paid), soon(lambda: dot(paid, "482913"), (3, []))), (False, (3, [])))
+    tenants.write_text("482913 1\n117755 1\n900001 1\n")
+    check("a renewal", lambda: soon(lambda: site(paid), True), True)
+    call("POST", "tenants/482913/suspend")
+    check("suspended on the proxy server", lambda: site(paid), False)
+    call("POST", "tenants/482913/unsuspend")
+
+    moved = "127.0.2.4"
+    check("a new address, through the second DNS server", lambda: (site(moved), dot(moved, "482913", server=second), site(moved)),
+          (False, (0, [here]), True))
+    lab.processes["two-proxy"].terminate()
+    lab.processes["two-proxy"].wait(10)
+    start()
+    check("the same after a restart", lambda: [site(ip) for ip in (paid, moved, "127.0.2.5")], [True, True, False])
+    check("DNS works again after it", lambda: dot(paid, "482913"), (0, [here]))
+    log = [json.loads(line) for line in (lab.path / "two-proxy.log").read_text().splitlines() if line.startswith("{")]
+    refused = {(line["client_ip"], line["tenant"], line["status"]) for line in log if line["status"] != "ok"}
+    check("logs customers that were turned away", lambda: refused, {(paid, "482913", "inactive"), (paid, "482913", "suspended")})
+
+
+def closed(stream):
+    try:
+        return stream.recv(1) == b""
+    except TimeoutError:
+        return False
+    except OSError:
+        return True
+
+
 def tunnels(count):
     """How many connections through the HTTP proxy work at the same time."""
     request = f"CONNECT bank.example:80 HTTP/1.1\r\nProxy-Authorization: Basic {b64encode(LOGIN.encode()).decode()}\r\n\r\n"
@@ -409,6 +560,7 @@ routes = [
 
         bd_proxy(lab, report, ask)
         subscribers(lab, report, ask)
+        two_servers(lab, report, ask)
 
         # This program needs two files for each as well.
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)

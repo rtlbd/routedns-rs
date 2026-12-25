@@ -243,6 +243,10 @@ pub enum Listener {
         /// Require a PROXY protocol header on every connection.
         #[serde(default)]
         proxy_protocol: bool,
+        /// The only ones that may connect, for their clients. Those with a
+        /// tenant can use SNI proxies with `subscribers`.
+        #[serde(default, deserialize_with = "some_networks")]
+        trusted_proxy: Option<Vec<IpNet>>,
     },
     Dot {
         address: ListenAddress,
@@ -525,6 +529,9 @@ pub struct Upstream {
     pub edns0_udp_size: Option<u16>,
     /// In seconds.
     pub query_timeout: Option<u64>,
+    /// Tell the server who the client is. Only for TCP and TLS.
+    #[serde(default)]
+    pub proxy_protocol: bool,
     /// Send queries along with the handshake, if possible. Only for QUIC.
     #[serde(default, rename = "enable-0rtt")]
     pub enable_0rtt: bool,

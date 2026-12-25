@@ -41,6 +41,7 @@ impl UdpClient {
             port: options.port,
             timeout: options.timeout,
             transport: crate::Transport::Tcp,
+            proxy_protocol: false,
         };
         Self {
             stats: Stats::new(&id, metrics),

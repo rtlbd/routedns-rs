@@ -1,0 +1,154 @@
+# The proxy server of two: it carries the traffic for Bangladeshi names, only for
+# customers with a subscription. They use the DNS server in dns.toml, which sends
+# the queries for these names here, and says who asks.
+#
+# The ports for the traffic are open for everyone, since customers can have any
+# address. But with subscribers = "enforce", connections from an address without
+# a pass are closed at once.
+#
+# Port 53 is only for the DNS server. With WireGuard, publish it like this, since
+# Docker opens ports in spite of ufw:
+#
+#   docker run -d --name proxy --restart unless-stopped \
+#     -p 10.77.0.2:53:53/tcp -p 443:443/tcp -p 20002:20002/tcp \
+#     -p 127.0.0.1:8443:8443/tcp \
+#     -e MAP_BASE_URL -e API_KEY -e ADMIN_KEY -v proxy-data:/data -v "$PWD/certs:/certs:ro" \
+#     -v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro" \
+#     ghcr.io/rtlbd/routedns-rs:latest
+#
+# Change: dns.example.com, 10.77.0.1 (the DNS server in WireGuard), 198.51.100.1
+# (the public address of this server) and the addresses of the proxies.
+#
+# Customers have to come with the same address for DNS and for the traffic. So
+# don't give the DNS server an IPv6 address, since these names have none.
+
+# The same customers as on the DNS server, to know when a subscription ends.
+[tenants]
+zone = "dns.example.com"
+# Written by this server. It is used after a restart if the API doesn't work.
+map = "/data/tenants.map"
+# Lines with a tenant and 1. These can't connect. The file can be missing.
+suspended-map = "/data/suspended.map"
+
+[tenants.source]
+url = "${MAP_BASE_URL}"
+key = "${API_KEY}"
+interval = 60
+
+[connection-limits]
+total = 10000
+# Many customers can share an address.
+address = { open = 200, new = 1000, window = 30 }
+
+# Addresses from which customers have asked for these names. They are kept for an
+# hour after the last question, and in this file for a restart.
+[passes]
+ttl = 3600
+file = "/data/passes.json"
+
+# Changed with the API below. A ban ends all connections of an address.
+[bans]
+file = "/data/bans.json"
+
+# The API for an admin panel. Suspend customers on both servers. Only programs on this machine reach it with the
+# port above. For a panel elsewhere, publish the port and set allowed-net.
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+# Get a key with: openssl rand -hex 32
+api = { key = "${ADMIN_KEY}" }
+
+
+# --- DNS ---
+
+[listeners.dns]
+address = ":53"
+protocol = "tcp"
+resolver = "bd"
+# Each connection has to begin with who asks.
+proxy-protocol = true
+# Only these may connect. Anyone else could say that they are a customer.
+trusted-proxy = ["10.77.0.1"]
+
+[groups.bd]
+type = "bd-domain-list"
+# All other names get their real address.
+resolvers = ["cache"]
+# How names can be forwarded. The first is for all that say nothing else.
+routes = ["through-socks", "through-http", "direct"]
+lists = [
+  { name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" },
+]
+list-refresh = 3600
+# Copies of the lists for a restart without the web, and what the API changes.
+# In the image, /data is meant for it.
+lists-file = "/data/bd.json"
+
+# For DNS, all three are the same: the address of this server. There are no IPv6
+# addresses or HTTPS records, or clients would go around it.
+[routers.through-socks]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.through-http]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.direct]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[groups.this-server]
+type = "static-responder"
+answer = ["IN 60 A 198.51.100.1"]
+
+[groups.no-records]
+type = "static-responder"
+rcode = 0
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 100000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+
+[resolvers.cloudflare]
+address = "1.1.1.1:53"
+protocol = "tcp"
+query-timeout = 3
+
+[resolvers.google]
+address = "8.8.8.8:53"
+protocol = "tcp"
+query-timeout = 3
+
+
+# --- Traffic ---
+
+# Who used which site, one line for each connection, on the standard output
+[proxy-log]
+output-format = "json"
+
+[listeners.https]
+address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
+protocol = "sni-proxy"
+# "log" serves everyone, and the API lists who has no subscription. When no
+# customers are among them, change it to "enforce", here or with the API.
+subscribers = "log"
+# Names that aren't on the list are turned away, or anyone could use this server
+# for any site.
+routes = [
+  # Both kinds of proxies get the name, and look it up themselves. With a login,
+  # it is "socks5://user:password@ip:port". "${NAME}" is replaced with that
+  # environment variable, to keep the password out of this file. The second one
+  # is used while the first one fails: servers = ["socks5://…", "socks5://…"]
+  { bd-route = "through-socks", servers = ["socks5://127.0.0.1:1080"] },
+  { bd-route = "through-http", servers = ["http://127.0.0.1:1088"] },
+  # The site itself. "cache" finds its address, not ours.
+  { bd-route = "direct", resolver = "cache" },
+]

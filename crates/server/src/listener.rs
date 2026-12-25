@@ -24,7 +24,7 @@ use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::device_lock::{DeviceLock, Held};
 use crate::dtls::DtlsServer;
 use crate::http::Http;
-use crate::passes;
+use crate::passes::{self, Passes};
 use crate::quic::QuicServer;
 use crate::sessions::{Sessions, Tracked};
 use crate::tenants::{Status, TenantAccess};
@@ -45,6 +45,8 @@ pub struct Listener {
     pub resolver: Arc<dyn Resolver>,
     /// Clients that may send queries. Empty means everyone.
     pub allowed_net: Vec<IpNet>,
+    /// If set, only these servers may connect, for their clients.
+    pub front: Option<Front>,
     /// If set, clients need a server name that belongs to a tenant.
     pub tenants: Option<TenantAccess>,
     /// Clients that don't get answers.
@@ -57,6 +59,13 @@ pub struct Listener {
     pub limits: Limits,
     pub metrics: ListenerMetrics,
     pub transport: Transport,
+}
+
+/// DNS servers that say with the PROXY protocol who their clients are.
+pub struct Front {
+    pub networks: Vec<IpNet>,
+    /// Lets clients through the SNI proxy if their server names a tenant.
+    pub passes: Option<Arc<Passes>>,
 }
 
 pub enum Transport {
@@ -245,6 +254,13 @@ impl Listener {
         let tenant = client.tenant.clone().filter(|_| self.tenants.is_some());
         self.sessions
             .track(client.source_ip, tenant, self.id.clone(), close.clone())
+    }
+
+    /// Lets the client of another DNS server through the SNI proxy, as long as
+    /// the result exists and a while after it.
+    pub(crate) fn pass_from_proxy(&self, client: &ClientInfo) -> Option<passes::Held> {
+        let passes = self.front.as_ref()?.passes.as_ref()?;
+        Some(passes.hold(client.tenant.as_ref()?, client.source_ip))
     }
 
     /// Whether clients can use up something of their tenant by connecting.
@@ -494,6 +510,15 @@ async fn accept_streams(
 ) {
     let connections = TaskTracker::new();
     while let Some((stream, peer)) = accept_stream(&listener.id, &socket, &shutdown).await {
+        let front = listener.front.as_ref();
+        if front.is_some_and(|f| {
+            !f.networks
+                .iter()
+                .any(|n| n.contains(&peer.ip().to_canonical()))
+        }) {
+            listener.metrics.errors.inc("acl");
+            continue;
+        }
         // The address is proven, since TCP needs an answer from it.
         let Ok(permit) = listener.admit(peer.ip(), true) else {
             continue;

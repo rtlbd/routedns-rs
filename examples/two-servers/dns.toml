@@ -1,0 +1,160 @@
+# The DNS server of two: customers connect to this one, and it sends the queries
+# for Bangladeshi names to the server in proxy.toml. That one answers with its own
+# address, and carries the traffic of those customers only.
+#
+# For that, it has to know who asks. So this server says so at the start of each
+# connection, with the PROXY protocol, which isn't encrypted. Keep it between the
+# two servers, with WireGuard for example.
+#
+# It is tenant-server.toml, which says what it needs, except for the end of the
+# part with the Bangladeshi names. Change: dns.example.com, and 10.77.0.2 (the
+# address of the other server in WireGuard).
+
+[tenants]
+zone = "dns.example.com"
+# Written by this server. It is used after a restart if the API doesn't work.
+map = "/data/tenants.map"
+# Lines with a tenant and 1. These can't connect. The file can be missing.
+suspended-map = "/data/suspended.map"
+
+[tenants.source]
+url = "${MAP_BASE_URL}"
+key = "${API_KEY}"
+interval = 60
+
+[connection-limits]
+total = 5000
+address = { open = 200, new = 1000, window = 30 }
+tenant = { open = 30, new = 240, window = 60 }
+
+# At most 3 devices for each customer. A device is an address together with a
+# kind of TLS client. It keeps its place for "ttl" seconds after it has left.
+[device-lock]
+devices = 3
+ttl = 600
+
+# So that the API can list the devices. Remove this if you don't need it.
+[device-lock.report]
+url = "${BIND_BASE_URL}"
+key = "${API_KEY}"
+
+# Changed with the API below. A ban ends all connections of an address.
+[bans]
+file = "/data/bans.json"
+
+# The API for an admin panel. Only programs on this machine reach it with the
+# port above. For a panel elsewhere, publish the port and set allowed-net.
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+# Get a key with: openssl rand -hex 32
+api = { key = "${ADMIN_KEY}" }
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh]
+address = ":443"
+protocol = "doh"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doh3]
+address = ":443"
+protocol = "doh"
+transport = "quic"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[groups.active]
+type = "tenant-rate-limiter"
+resolvers = ["bd"]
+requests = 1000
+window = 60
+
+# Those who haven't paid stay online, but without Bangladeshi names. This uses
+# the list below, and has no routes for it.
+[groups.expired]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["active"]
+
+# The Bangladeshi names. The API can add lists and single names. Do the same on the
+# other server, or it gives the real address. All of that is kept in lists-file.
+# This comes before the blocklists, so that a mistake there can't block a bank.
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["lists"]
+# Without a cache between. If the other server doesn't see that a customer asks,
+# it doesn't let the traffic through.
+routes = ["proxy-server"]
+lists = [{ name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" }]
+list-refresh = 3600
+# Used until the list was loaded for the first time.
+fallback-names = [".bd"]
+lists-file = "/data/bd.json"
+
+# With several of them, use a group with type = "fail-back" as the route. The one
+# that answers is the one that customers connect to.
+[resolvers.proxy-server]
+address = "10.77.0.2:53"
+protocol = "tcp"
+proxy-protocol = true
+query-timeout = 3
+
+# For everyone. The API above can add blocklists and allowlists from the web, and
+# switch them on and off. They are kept in this file. Without any, nothing is
+# blocked. This has to be before the cache, so that changes apply at once.
+[groups.lists]
+type = "blocklist-v2"
+resolvers = ["cache"]
+lists-file = "/data/lists.json"
+blocklist-refresh = 86400
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 250000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

@@ -48,7 +48,7 @@ use crate::device_lock::DeviceLock;
 use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
-use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::passes::Passes;
@@ -254,8 +254,19 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         !has_proxy_log || has_proxies,
         "[proxy-log] has no effect without a proxy"
     );
+    let gives_passes = |l: &Listener| l.front.as_ref().is_some_and(|f| f.passes.is_some());
     ensure!(
-        builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
+        builder.passes.is_none()
+            || listeners
+                .iter()
+                .any(|l| l.tenants.is_some() || gives_passes(l)),
+        "subscribers needs a listener with tenant-from-sni or trusted-proxy, or nobody gets a pass"
+    );
+    ensure!(
+        builder.tenants.is_none()
+            || listeners
+                .iter()
+                .any(|l| l.tenants.is_some() || gives_passes(l)),
         "[tenants] has no effect without a listener with tenant-from-sni"
     );
     ensure!(
@@ -363,6 +374,7 @@ fn add_listener(
 ) -> anyhow::Result<()> {
     let metrics = builder.metrics.clone();
     let mut sni = (false, None);
+    let mut front = None;
     let (address, resolver, allowed_net, transport) = match listener {
         config::Listener::Udp {
             address,
@@ -379,7 +391,19 @@ fn add_listener(
             resolver,
             allowed_net,
             proxy_protocol,
+            trusted_proxy,
         } => {
+            if let Some(networks) = trusted_proxy {
+                ensure!(
+                    proxy_protocol,
+                    "trusted-proxy has no effect without proxy-protocol"
+                );
+                ensure!(!networks.is_empty(), "trusted-proxy is empty");
+                front = Some(Front {
+                    networks,
+                    passes: builder.passes.clone(),
+                });
+            }
             let transport = Transport::Tcp {
                 proxy_protocol,
                 tls: None,
@@ -583,6 +607,7 @@ fn add_listener(
         id: id.into(),
         address,
         allowed_net,
+        front,
         limits: Limits::default(),
         transport,
     });
@@ -911,6 +936,7 @@ impl Builder {
                 &[Dot, Dtls, Doh, Odoh, Doq],
             ),
             ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
+            ("proxy-protocol", upstream.proxy_protocol, &[Tcp, Dot]),
             ("transport", upstream.transport.is_some(), &[Doh, Odoh]),
             ("doh", upstream.doh.is_some(), &[Doh, Odoh]),
             ("target", upstream.target.is_some(), &[Odoh]),
@@ -1022,6 +1048,7 @@ impl Builder {
                 port,
                 timeout,
                 transport,
+                proxy_protocol: upstream.proxy_protocol,
             };
             return Ok(Arc::new(StreamClient::new(id, options, &self.metrics)));
         };
@@ -1047,6 +1074,7 @@ impl Builder {
                 server_name,
                 config,
             }),
+            proxy_protocol: upstream.proxy_protocol,
         };
         Ok(Arc::new(StreamClient::new(id, options, &self.metrics)))
     }
@@ -2189,12 +2217,22 @@ mod tests {
             [listeners.dot]\naddress = ':0'\nprotocol = 'dot'\nresolver = 'b'\n\
             tenant-from-sni = true\ninactive-resolver = 'b'\n\
             server-crt = 'c'\nserver-key = 'k'\n[groups.b]\ntype = 'drop'\n";
+        const MAP: &str = "[tenants]\nzone = 'dns.test'\nmap = 'm'\nsuspended-map = 's'\n";
+        let front = |options: &str| {
+            format!(
+                "[listeners.dns]\naddress = ':0'\nprotocol = 'tcp'\nresolver = 'b'\n{options}\n\
+                 [groups.b]\ntype = 'drop'\n"
+            )
+        };
         let proxy = |id: &str, options: &str| {
             format!("[listeners.{id}]\naddress = ':0'\nprotocol = 'sni-proxy'\n{options}\n")
         };
         let routes = "routes = [{ names = ['.a.example'], servers = ['192.0.2.1'] }]\n";
         let log = proxy("p", &format!("{routes}subscribers = 'log'"));
         let valid = format!("{TENANTS}{log}[passes]\nttl = 60\nfile = 'f'");
+        assert!(build(Config::parse(&valid).unwrap()).is_ok());
+        let trusted = front("proxy-protocol = true\ntrusted-proxy = ['192.0.2.1']");
+        let valid = format!("{MAP}{log}{trusted}");
         assert!(build(Config::parse(&valid).unwrap()).is_ok());
         let everything = "routes = [{ servers = ['192.0.2.1'] }]\nsubscribers = 'log'";
         let enforce = proxy("q", &format!("{routes}subscribers = 'enforce'"));
@@ -2212,6 +2250,25 @@ mod tests {
                 "without a route with names",
             ),
             (format!("{TENANTS}{log}{enforce}"), "must be the same"),
+            (
+                format!("{MAP}{log}[groups.b]\ntype = 'drop'"),
+                "or nobody gets a pass",
+            ),
+            (
+                format!("{MAP}{log}{}", front("proxy-protocol = true")),
+                "or nobody gets a pass",
+            ),
+            (
+                format!("{MAP}{log}{}", front("trusted-proxy = ['192.0.2.1']")),
+                "without proxy-protocol",
+            ),
+            (
+                format!(
+                    "{MAP}{log}{}",
+                    front("proxy-protocol = true\ntrusted-proxy = []")
+                ),
+                "trusted-proxy is empty",
+            ),
             (
                 format!("{LISTENER}\n[groups.b]\ntype = 'drop'\n{log}"),
                 "needs [tenants]",

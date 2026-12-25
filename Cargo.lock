@@ -2564,6 +2564,7 @@ dependencies = [
  "rcgen 0.14.12",
  "rdns-core",
  "rdns-dtls",
+ "rdns-proxy-protocol",
  "reqwest",
  "rustls",
  "rustls-native-certs",
