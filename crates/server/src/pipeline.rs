@@ -131,12 +131,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         alternatives: HashSet::new(),
     };
     if let Some(options) = config.alerts {
-        let has_api = |listener: &config::Listener| {
-            matches!(listener, config::Listener::Admin { api: Some(_), .. })
-        };
+        let has_api = |listener: &config::Listener| matches!(listener, config::Listener::Admin { api, panel, .. } if api.is_some() || *panel);
         ensure!(
             options.telegram.is_some() || config.listeners.values().any(has_api),
-            "[alerts] has no effect without [alerts.telegram] or an admin listener with api"
+            "[alerts] has no effect without [alerts.telegram] or an admin listener with api or panel"
         );
         // Without any of them, it is at least that of the whole system.
         let panel = config.panel.as_ref().map(|panel| &panel.file);

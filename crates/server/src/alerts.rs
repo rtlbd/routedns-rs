@@ -1516,6 +1516,10 @@ mod tests {
         let nowhere = text.replace("api = ", "#");
         let error = build(Config::parse(&nowhere).unwrap()).err().unwrap();
         assert!(error.to_string().contains("[alerts] has no effect"));
+        // The panel shows them, too, but isn't configured here.
+        let panel = text.replace("api = ", "panel = true\n#");
+        let error = build(Config::parse(&panel).unwrap()).err().unwrap();
+        assert!(!format!("{error:#}").contains("[alerts]"), "{error:#}");
     }
 
     #[test]

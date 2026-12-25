@@ -369,8 +369,8 @@ server, ask both, since each only knows its own part.
 
 ## Alerts
 
-The server can tell you about trouble before your customers do, with Telegram
-and in the [admin API](#admin-api):
+The server can tell you about trouble before your customers do, with Telegram,
+in the [admin API](#admin-api) and in the [panel](#panel):
 
 ```toml
 [alerts]
