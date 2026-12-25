@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -548,6 +549,256 @@ def device_report(lab, check):
     check("doesn't log the key or the URL", lambda: "s3cret" in log or "v2/bind" in log, False)
 
 
+def admin_api(lab, check):
+    """Not an example: what the admin panel uses."""
+    api = Customers()
+    api.set(acme=9999, late=-60, other=9999)
+    keys = {"ADMIN_KEY": "k" * 32, "READ_KEY": "r" * 32}
+    dot = 'protocol = "dot"\nresolver = "active"\n' + lab.tls + 'tenant-from-sni = true\ninactive-resolver = "active"\n'
+    config = (
+        f'[tenants]\nzone = "dns.test"\nmap = "{lab.path}/panel.map"\nsuspended-map = "{lab.path}/panel-suspended.map"\n'
+        f'[tenants.source]\nurl = "{api.url}"\nkey = "x"\ninterval = 3600\n'
+        f'[bans]\nfile = "{lab.path}/panel-bans.json"\n[device-lock]\n'
+        f'[listeners.dot]\naddress = "127.0.0.1:5561"\n{dot}'
+        '[listeners.sni]\nprotocol = "sni-proxy"\naddress = "127.0.0.1:5563"\nroutes = [{ servers = ["127.0.0.1:5564"] }]\n'
+        f'[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5562"\n{lab.tls}'
+        'api = { key = "${ADMIN_KEY}", read-key = "${READ_KEY}" }\n'
+        '[groups.active]\ntype = "static-responder"\n'
+    )
+    lab.resolver("admin-api", config, env=keys)
+    lab.wait_for(5561, 5562, 5563)
+    trust = ssl.create_default_context(cafile=lab.ca)
+
+    def call(method, path, body=None, key=keys["ADMIN_KEY"]):
+        """The status and the answer."""
+        data = body.encode() if body is not None else None
+        url = f"https://127.0.0.1:5562/api/v1/{path}"
+        request = urllib.request.Request(url, data, {"X-API-Key": key} if key else {}, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5, context=trust) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    def connect(tenant="acme"):
+        stream = trust.wrap_socket(socket.create_connection(("127.0.0.1", 5561), 3), server_hostname=f"{tenant}.dns.test")
+        query = make_query("a.test")
+        stream.sendall(struct.pack("!H", len(query)) + query)
+        if not stream.recv(4096):
+            raise ConnectionError("no answer")
+        return stream
+
+    def is_closed(stream):
+        """Long before the server closes it for being idle."""
+        try:
+            stream.settimeout(3)
+            return stream.recv(1) == b""
+        except TimeoutError:
+            return False
+        except OSError:
+            return True
+
+    def is_refused(tenant="acme"):
+        try:
+            connect(tenant).close()
+            return False
+        except OSError:
+            return True
+
+    for key, expected in ((None, 401), ("wrong", 401), (keys["READ_KEY"], 200)):
+        check(f"status with key {str(key)[:5]}", lambda: call("GET", "status", key=key)[0], expected)
+    changes = [("POST", "tenants/acme/suspend"), ("PUT", "bans/192.0.2.1"), ("DELETE", "tenants/acme/devices"), ("POST", "tenants/refresh")]
+    check("counts wrong keys", lambda: call("GET", "metrics")[1]["routedns.listener.admin.denied"], 2)
+    check("the other key changes nothing", lambda: {call(*c, key=keys["READ_KEY"])[0] for c in changes}, {403})
+    check("wrong requests", lambda: [
+        call("GET", "nothing")[0], call("POST", "status")[0], call("GET", "tenants/nobody")[0], call("POST", "tenants/nobody/suspend")[0],
+        call("POST", "tenants/a%0Ab/unsuspend")[0], call("PUT", "bans/nonsense")[0], call("PUT", "bans/192.0.2.1", '{"second": 1}')[0],
+        call("PUT", "bans/192.0.2.1", '{"seconds": 0}')[0], call("DELETE", "tenants/acme/devices/0")[0],
+    ], [404, 405, 404, 404, 404, 400, 400, 400, 404])
+    check("no files yet", lambda: [f.name for f in lab.path.glob("panel-*")], [])
+
+    stream = connect()
+    status = call("GET", "status")[1]
+    check("status", lambda: (status["tenants"], status["connections"], status["bans"], status["device_lock"]),
+          ({"active": 2, "inactive": 1, "suspended": 0}, 1, 0, {"devices": 3, "ttl": 600}))
+    check("time of the list", lambda: status["tenants_updated_at"][:4], time.strftime("%Y", time.gmtime()))
+    check("tenants", lambda: call("GET", "tenants")[1]["tenants"], [
+        {"code": "acme", "status": "active", "connections": 1, "devices": 1},
+        {"code": "late", "status": "inactive", "connections": 0, "devices": 0},
+        {"code": "other", "status": "active", "connections": 0, "devices": 0},
+    ])
+    tenant = call("GET", "tenants/ACME")[1]
+    check("a tenant", lambda: [(c["ip"], c["listener"]) for c in tenant["connections"]], [("127.0.0.1", "dot")])
+    check("a device", lambda: [(d["ip"], d["connections"], d["expires_in"]) for d in tenant["devices"]], [("127.0.0.1", 1, None)])
+    check("remove the device", lambda: (call("DELETE", f"tenants/acme/devices/{tenant['devices'][0]['id']}"), is_closed(stream)), ((200, {"removed": 1}), True))
+
+    stream, other = connect(), connect("other")
+    check("suspend", lambda: call("POST", "tenants/acme/suspend"), (200, {"code": "acme", "status": "suspended"}))
+    check("closes the connection", lambda: (is_closed(stream), is_refused(), is_refused("other")), (True, True, False))
+    other.close()
+    check("unsuspend", lambda: (call("POST", "tenants/acme/unsuspend")[1]["status"], is_refused()), ("active", False))
+
+    api.set(acme=9999, new=9999)
+    check("a new tenant", lambda: (is_refused("new"), call("POST", "tenants/refresh")[0], is_refused("new")), (True, 200, False))
+    check("is asked for once", lambda: len(api.requests), 2)
+    api.answer = 500, "oops"
+    check("refresh without the other API", lambda: call("POST", "tenants/refresh")[0], 502)
+
+    site = socket.create_server(("127.0.0.1", 5564))
+    tunnel, hello = socket.create_connection(("127.0.0.1", 5563), 3), ssl.MemoryBIO()
+    try:
+        trust.wrap_bio(ssl.MemoryBIO(), hello, server_hostname="a.test").do_handshake()
+    except ssl.SSLWantReadError:
+        tunnel.sendall(hello.read())
+    held = site.accept()[0]
+    stream = connect()
+    check("ban", lambda: call("PUT", "bans/127.0.0.1", '{"reason": "test", "seconds": 3600}')[0], 200)
+    check("closes connections and tunnels", lambda: (is_closed(stream), is_closed(tunnel), is_refused()), (True, True, True))
+    held.close()
+    site.close()
+    check("ban with IPv6", lambda: call("PUT", "bans/2001%3Adb8%3A%3A1")[0], 200)
+    check("bans", lambda: [(b["ip"], b["reason"], b["expires_at"] is None) for b in call("GET", "bans")[1]["bans"]],
+          [("127.0.0.1", "test", False), ("2001:db8::1", "", True)])
+    call("POST", "tenants/new/suspend")
+
+    server = lab.processes.pop("admin-api")
+    server.terminate()
+    server.wait(10)
+    lab.resolver("admin-api", config, env=keys)
+    lab.wait_for(5562)
+    check("keeps the changes after a restart", lambda: (len(call("GET", "bans")[1]["bans"]), call("GET", "tenants/new")[1]["status"]), (2, "suspended"))
+    check("unban", lambda: (call("DELETE", "bans/127.0.0.1")[0], is_refused()), (200, False))
+    log = (lab.path / "admin-api.log").read_text()
+    check("logs changes", lambda: "suspend tenant acme" in log and "unban 127.0.0.1" in log, True)
+    check("doesn't log the keys", lambda: any(key in log for key in keys.values()), False)
+
+
+class Pages:
+    """A site with lists. Those that are missing are an error."""
+
+    def __init__(self, **pages):
+        self.pages = pages
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                page = site.pages.get(self.path[1:])
+                self.send_response(200 if page else 404)
+                self.end_headers()
+                self.wfile.write((page or "").encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def admin_lists(lab, check):
+    """Not an example: lists that the admin panel adds, while others ask."""
+    site = Pages(ads="||ads.test^\n||shop.test^\n", hosts="0.0.0.0 bad.test\n", good="shop.test\nfixed.test\n", page="<!DOCTYPE html>\n<p>\nads.test\n")
+    key = "k" * 32
+    config = (
+        '[listeners.udp]\nprotocol = "udp"\naddress = "127.0.0.1:5565"\nresolver = "lists"\n'
+        f'[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5566"\napi = {{ key = "{key}", read-key = "{"r" * 32}" }}\n'
+        f'[groups.lists]\ntype = "blocklist-v2"\nresolvers = ["cache"]\nlists-file = "{lab.path}/panel-lists.json"\n'
+        'blocklist-format = "domain"\nblocklist = ["fixed.test"]\n'
+        '[groups.cache]\ntype = "cache"\nresolvers = ["answer"]\nbackend = { type = "memory", size = 100 }\n'
+        '[groups.answer]\ntype = "static-responder"\nanswer = ["IN A 192.0.2.1"]\n'
+    )
+    lab.resolver("admin-lists", config)
+    lab.wait_for(5566)
+
+    def call(method, path="lists", key=key, **body):
+        data = json.dumps(body).encode() if body else None
+        request = urllib.request.Request(f"http://127.0.0.1:5566/api/v1/{path}", data, {"X-API-Key": key}, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    def blocked(*names):
+        """Which of these are blocked."""
+        return [name for name in names if ask_udp(5565, f"{name}.test")[0] == NXDOMAIN]
+
+    def add(kind, page, format):
+        return call("POST", kind=kind, source=f"{site.url}/{page}", name=page, format=format)
+
+    names = ("ads", "bad", "shop", "fixed", "other")
+    check("only the configuration", lambda: (blocked(*names), [(s["id"], s["name"], s["rules"]) for s in call("GET")[1]["lists"]]), (["fixed"], [(None, "lists", 1)]))
+    check("wrong requests", lambda: [
+        call("POST")[0], call("POST", kind="block", source="http://a.test/x")[0], call("POST", kind="x", source=f"{site.url}/ads")[0],
+        add("block", "missing", "adblock")[0], add("block", "page", "adblock")[0], add("block", "ads", "hosts")[0],
+        call("PATCH", "lists/0", enabled=False)[0], call("DELETE", "lists/0")[0], call("POST", "lists/0/refresh")[0], call("PUT")[0],
+        call("POST", key="r" * 32, kind="block", source=f"{site.url}/ads")[0], call("GET", key="r" * 32)[0],
+    ], [400, 400, 400, 502, 502, 502, 404, 404, 404, 405, 403, 200])
+    check("the reason", lambda: ("404" in add("block", "missing", "adblock")[1]["error"], "web page" in add("block", "page", "adblock")[1]["error"]), (True, True))
+    check("nothing was added", lambda: (blocked(*names), (lab.path / "panel-lists.json").exists()), (["fixed"], False))
+
+    check("names count more than the configuration", lambda: (
+        call("POST", "names", name="fixed.test", kind="allow")[0], blocked(*names), call("DELETE", "names/fixed.test")[0], blocked(*names),
+    ), (200, [], 200, ["fixed"]))
+
+    status, ads = add("block", "ads", "adblock")
+    check("add a list", lambda: (status, ads["rules"], ads["enabled"], ads["error"]), (200, 2, True, None))
+    # The answers were in the cache.
+    check("applies at once", lambda: blocked(*names), ["ads", "shop", "fixed"])
+    check("not twice", lambda: add("block", "ads", "adblock")[0], 409)
+    hosts = add("block", "hosts", "hosts")[1]
+    good = add("allow", "good", "domain")[1]
+    check("with an allowlist", lambda: blocked(*names), ["ads", "bad"])
+    check("disable and enable", lambda: (
+        call("PATCH", f"lists/{good['id']}", enabled=False)[1]["enabled"], blocked(*names),
+        call("PATCH", f"lists/{good['id']}", enabled=True)[1]["enabled"], blocked(*names),
+    ), (False, ["ads", "bad", "shop", "fixed"], True, ["ads", "bad"]))
+    check("rename", lambda: call("PATCH", f"lists/{ads['id']}", name="বিজ্ঞাপন")[1]["name"], "বিজ্ঞাপন")
+
+    site.pages["ads"] = "||other.test^\n"
+    check("refresh", lambda: (call("POST", f"lists/{ads['id']}/refresh")[1]["rules"], blocked(*names)), (1, ["bad", "other"]))
+    site.pages.clear()
+    check("refresh without the site", lambda: (call("POST", f"lists/{ads['id']}/refresh")[0], blocked(*names)), (502, ["bad", "other"]))
+    check("shows the problem", lambda: [(s["name"], bool(s["error"])) for s in call("GET")[1]["lists"]][1:], [("বিজ্ঞাপন", True), ("hosts", False), ("good", False)])
+    call("PATCH", f"lists/{hosts['id']}", enabled=False)
+
+    def name(name, kind, **more):
+        return call("POST", "names", name=name, kind=kind, **more)[1]
+
+    def reason(name):
+        found = call("GET", f"check?name={urllib.parse.quote(name)}")[1]
+        return found["blocked"], found["by"], found["list"], found["rule"]
+
+    forms = ("example", "a.b.hell.example", "HELL.Example", "xexample")
+    check("block a name", lambda: (name("https://www.Example.TEST/x", "block")["name"], name("*.example.test", "block")["name"], blocked(*forms)),
+          ("*.www.example.test", "*.example.test", list(forms[:3])))
+    check("no exception below it", lambda: (name("*.hell.example.test", "allow")["covered_by"], blocked(*forms)), ("*.example.test", list(forms[:3])))
+    check("also for other types", lambda: ask_udp(5565, "x.hell.example.test", kind=65)[0], NXDOMAIN)
+    check("names count more than lists", lambda: (
+        name("fixed.test", "allow")["kind"], name("bad.test", "allow", note="x")["note"], name("shop.test", "block")["kind"], blocked(*names),
+    ), ("allow", "x", "block", ["shop", "other"]))
+    check("why", lambda: [reason(n) for n in ("a.shop.test", "*.fixed.test", "nothing.test")],
+          [(True, "names", None, "*.shop.test"), (False, "names", None, "*.fixed.test"), (False, None, None, None)])
+    call("DELETE", "names/shop.test")
+    call("DELETE", "names/%2A.fixed.test")
+    check("why, from the lists", lambda: [reason(n) for n in ("shop.test", "fixed.test", "other.test")],
+          [(False, "allowlist", "good", ".shop.test"), (False, "allowlist", "good", ".fixed.test"), (True, "blocklist", "বিজ্ঞাপন", "||other.test^")])
+    check("wrong names", lambda: [
+        call("POST", "names", name=n, kind="block")[0] for n in ("test", "*", "a*.b.test", "192.0.2.1", "")
+    ] + [call("DELETE", "names/none.test")[0], call("GET", "check")[0], call("POST", "names", key="r" * 32, name="a.test", kind="block")[0], call("PUT", "names")[0]],
+          [400] * 5 + [404, 400, 403, 405])
+
+    server = lab.processes.pop("admin-lists")
+    server.terminate()
+    server.wait(10)
+    lab.resolver("admin-lists", config)
+    lab.wait_for(5566)
+    check("the same after a restart without the site", lambda: (blocked(*names), [s["enabled"] for s in call("GET")[1]["lists"]], blocked(*forms), [n["name"] for n in call("GET", "names")[1]["names"]]),
+          (["other"], [True, True, False, True], list(forms[:3]), ["*.bad.test", "*.example.test", "*.hell.example.test", "*.www.example.test"]))
+    check("remove", lambda: ([call("DELETE", f"lists/{s['id']}")[0] for s in (ads, hosts, good)], blocked(*names)), ([200] * 3, ["fixed"]))
+    check("leaves no copies", lambda: list((lab.path / "panel-lists.copies").iterdir()), [])
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -597,12 +848,12 @@ def behind_tcp(at):
 def main():
     report = Report()
     environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
-    environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key", "BIND_BASE_URL": "https://api.example/"}
+    environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key", "BIND_BASE_URL": "https://api.example/", "ADMIN_KEY": "k" * 32}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

@@ -160,6 +160,8 @@ async fn connection(
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let client = listener.client(address.ip());
+    let shutdown = shutdown.child_token();
+    let _tracked = listener.track(&client, &shutdown);
     let (stream, closed) = session.into_stream();
     let (read, write) = split(stream);
     let input = Input::new(read);

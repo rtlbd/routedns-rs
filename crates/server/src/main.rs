@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use routedns_rs::VERSION;
 use routedns_rs::config::Config;
 use routedns_rs::pipeline;
 use routedns_rs::proxy::ProxyListener;
@@ -22,11 +23,6 @@ use tracing_subscriber::EnvFilter;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Set by the image build.
-const VERSION: &str = match option_env!("ROUTEDNS_RS_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
 
 /// Multi-tenant DNS resolver.
 #[derive(Parser)]

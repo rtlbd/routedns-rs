@@ -17,6 +17,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::api::{self, Api};
+use crate::reload;
 use crate::tenants::{entries, is_code};
 
 const MAX_SIZE: usize = 64 << 20;
@@ -46,6 +47,7 @@ pub struct Source {
     written: tokio::sync::Mutex<(String, bool)>,
     /// What was wrong with the last list, to say it only once.
     problems: Mutex<Vec<String>>,
+    updating: tokio::sync::Mutex<()>,
     has_failed: AtomicBool,
     /// When it worked last, as a Unix time.
     updated: Counter,
@@ -91,6 +93,7 @@ impl Source {
             tenants: Mutex::default(),
             written: tokio::sync::Mutex::new((String::new(), true)),
             problems: Mutex::default(),
+            updating: tokio::sync::Mutex::default(),
             has_failed: AtomicBool::new(false),
             updated: metrics.counter("tenants.source.updated"),
             failures: metrics.counter("tenants.source.failure"),
@@ -106,10 +109,12 @@ impl Source {
     }
 
     /// Gets the list. If that fails, the previous one stays.
-    pub(crate) async fn update(&self) {
+    pub(crate) async fn update(&self) -> anyhow::Result<()> {
+        // An older answer must not replace a newer one.
+        let _updating = self.updating.lock().await;
         let result = self.try_update().await;
         let failed_before = self.has_failed.swap(result.is_err(), Ordering::Relaxed);
-        match result {
+        match &result {
             Ok(()) if failed_before => info!("the list of tenants is up to date again"),
             Ok(()) => {}
             Err(error) => {
@@ -120,6 +125,7 @@ impl Source {
                 }
             }
         }
+        result
     }
 
     async fn try_update(&self) -> anyhow::Result<()> {
@@ -202,11 +208,7 @@ impl Source {
             map(tenants, Timestamp::now())
         };
         if *written != (text.clone(), true) {
-            let temporary = path.with_extension("tmp");
-            let result = match tokio::fs::write(&temporary, &text).await {
-                Ok(()) => tokio::fs::rename(&temporary, path).await,
-                error => error,
-            };
+            let result = reload::replace(path, &text).await;
             // Tenants can still be served, but not after a restart without the
             // API.
             if let Err(error) = &result

@@ -1,6 +1,7 @@
 //! Limits how many devices use one tenant, like `ip_lock.lua` in HAProxy.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,27 @@ struct Place {
     reported: Option<Instant>,
 }
 
+/// A device, as the admin API shows it.
+pub(crate) struct Listed {
+    pub id: String,
+    pub address: IpAddr,
+    pub connections: usize,
+    /// `None` while it is connected.
+    pub expires_in: Option<Duration>,
+}
+
+/// Names a device in the admin API. It is the same as long as the server runs.
+fn id(device: &Device) -> String {
+    let mut hasher = DefaultHasher::new();
+    device.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 impl Place {
+    fn is_taken(&self, now: Instant) -> bool {
+        !self.connections.is_empty() || self.until > now
+    }
+
     /// Unless that was done a short time ago.
     fn report(
         &mut self,
@@ -120,7 +141,7 @@ impl DeviceLock {
         let device = (client_network(address), fingerprint);
         let mut tenants = self.tenants.lock().unwrap();
         let places = tenants.entry(tenant.clone()).or_default();
-        places.retain(|_, place| !place.connections.is_empty() || place.until > now);
+        places.retain(|_, place| place.is_taken(now));
         if !places.contains_key(&device) && places.len() >= self.devices {
             return None;
         }
@@ -141,6 +162,60 @@ impl DeviceLock {
             device,
             number,
         })
+    }
+
+    /// How many devices a tenant may have, and how long they keep a place.
+    pub(crate) fn limits(&self) -> (usize, Duration) {
+        (self.devices, self.ttl)
+    }
+
+    /// How many places of each tenant are taken.
+    pub(crate) fn count(&self) -> HashMap<TenantId, usize> {
+        let now = Instant::now();
+        let tenants = self.tenants.lock().unwrap();
+        let counts = tenants.iter().map(|(tenant, places)| {
+            let taken = places.values().filter(|place| place.is_taken(now));
+            (tenant.clone(), taken.count())
+        });
+        counts.collect()
+    }
+
+    /// The devices of a tenant that have a place.
+    pub(crate) fn list(&self, tenant: &TenantId) -> Vec<Listed> {
+        let now = Instant::now();
+        let tenants = self.tenants.lock().unwrap();
+        let places = tenants.get(tenant).into_iter().flatten();
+        let mut devices: Vec<_> = places
+            .filter(|(_, place)| place.is_taken(now))
+            .map(|(device, place)| Listed {
+                id: id(device),
+                address: place.address,
+                connections: place.connections.len(),
+                expires_in: place
+                    .connections
+                    .is_empty()
+                    .then(|| place.until.saturating_duration_since(now)),
+            })
+            .collect();
+        devices.sort_by(|a, b| (a.address, &a.id).cmp(&(b.address, &b.id)));
+        devices
+    }
+
+    /// Frees the place of one device, and closes its connections. Returns
+    /// whether it had one.
+    pub(crate) fn remove(&self, tenant: &TenantId, device: &str) -> bool {
+        let mut tenants = self.tenants.lock().unwrap();
+        let Some(places) = tenants.get_mut(tenant) else {
+            return false;
+        };
+        let known = places.keys().find(|known| id(known) == device).cloned();
+        let Some(place) = known.and_then(|known| places.remove(&known)) else {
+            return false;
+        };
+        for close in place.connections.values() {
+            close.cancel();
+        }
+        true
     }
 
     /// Frees all places of a tenant and closes the connections, so that its
@@ -241,6 +316,28 @@ mod tests {
         assert!(enter(&lock, 2, 1, now + TTL - Duration::from_secs(1)).is_none());
         assert!(enter(&lock, 1, 1, now + Duration::from_secs(1)).is_some());
         assert!(enter(&lock, 2, 1, now + TTL * 2).is_some());
+    }
+
+    #[test]
+    fn lists_and_removes_devices() {
+        let lock = Arc::new(DeviceLock::new(3, TTL));
+        let (a, now) = (tenant("a"), Instant::now());
+        let close = CancellationToken::new();
+        let address = IpAddr::from([192, 0, 2, 1]);
+        let first = lock.enter(&a, address, Fingerprint("1".into()), close.clone());
+        drop(enter(&lock, 2, 1, now));
+        let list = lock.list(&a);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].address, list[0].connections), (address, 1));
+        assert!(list[0].expires_in.is_none());
+        assert!(list[1].connections == 0 && list[1].expires_in > Some(TTL / 2));
+        assert_eq!(lock.count(), HashMap::from([(a.clone(), 2)]));
+
+        assert!(!lock.remove(&a, "0") && !lock.remove(&tenant("b"), &list[0].id));
+        assert!(lock.remove(&a, &list[0].id) && close.is_cancelled());
+        assert!(!lock.remove(&a, &list[0].id));
+        drop(first);
+        assert_eq!(lock.list(&a).len(), 1);
     }
 
     #[test]

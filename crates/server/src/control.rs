@@ -1,0 +1,426 @@
+//! The API of the admin panel, for listeners with `protocol = "admin"`.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::HeaderMap;
+use hyper::{Method, Request, StatusCode};
+use jiff::{SignedDuration, Timestamp};
+use rdns_core::TenantId;
+use rdns_core::metrics::{Counter, Metrics};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tracing::{info, warn};
+
+use crate::admin::is_same;
+use crate::bans::Bans;
+use crate::device_lock::DeviceLock;
+use crate::managed_lists::{ListError, ManagedLists};
+use crate::sessions::Sessions;
+use crate::tenants::{Status, Tenants};
+
+/// How the paths start.
+pub(crate) const PREFIX: &str = "/api/v1/";
+const MAX_BODY: usize = 16 << 10;
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_REASON: usize = 200;
+/// Nobody can guess longer ones.
+pub const MIN_KEY: usize = 32;
+
+/// What the API can show and change.
+pub struct Control {
+    /// Allows everything.
+    pub key: String,
+    /// Doesn't allow changes.
+    pub read_key: Option<String>,
+    pub tenants: Option<Arc<Tenants>>,
+    pub bans: Option<Arc<Bans>>,
+    pub lists: Option<Arc<ManagedLists>>,
+    pub device_lock: Option<Arc<DeviceLock>>,
+    pub sessions: Arc<Sessions>,
+    pub metrics: Arc<Metrics>,
+    pub started: Timestamp,
+    /// Requests without a valid key.
+    pub denied: Counter,
+}
+
+type Answer = Result<Value, (StatusCode, String)>;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewBan {
+    #[serde(default)]
+    reason: String,
+    /// Without it, the ban doesn't end.
+    seconds: Option<u32>,
+}
+
+fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
+    (status, text.to_owned())
+}
+
+fn failure(error: &anyhow::Error) -> (StatusCode, String) {
+    warn!("the admin API can't make a change: {error:#}");
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+}
+
+/// Finishes what concerns the lists also if the client doesn't wait for it.
+async fn finish<T: Send + 'static>(
+    change: impl Future<Output = Result<T, ListError>> + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    let result = tokio::spawn(change).await;
+    let result = result.unwrap_or_else(|error| Err(ListError::Failed(error.into())));
+    result.map_err(|error| {
+        let status = match &error {
+            ListError::Missing => StatusCode::NOT_FOUND,
+            ListError::Exists => StatusCode::CONFLICT,
+            ListError::Invalid(_) => StatusCode::BAD_REQUEST,
+            ListError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+            ListError::Failed(error) => return failure(error),
+        };
+        (status, error.to_string())
+    })
+}
+
+impl Control {
+    pub(crate) async fn respond(
+        &self,
+        request: Request<Incoming>,
+        peer: IpAddr,
+    ) -> (StatusCode, Value) {
+        match self.answer(request, peer).await {
+            Ok(body) => (StatusCode::OK, body),
+            Err((status, text)) => (status, json!({ "error": text })),
+        }
+    }
+
+    async fn answer(&self, request: Request<Incoming>, peer: IpAddr) -> Answer {
+        let (head, body) = request.into_parts();
+        self.authorize(&head.method, &head.headers)?;
+        let path = head.uri.path().strip_prefix(PREFIX).unwrap_or_default();
+        // Clients may encode the address in a path.
+        let path = path.replace("%3A", ":").replace("%3a", ":");
+        let path = path.replace("%2A", "*").replace("%2a", "*");
+        let path: Vec<_> = path.split('/').collect();
+        let change = |what: &str| info!(%peer, "admin API: {what}");
+        let method = head.method.as_str();
+        match (method, path.as_slice()) {
+            ("GET", ["status"]) => Ok(self.status()),
+            ("GET", ["metrics"]) => Ok(self.metrics.to_json()),
+            ("GET", ["tenants"]) => self.list_tenants(),
+            ("POST", ["tenants", "refresh"]) => {
+                change("refresh the tenants");
+                let result = self.tenants()?.refresh().await;
+                result.map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+                Ok(json!({ "status": "ok" }))
+            }
+            ("GET", ["tenants", code]) => {
+                let (tenant, status) = self.tenant(code)?;
+                Ok(self.show(&tenant, status))
+            }
+            ("POST", ["tenants", code, action @ ("suspend" | "unsuspend")]) => {
+                let suspend = *action == "suspend";
+                let tenants = self.tenants()?;
+                let tenant = if suspend {
+                    self.tenant(code)?.0
+                } else {
+                    // It may have been removed from the list since.
+                    tenant_id(code)?
+                };
+                let result = tenants.suspend(&tenant, suspend).await;
+                result.map_err(|error| failure(&error))?;
+                change(&format!("{action} tenant {}", tenant.as_str()));
+                Ok(json!({ "code": tenant.as_str(), "status": tenants.status(&tenant).map(name) }))
+            }
+            ("DELETE", ["tenants", code, "devices"]) => {
+                let (tenant, _) = self.tenant(code)?;
+                let removed = self.devices()?.reset(&tenant).len();
+                change(&format!("remove the devices of tenant {}", tenant.as_str()));
+                Ok(json!({ "removed": removed }))
+            }
+            ("DELETE", ["tenants", code, "devices", id]) => {
+                let (tenant, _) = self.tenant(code)?;
+                if !self.devices()?.remove(&tenant, id) {
+                    return Err(error(StatusCode::NOT_FOUND, "no such device"));
+                }
+                change(&format!("remove a device of tenant {}", tenant.as_str()));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("GET", ["bans"]) => self.list_bans(),
+            ("PUT", ["bans", address]) => {
+                let (bans, address) = (self.bans()?, ip(address)?);
+                let ban = read_ban(body).await?;
+                let duration = ban.seconds.map(|s| SignedDuration::from_secs(s.into()));
+                let result = bans.ban(address, &ban.reason, duration).await;
+                result.map_err(|error| failure(&error))?;
+                change(&format!("ban {address}"));
+                Ok(json!({ "ip": address, "banned": true }))
+            }
+            ("DELETE", ["bans", address]) => {
+                let (bans, address) = (self.bans()?, ip(address)?);
+                let result = bans.unban(address).await;
+                result.map_err(|error| failure(&error))?;
+                change(&format!("unban {address}"));
+                Ok(json!({ "ip": address, "banned": false }))
+            }
+            ("GET", ["names"]) => {
+                let lists = self.lists()?.clone();
+                let names = finish(async move { lists.list_names() }).await?;
+                Ok(json!({ "names": names }))
+            }
+            ("POST", ["names"]) => {
+                let lists = self.lists()?.clone();
+                let new = read(body).await?;
+                let own = finish(async move { lists.set_name(new).await }).await?;
+                change(&format!("{:?} {}", own.kind, own.name).to_lowercase());
+                Ok(json!(own))
+            }
+            ("DELETE", ["names", name]) => {
+                let (lists, owned) = (self.lists()?.clone(), (*name).to_owned());
+                finish(async move { lists.remove_name(&owned).await }).await?;
+                change(&format!("remove name {name}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("GET", ["check"]) => {
+                let query = head.uri.query().unwrap_or_default().as_bytes();
+                let mut query = form_urlencoded::parse(query);
+                let name = query.find_map(|(key, value)| (key == "name").then_some(value));
+                let name = name.unwrap_or_default().into_owned();
+                let lists = self.lists()?.clone();
+                Ok(json!(finish(async move { lists.check(&name) }).await?))
+            }
+            ("GET", ["lists"]) => {
+                let lists = self.lists()?.clone();
+                let lists = finish(async move { lists.list() }).await?;
+                Ok(json!({ "lists": lists }))
+            }
+            ("POST", ["lists"]) => {
+                let lists = self.lists()?.clone();
+                let new = read(body).await?;
+                let list = finish(async move { lists.add(new).await }).await?;
+                change(&format!("add list {:?}", list.name));
+                Ok(json!(list))
+            }
+            ("PATCH", ["lists", id]) => {
+                let (lists, id) = (self.lists()?.clone(), (*id).to_owned());
+                let new = read(body).await?;
+                let list = finish(async move { lists.change(&id, new).await }).await?;
+                let state = if list.enabled { "enabled" } else { "disabled" };
+                change(&format!("change list {:?}, now {state}", list.name));
+                Ok(json!(list))
+            }
+            ("DELETE", ["lists", id]) => {
+                let (lists, owned) = (self.lists()?.clone(), (*id).to_owned());
+                finish(async move { lists.remove(&owned).await }).await?;
+                change(&format!("remove list {id}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("POST", ["lists", id, "refresh"]) => {
+                let (lists, id) = (self.lists()?.clone(), (*id).to_owned());
+                let list = finish(async move { lists.update(&id).await }).await?;
+                change(&format!("refresh list {:?}", list.name));
+                Ok(json!(list))
+            }
+            (
+                _,
+                ["status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check"]
+                | ["tenants" | "bans" | "lists" | "names", _]
+                | ["lists", _, "refresh"]
+                | ["tenants", _, "suspend" | "unsuspend" | "devices"]
+                | ["tenants", _, "devices", _],
+            ) => Err(error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
+            _ => Err(error(StatusCode::NOT_FOUND, "not found")),
+        }
+    }
+
+    fn authorize(&self, method: &Method, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+        let given = headers.get("x-api-key").map(|key| key.as_bytes());
+        let is_key = |key: &str| given.is_some_and(|given| is_same(given, key.as_bytes()));
+        if is_key(&self.key) {
+            return Ok(());
+        }
+        if !self.read_key.as_deref().is_some_and(is_key) {
+            self.denied.inc();
+            return Err(error(StatusCode::UNAUTHORIZED, "the X-API-Key is wrong"));
+        }
+        if method != Method::GET {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "this key can't change anything",
+            ));
+        }
+        Ok(())
+    }
+
+    fn tenants(&self) -> Result<&Arc<Tenants>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[tenants] isn't configured");
+        self.tenants.as_ref().ok_or_else(missing)
+    }
+
+    fn bans(&self) -> Result<&Arc<Bans>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[bans] isn't configured");
+        self.bans.as_ref().ok_or_else(missing)
+    }
+
+    fn lists(&self) -> Result<&Arc<ManagedLists>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "no group has a lists-file");
+        self.lists.as_ref().ok_or_else(missing)
+    }
+
+    fn devices(&self) -> Result<&Arc<DeviceLock>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[device-lock] isn't configured");
+        self.device_lock.as_ref().ok_or_else(missing)
+    }
+
+    fn tenant(&self, code: &str) -> Result<(TenantId, Status), (StatusCode, String)> {
+        let tenants = self.tenants()?;
+        let tenant = tenant_id(code)?;
+        let status = tenants.status(&tenant);
+        let status = status.ok_or_else(|| error(StatusCode::NOT_FOUND, "no such tenant"))?;
+        Ok((tenant, status))
+    }
+
+    fn status(&self) -> Value {
+        let tenants = self.tenants.as_ref().map(|tenants| {
+            let list = tenants.list();
+            let count = |status| list.iter().filter(|(_, s)| *s == status).count();
+            json!({
+                "active": count(Status::Active),
+                "inactive": count(Status::Inactive),
+                "suspended": count(Status::Suspended),
+            })
+        });
+        let metrics = self.metrics.to_json();
+        let updated = metrics["routedns.tenants.source.updated"].as_i64();
+        let updated = updated.filter(|time| *time > 0);
+        let devices = self.device_lock.as_ref().map(|lock| {
+            let (devices, ttl) = lock.limits();
+            json!({ "devices": devices, "ttl": ttl.as_secs() })
+        });
+        json!({
+            "version": crate::VERSION,
+            "started_at": self.started,
+            "connections": self.sessions.count(),
+            "tenants": tenants,
+            "tenants_updated_at": updated.and_then(|time| Timestamp::from_second(time).ok()),
+            "bans": self.bans.as_ref().map(|bans| bans.list().len()),
+            "device_lock": devices,
+            // For each file, the days until it expires.
+            "certificates": metrics["routedns.certificate.days"],
+        })
+    }
+
+    fn list_tenants(&self) -> Answer {
+        let connections = self.sessions.count_by_tenant();
+        let devices = self.device_lock.as_ref().map(|lock| lock.count());
+        let tenants = self.tenants()?.list().into_iter().map(|(tenant, status)| {
+            let devices = devices.as_ref();
+            json!({
+                "code": tenant.as_str(),
+                "status": name(status),
+                "connections": connections.get(&tenant).copied().unwrap_or_default(),
+                "devices": devices.map(|d| d.get(&tenant).copied().unwrap_or_default()),
+            })
+        });
+        Ok(json!({ "tenants": tenants.collect::<Vec<_>>() }))
+    }
+
+    fn show(&self, tenant: &TenantId, status: Status) -> Value {
+        let sessions = self.sessions.of_tenant(tenant).into_iter();
+        let connections = sessions.map(|session| {
+            json!({
+                "ip": session.address,
+                "listener": *session.listener,
+                "since": session.since,
+            })
+        });
+        let devices = self.device_lock.as_ref().map(|lock| {
+            let devices = lock.list(tenant).into_iter().map(|device| {
+                json!({
+                    "id": device.id,
+                    "ip": device.address,
+                    "connections": device.connections,
+                    // `null` while it is connected.
+                    "expires_in": device.expires_in.map(|time| time.as_secs()),
+                })
+            });
+            devices.collect::<Vec<_>>()
+        });
+        json!({
+            "code": tenant.as_str(),
+            "status": name(status),
+            "connections": connections.collect::<Vec<_>>(),
+            "devices": devices,
+        })
+    }
+
+    fn list_bans(&self) -> Answer {
+        let bans = self.bans()?.list().into_iter().map(|(ip, ban)| {
+            json!({
+                "ip": ip,
+                "reason": ban.reason,
+                "banned_at": ban.since,
+                "expires_at": ban.until,
+            })
+        });
+        Ok(json!({ "bans": bans.collect::<Vec<_>>() }))
+    }
+}
+
+fn name(status: Status) -> &'static str {
+    match status {
+        Status::Active => "active",
+        Status::Inactive => "inactive",
+        Status::Suspended => "suspended",
+    }
+}
+
+/// The codes are written to a file, so only valid ones are accepted.
+fn tenant_id(code: &str) -> Result<TenantId, (StatusCode, String)> {
+    let code = code.to_ascii_lowercase();
+    let is_valid = crate::tenants::is_code(&code);
+    let tenant = TenantId::new(&code).filter(|_| is_valid);
+    tenant.ok_or_else(|| error(StatusCode::NOT_FOUND, "no such tenant"))
+}
+
+fn ip(text: &str) -> Result<IpAddr, (StatusCode, String)> {
+    let address = text.parse::<IpAddr>();
+    let address = address.map_err(|_| error(StatusCode::BAD_REQUEST, "not an IP address"))?;
+    Ok(address.to_canonical())
+}
+
+async fn read_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
+    let body = timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
+    let body = body.map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "the body is missing"))?;
+    let too_large = |_| error(StatusCode::PAYLOAD_TOO_LARGE, "can't read the body");
+    Ok(body.map_err(too_large)?.to_bytes())
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, (StatusCode, String)> {
+    let invalid = |error| (StatusCode::BAD_REQUEST, format!("invalid body: {error}"));
+    serde_json::from_slice(body).map_err(invalid)
+}
+
+async fn read<T: DeserializeOwned>(body: Incoming) -> Result<T, (StatusCode, String)> {
+    parse(&read_body(body).await?)
+}
+
+async fn read_ban(body: Incoming) -> Result<NewBan, (StatusCode, String)> {
+    let invalid = |text: &str| error(StatusCode::BAD_REQUEST, text);
+    let body = read_body(body).await?;
+    if body.is_empty() {
+        return Ok(NewBan::default());
+    }
+    let ban: NewBan = parse(&body)?;
+    if ban.seconds == Some(0) {
+        return Err(invalid("seconds must not be 0"));
+    }
+    if ban.reason.chars().count() > MAX_REASON {
+        return Err(invalid("the reason is too long"));
+    }
+    Ok(ban)
+}

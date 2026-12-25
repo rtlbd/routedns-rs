@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::bans::Bans;
 use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::listener::accept_stream;
+use crate::sessions::Sessions;
 
 const BUFFER: usize = 64 * 1024;
 /// How many addresses of a site to try.
@@ -128,6 +129,7 @@ pub struct ProxyListener {
     pub allowed_net: Vec<IpNet>,
     pub bans: Option<Arc<Bans>>,
     pub connections: Option<Arc<ConnectionLimits>>,
+    pub sessions: Arc<Sessions>,
     pub timeouts: Timeouts,
     /// Connect to sites in local networks as well.
     pub allow_private: bool,
@@ -343,6 +345,8 @@ pub(crate) enum Closed {
     NoLogin,
     #[error("invalid request: {0}")]
     Invalid(&'static str),
+    #[error("the client was banned")]
+    Banned,
 }
 
 impl Closed {
@@ -357,6 +361,7 @@ impl Closed {
             Self::Forbidden => "forbidden",
             Self::Login | Self::NoLogin => "login",
             Self::Invalid(_) => "invalid",
+            Self::Banned => "banned",
         }
     }
 }
@@ -471,6 +476,10 @@ async fn accept<P: Protocol>(proxy: Arc<P>, socket: TcpListener, shutdown: Cance
     }
     let connections = TaskTracker::new();
     while let Some((stream, peer)) = accept_stream(&listener.id, &socket, &shutdown).await {
+        // Listed before it is checked, or else a ban could miss it.
+        let close = CancellationToken::new();
+        let id = listener.id.as_str().into();
+        let tracked = listener.sessions.track(peer.ip(), None, id, close.clone());
         let permit = match listener.admit(peer) {
             Ok(permit) => permit,
             Err(reason) => {
@@ -481,8 +490,11 @@ async fn accept<P: Protocol>(proxy: Arc<P>, socket: TcpListener, shutdown: Cance
         listener.metrics.sessions.inc();
         let (proxy, shutdown) = (proxy.clone(), shutdown.clone());
         connections.spawn(async move {
-            let _permit = permit;
-            let result = proxy.connection(stream, peer, shutdown).await;
+            let (_permit, _tracked) = (permit, tracked);
+            let result = tokio::select! {
+                result = proxy.connection(stream, peer, shutdown) => result,
+                () = close.cancelled() => Err(Closed::Banned),
+            };
             let Err(error) = result else { return };
             let ProxyListener { id, metrics, .. } = proxy.listener();
             metrics.errors.inc(error.reason());

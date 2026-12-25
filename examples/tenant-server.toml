@@ -12,7 +12,8 @@
 #   docker run -d --name dns --restart unless-stopped \
 #     -p 0.0.0.0:853:853/tcp -p 0.0.0.0:853:853/udp \
 #     -p 0.0.0.0:443:443/tcp -p 0.0.0.0:443:443/udp \
-#     -e MAP_BASE_URL -e BIND_BASE_URL -e API_KEY -v dns-data:/data -v "$PWD/certs:/certs:ro" \
+#     -p 127.0.0.1:8443:8443/tcp \
+#     -e MAP_BASE_URL -e BIND_BASE_URL -e API_KEY -e ADMIN_KEY -v dns-data:/data -v "$PWD/certs:/certs:ro" \
 #     -v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro" \
 #     --health-cmd "/routedns-rs --probe 127.0.0.1:853" \
 #     ghcr.io/rtlbd/routedns-rs:latest
@@ -44,6 +45,20 @@ ttl = 600
 [device-lock.report]
 url = "${BIND_BASE_URL}"
 key = "${API_KEY}"
+
+# Changed with the API below. A ban ends all connections of an address.
+[bans]
+file = "/data/bans.json"
+
+# The API for an admin panel. Only programs on this machine reach it with the
+# port above. For a panel elsewhere, publish the port and set allowed-net.
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+# Get a key with: openssl rand -hex 32
+api = { key = "${ADMIN_KEY}" }
 
 [listeners.dot]
 address = ":853"
@@ -84,9 +99,18 @@ server-key = "/certs/privkey.pem"
 
 [groups.active]
 type = "tenant-rate-limiter"
-resolvers = ["cache"]
+resolvers = ["lists"]
 requests = 1000
 window = 60
+
+# For everyone. The API above can add blocklists and allowlists from the web, and
+# switch them on and off. They are kept in this file. Without any, nothing is
+# blocked. This has to be before the cache, so that changes apply at once.
+[groups.lists]
+type = "blocklist-v2"
+resolvers = ["cache"]
+lists-file = "/data/lists.json"
+blocklist-refresh = 86400
 
 # Those who haven't paid stay online, but without Bangladeshi names.
 [groups.expired]

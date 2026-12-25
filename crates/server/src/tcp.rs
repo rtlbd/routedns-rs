@@ -54,14 +54,19 @@ pub(crate) async fn connection(
         }
         client.tenant = tenant(&header)?;
     }
+    let shutdown = shutdown.child_token();
     if tls.is_none() && http.is_none() {
+        let _tracked = listener.track(&client, &shutdown);
         return queries(listener, input, write, client, Channel::Tcp, shutdown).await;
     }
 
     // What was read along with the PROXY header belongs to the next protocol.
     let stream = join(Cursor::new(input.buf).chain(input.read), write);
     match (tls, http) {
-        (None, _) => Http::connection(listener, stream, client, shutdown).await,
+        (None, _) => {
+            let _tracked = listener.track(&client, &shutdown);
+            Http::connection(listener, stream, client, shutdown).await
+        }
         (Some(tls), http) => {
             let (tls, seen) = if listener.device_lock.is_some() {
                 let (tls, seen) = observe(&tls);
@@ -78,10 +83,10 @@ pub(crate) async fn connection(
             listener
                 .identify(&mut client, server_name)
                 .map_err(io::Error::other)?;
-            let shutdown = shutdown.child_token();
             let _counted = listener
                 .count_for_tenant(&client, seen.get(), &shutdown)
                 .map_err(io::Error::other)?;
+            let _tracked = listener.track(&client, &shutdown);
             if http.is_some() {
                 return Http::connection(listener, stream, client, shutdown).await;
             }
