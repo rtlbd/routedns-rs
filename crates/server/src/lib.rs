@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod alerts;
 mod api;
 pub mod bans;
 pub mod bd_lists;
@@ -8,9 +9,11 @@ pub mod connections;
 pub mod control;
 pub mod device_lock;
 pub mod device_report;
+mod diagnose;
 mod dtls;
 pub mod forward_proxy;
 pub mod http;
+pub mod links;
 pub mod listener;
 pub mod managed_lists;
 pub mod odoh;

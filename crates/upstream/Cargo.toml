@@ -20,6 +20,7 @@ ipnet.workspace = true
 odoh-rs.workspace = true
 quinn.workspace = true
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 hickory-proto.workspace = true

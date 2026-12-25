@@ -6,7 +6,7 @@ use std::sync::Arc;
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::HeaderMap;
-use hyper::{Method, Request, StatusCode};
+use hyper::{Method, Request, StatusCode, Uri};
 use jiff::{SignedDuration, Timestamp};
 use rdns_core::TenantId;
 use rdns_core::metrics::{Counter, Metrics};
@@ -17,9 +17,11 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::admin::is_same;
+use crate::alerts::Alerts;
 use crate::bans::Bans;
 use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
+use crate::links::{Contacts, LinkError, Links};
 use crate::managed_lists::{Checked, ListError, ManagedLists};
 use crate::passes::{Mode, Passes};
 use crate::sessions::Sessions;
@@ -30,6 +32,9 @@ pub(crate) const PREFIX: &str = "/api/v1/";
 const MAX_BODY: usize = 16 << 10;
 const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_REASON: usize = 200;
+/// How long a pass is valid that someone gives to an address, in seconds.
+const GUEST: u32 = 60 * 60;
+const MAX_GUEST: u32 = 30 * 24 * 60 * 60;
 /// Nobody can guess longer ones.
 pub const MIN_KEY: usize = 32;
 
@@ -45,7 +50,12 @@ pub struct Control {
     pub bd: Option<Arc<BdLists>>,
     pub device_lock: Option<Arc<DeviceLock>>,
     pub passes: Option<Arc<Passes>>,
+    pub links: Option<Arc<Links>>,
+    pub incoming: Arc<Contacts>,
+    pub alerts: Option<Arc<Alerts>>,
     pub sessions: Arc<Sessions>,
+    /// Whether customers use DNS here, and not only the proxy.
+    pub serves_tenants: bool,
     pub metrics: Arc<Metrics>,
     pub started: Timestamp,
     /// Requests without a valid key.
@@ -63,6 +73,20 @@ struct NewBan {
     seconds: Option<u32>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewGuest {
+    #[serde(default)]
+    note: String,
+    seconds: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLink {
+    encrypted: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewMode {
@@ -76,6 +100,25 @@ fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
 fn failure(error: &anyhow::Error) -> (StatusCode, String) {
     warn!("the admin API can't make a change: {error:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+}
+
+fn link_failure(failure: LinkError) -> (StatusCode, String) {
+    match failure {
+        LinkError::Missing => error(StatusCode::NOT_FOUND, "no such link"),
+        LinkError::NoSecret => {
+            let text = "both servers need the same shared-secret first";
+            error(StatusCode::CONFLICT, text)
+        }
+        LinkError::NoFile => {
+            let text = "[links] needs a file, or else a restart undoes this";
+            error(StatusCode::CONFLICT, text)
+        }
+        LinkError::Unavailable(reason) => {
+            let text = format!("nothing was changed, since that doesn't work: {reason}");
+            (StatusCode::BAD_GATEWAY, text)
+        }
+        LinkError::Failed(error) => self::failure(&error),
+    }
 }
 
 /// Finishes what concerns the lists also if the client doesn't wait for it.
@@ -131,6 +174,11 @@ impl Control {
             ("GET", ["tenants", code]) => {
                 let (tenant, status) = self.tenant(code)?;
                 Ok(self.show(&tenant, status))
+            }
+            ("GET", ["tenants", code, "diagnose"]) => {
+                self.tenants()?;
+                let ip = parameter(&head.uri, "ip").map(|text| self::ip(&text));
+                Ok(self.diagnose(&tenant_id(code)?, ip.transpose()?))
             }
             ("POST", ["tenants", code, action @ ("suspend" | "unsuspend")]) => {
                 let suspend = *action == "suspend";
@@ -191,6 +239,52 @@ impl Control {
                 change(&format!("subscribers: {mode:?}").to_lowercase());
                 Ok(json!({ "mode": mode }))
             }
+            ("PUT", ["passes", address]) => {
+                let (passes, address) = (self.passes()?.clone(), ip(address)?);
+                let guest = read_guest(body).await?;
+                let duration = SignedDuration::from_secs(guest.seconds.unwrap_or(GUEST).into());
+                let giving = async move { passes.invite(address, guest.note, duration).await };
+                let result = tokio::spawn(giving).await;
+                let result = result.unwrap_or_else(|error| Err(error.into()));
+                let pass = result.map_err(|error| failure(&error))?;
+                change(&format!("give {address} a pass until {}", pass.until));
+                Ok(json!(pass))
+            }
+            ("DELETE", ["passes", address]) => {
+                let (passes, address) = (self.passes()?.clone(), ip(address)?);
+                let result = tokio::spawn(async move { passes.uninvite(address).await }).await;
+                let result = result.unwrap_or_else(|error| Err(error.into()));
+                if !result.map_err(|error| failure(&error))? {
+                    let text = "nobody has given this address a pass. \
+                                To stop a customer, suspend the tenant";
+                    return Err(error(StatusCode::NOT_FOUND, text));
+                }
+                change(&format!("end the pass of {address}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("GET", ["links"]) => Ok(json!({
+                "outgoing": self.links.as_ref().map(|links| links.list()).unwrap_or_default(),
+                "incoming": self.incoming.list(),
+            })),
+            ("PATCH", ["links", id]) => {
+                let missing = || error(StatusCode::NOT_FOUND, "[links] isn't configured");
+                let links = self.links.clone().ok_or_else(missing)?;
+                let (NewLink { encrypted }, owned) = (read(body).await?, (*id).to_owned());
+                let changing = tokio::spawn(async move { links.encrypt(&owned, encrypted).await });
+                let result = changing.await;
+                let result = result.unwrap_or_else(|error| Err(LinkError::Failed(error.into())));
+                let link = result.map_err(link_failure)?;
+                change(&format!("link {id}, encrypted: {encrypted}"));
+                Ok(json!(link))
+            }
+            ("GET", ["alerts"]) => Ok(self.alerts()?.overview()),
+            ("POST", ["alerts", "test"]) => {
+                let missing = || error(StatusCode::CONFLICT, "Telegram isn't configured");
+                let result = self.alerts()?.test().await.ok_or_else(missing)?;
+                result.map_err(|reason| (StatusCode::BAD_GATEWAY, reason))?;
+                change("send a test message");
+                Ok(json!({ "status": "ok" }))
+            }
             ("GET", ["names"]) => {
                 let lists = self.lists()?.clone();
                 let names = finish(async move { lists.list_names() }).await?;
@@ -210,11 +304,8 @@ impl Control {
                 Ok(json!({ "removed": 1 }))
             }
             ("GET", ["check"]) => {
-                let query = head.uri.query().unwrap_or_default().as_bytes();
-                let mut query = form_urlencoded::parse(query);
-                let name = query.find_map(|(key, value)| (key == "name").then_some(value));
-                let name = name.unwrap_or_default().into_owned();
-                self.check(name).await
+                let name = parameter(&head.uri, "name");
+                self.check(name.unwrap_or_default()).await
             }
             ("GET", ["bd"]) => Ok(json!(self.bd()?.overview())),
             ("GET", ["bd", "names"]) => {
@@ -309,14 +400,22 @@ impl Control {
                 _,
                 [
                     "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
-                    | "passes",
+                    | "passes" | "links" | "alerts",
                 ]
-                | ["tenants" | "bans" | "lists" | "names", _]
+                | [
+                    "tenants" | "bans" | "lists" | "names" | "links" | "passes",
+                    _,
+                ]
                 | ["lists", _, "refresh"]
+                | ["alerts", "test"]
                 | ["bd", "names" | "lists"]
                 | ["bd", "names" | "lists", _]
                 | ["bd", "lists", _, "refresh"]
-                | ["tenants", _, "suspend" | "unsuspend" | "devices"]
+                | [
+                    "tenants",
+                    _,
+                    "suspend" | "unsuspend" | "devices" | "diagnose",
+                ]
                 | ["tenants", _, "devices", _],
             ) => Err(error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
             _ => Err(error(StatusCode::NOT_FOUND, "not found")),
@@ -400,6 +499,11 @@ impl Control {
     fn passes(&self) -> Result<&Arc<Passes>, (StatusCode, String)> {
         let missing = || error(StatusCode::NOT_FOUND, "no SNI proxy has subscribers");
         self.passes.as_ref().ok_or_else(missing)
+    }
+
+    fn alerts(&self) -> Result<&Arc<Alerts>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[alerts] isn't configured");
+        self.alerts.as_ref().ok_or_else(missing)
     }
 
     fn tenant(&self, code: &str) -> Result<(TenantId, Status), (StatusCode, String)> {
@@ -498,7 +602,7 @@ impl Control {
     }
 }
 
-fn name(status: Status) -> &'static str {
+pub(crate) fn name(status: Status) -> &'static str {
     match status {
         Status::Active => "active",
         Status::Inactive => "inactive",
@@ -512,6 +616,12 @@ fn tenant_id(code: &str) -> Result<TenantId, (StatusCode, String)> {
     let is_valid = crate::tenants::is_code(&code);
     let tenant = TenantId::new(&code).filter(|_| is_valid);
     tenant.ok_or_else(|| error(StatusCode::NOT_FOUND, "no such tenant"))
+}
+
+/// The value after `?key=` or `&key=`.
+fn parameter(uri: &Uri, key: &str) -> Option<String> {
+    let mut query = form_urlencoded::parse(uri.query()?.as_bytes());
+    query.find_map(|(k, value)| (k == key).then(|| value.into_owned()))
 }
 
 fn ip(text: &str) -> Result<IpAddr, (StatusCode, String)> {
@@ -534,6 +644,22 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, (StatusCode, String)> {
 
 async fn read<T: DeserializeOwned>(body: Incoming) -> Result<T, (StatusCode, String)> {
     parse(&read_body(body).await?)
+}
+
+async fn read_guest(body: Incoming) -> Result<NewGuest, (StatusCode, String)> {
+    let body = read_body(body).await?;
+    if body.is_empty() {
+        return Ok(NewGuest::default());
+    }
+    let guest: NewGuest = parse(&body)?;
+    if guest.seconds.is_some_and(|s| !(1..=MAX_GUEST).contains(&s)) {
+        let text = format!("seconds must be from 1 to {MAX_GUEST}");
+        return Err((StatusCode::BAD_REQUEST, text));
+    }
+    if guest.note.chars().count() > MAX_REASON {
+        return Err(error(StatusCode::BAD_REQUEST, "the note is too long"));
+    }
+    Ok(guest)
 }
 
 async fn read_ban(body: Incoming) -> Result<NewBan, (StatusCode, String)> {

@@ -1,7 +1,7 @@
 //! Connections over TCP: the PROXY protocol, then TLS, then DNS or HTTP.
 
 use std::io::{self, Cursor};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rdns_core::{ClientInfo, TenantId};
@@ -17,8 +17,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 use crate::http::Http;
-use crate::listener::{Channel, Listener, Transport, accept};
+use crate::listener::{Channel, Front, Listener, Transport, accept};
 use crate::tls::{Seen, observe};
+
+/// What the first message of TLS starts with.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 pub(crate) async fn connection(
     listener: &Arc<Listener>,
@@ -36,22 +39,19 @@ pub(crate) async fn connection(
         unreachable!("only called for TCP");
     };
     stream.set_nodelay(true)?;
+    let handshake = listener.limits.handshake;
+    if let Some(front) = &listener.front {
+        return from_server(listener, front, stream, peer.ip(), shutdown).await;
+    }
     let (read, write) = stream.into_split();
     let mut input = Input::new(read);
     let mut client = listener.client(peer.ip());
-    let handshake = listener.limits.handshake;
     if *proxy_protocol {
-        let header = tokio::select! {
+        tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            header = timeout(handshake, input.proxy_header()) => header??,
-        };
-        if let Some(source) = header.source {
-            client.source_ip = source.ip().to_canonical();
+            result = timeout(handshake, input.client(&mut client)) => result??,
         }
-        client.tenant = tenant(&header)?;
     }
-    // Before the first answer, since the client comes to the SNI proxy with it.
-    let _pass = listener.pass_from_proxy(&client);
     let shutdown = shutdown.child_token();
     if tls.is_none() && http.is_none() {
         let _tracked = listener.track(&client, &shutdown);
@@ -93,6 +93,82 @@ pub(crate) async fn connection(
             queries(listener, input, write, client, Channel::Encrypted, shutdown).await
         }
     }
+}
+
+/// A connection of another DNS server, for one of its clients. It may be
+/// encrypted, and then the PROXY header is as well.
+async fn from_server(
+    listener: &Arc<Listener>,
+    front: &Front,
+    stream: TcpStream,
+    server: IpAddr,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let handshake = listener.limits.handshake;
+    let link = match &front.link {
+        None => None,
+        Some(link) => tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            is_tls = timeout(handshake, is_tls(&stream)) => is_tls??.then_some(link),
+        },
+    };
+    let Some(link) = link else {
+        let (read, write) = stream.into_split();
+        return plain(
+            listener,
+            front,
+            read,
+            write,
+            (server, Channel::Tcp),
+            shutdown,
+        )
+        .await;
+    };
+    let tls = TlsAcceptor::from(link.server.clone());
+    let stream = tokio::select! {
+        () = shutdown.cancelled() => return Ok(()),
+        stream = timeout(handshake, tls.accept(stream)) => stream?,
+    };
+    let stream = stream.inspect_err(|_| listener.metrics.errors.inc("link"))?;
+    let (read, write) = split(stream);
+    let from = (server, Channel::Encrypted);
+    plain(listener, front, read, write, from, shutdown).await
+}
+
+/// Whether the client starts with TLS. A PROXY header starts with something
+/// else.
+async fn is_tls(stream: &TcpStream) -> io::Result<bool> {
+    let mut first = [0];
+    match stream.peek(&mut first).await? {
+        0 => Err(io::ErrorKind::UnexpectedEof.into()),
+        _ => Ok(first == [TLS_HANDSHAKE]),
+    }
+}
+
+/// The PROXY header, and then queries.
+async fn plain(
+    listener: &Arc<Listener>,
+    front: &Front,
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite + Unpin,
+    (server, channel): (IpAddr, Channel),
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let mut input = Input::new(read);
+    let mut client = listener.client(server);
+    tokio::select! {
+        () = shutdown.cancelled() => return Ok(()),
+        result = timeout(listener.limits.handshake, input.client(&mut client)) => result??,
+    }
+    let is_encrypted = channel == Channel::Encrypted;
+    let is_check = client.tenant.is_none();
+    let server = server.to_canonical();
+    (front.incoming).note(&listener.id, server, is_encrypted, is_check);
+    // Before the first answer, since the client comes to the SNI proxy with it.
+    let _pass = listener.pass_from_proxy(&client);
+    let shutdown = shutdown.child_token();
+    let _tracked = listener.track(&client, &shutdown);
+    queries(listener, input, write, client, channel, shutdown).await
 }
 
 /// Answers length-prefixed queries, concurrently and as they finish.
@@ -199,6 +275,16 @@ impl<R: AsyncRead + Unpin> Input<R> {
     pub(crate) fn new(read: R) -> Self {
         let buf = Vec::new();
         Self { read, buf }
+    }
+
+    /// Reads who the client is from the PROXY header.
+    async fn client(&mut self, client: &mut ClientInfo) -> io::Result<()> {
+        let header = self.proxy_header().await?;
+        if let Some(source) = header.source {
+            client.source_ip = source.ip().to_canonical();
+        }
+        client.tenant = tenant(&header)?;
+        Ok(())
     }
 
     async fn proxy_header(&mut self) -> io::Result<proxy::Header> {
