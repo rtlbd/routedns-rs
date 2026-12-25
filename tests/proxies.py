@@ -320,6 +320,8 @@ def two_servers(lab, report, ask):
     tenants = lab.path / "two-tenants"
     names = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt"
 
+    certificate_files = (("/certs/fullchain.pem", f"{lab.path}/cert.pem"), ("/certs/privkey.pem", f"{lab.path}/key.pem"))
+
     def example(name, address):
         text = (ROOT / f"examples/two-servers/{name}/config.toml").read_text()
         # Files instead of the API of the customers.
@@ -329,8 +331,7 @@ def two_servers(lab, report, ask):
             ('zone = "${ZONE}"', 'zone = "${ZONE}"\nrefresh = 1'),
             ("/data/tenants.map", str(tenants)),
             ("/data/", f"{lab.path}/two-{address}-"),
-            ("/certs/fullchain.pem", f"{lab.path}/cert.pem"),
-            ("/certs/privkey.pem", f"{lab.path}/key.pem"),
+            *(certificate_files if name == "dns" else ()),
             ('address = ":', f'address = "{address}:'),
             ("${ADMIN_KEY}", key),
             (names, "http://127.0.0.1:8000/bd.txt"),
@@ -368,9 +369,7 @@ def two_servers(lab, report, ask):
 
     def call(method, path, **body):
         data = json.dumps(body).encode() if body else None
-        stream = trust.wrap_socket(socket.create_connection((here, 8443), 5), server_hostname="localhost")
-        connection = http.client.HTTPConnection("localhost")
-        connection.sock = stream
+        connection = http.client.HTTPConnection(here, 8443, timeout=5)
         connection.request(method, f"/api/v1/{path}", data, {"X-API-Key": key})
         return json.load(connection.getresponse())
 

@@ -38,12 +38,12 @@ file = "/data/passes.json"
 file = "/data/bans.json"
 
 # The API for an admin panel. Suspend customers on both servers. Only programs on
-# this machine reach it with the port in docker-compose.yml.
+# this machine reach it with the port in docker-compose.yml, so it needs no
+# certificate. Before opening the port for others, add server-crt and server-key,
+# or they can see the key.
 [listeners.admin]
 address = ":8443"
 protocol = "admin"
-server-crt = "/certs/fullchain.pem"
-server-key = "/certs/privkey.pem"
 # Get a key with: openssl rand -hex 32
 api = { key = "${ADMIN_KEY}" }
 

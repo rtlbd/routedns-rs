@@ -14,7 +14,7 @@ services:
       # Queries of the DNS server. Never without an address: Docker opens ports in
       # spite of ufw.
       - "${DNS_LISTEN_IP:?write it to .env}:53:53/tcp"
-      # The admin API, only from this machine
+      # The admin API, only from this machine, as it isn't encrypted
       - "127.0.0.1:8443:8443/tcp"
     environment:
       ZONE: ${ZONE:?write it to .env}
@@ -29,8 +29,6 @@ services:
       ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
     volumes:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
-      # fullchain.pem and privkey.pem, readable for the user with ID 1000
-      - ./certs:/certs:ro
       - data:/data
     # For the lists from the web, before this server can answer itself
     dns: [1.1.1.1, 8.8.8.8]
