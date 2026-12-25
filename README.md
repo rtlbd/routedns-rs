@@ -413,6 +413,8 @@ The first of the `routes` that matches is used:
   asked with `CONNECT <name>:<port>`, also only for given `names`.
   `socks5://ip:port` is a SOCKS5 proxy, which also gets the name and looks it up
   itself. Both can have a login: `socks5://user:password@ip:port`.
+  `servers = ["direct"]` is the same as only `resolver`, which has to be there as
+  well. With `servers = ["${PROXY}"]`, the environment can then choose.
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
   turns. A server that can't be reached within 3 seconds, or a proxy that
   refuses the login, is only used for lack of others for 30 seconds.

@@ -133,9 +133,10 @@ subscribers = "log"
 # for any site.
 routes = [
   # Both kinds of proxies get the name, and look it up themselves. If there is
-  # only one of them in .env, both routes use it.
-  { bd-route = "through-socks", servers = ["${BD_SOCKS5}"] },
-  { bd-route = "through-http", servers = ["${BD_HTTP}"] },
-  # The site itself. "cache" finds its address, not ours.
+  # only one of them in .env, both routes use it. If there is none, these are
+  # "direct", and this server connects to the site itself. "cache" finds its
+  # address, not ours.
+  { bd-route = "through-socks", servers = ["${BD_SOCKS5}"], resolver = "cache" },
+  { bd-route = "through-http", servers = ["${BD_HTTP}"], resolver = "cache" },
   { bd-route = "direct", resolver = "cache" },
 ]

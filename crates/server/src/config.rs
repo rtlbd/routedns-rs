@@ -413,7 +413,8 @@ pub struct SniRoute {
     pub resolver: Option<String>,
     /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
     /// or `http://user:password@ip:port` for an HTTP proxy, and the same with
-    /// `socks5://` for a SOCKS5 proxy.
+    /// `socks5://` for a SOCKS5 proxy. If it is only `direct`, the resolver is
+    /// used, and otherwise not.
     pub servers: Option<Vec<String>>,
     pub balance: Option<Balance>,
     /// Tell the servers the address of the client with the PROXY protocol.

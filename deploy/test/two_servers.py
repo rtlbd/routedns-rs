@@ -30,6 +30,8 @@ WORLD = "198.51.100.30"
 PAID, EXPIRED, STRANGER, LATER = (f"198.51.100.{number}" for number in range(21, 25))
 KEYS = {"API_KEY": "customers", "ADMIN_KEY": "k$" * 16}
 SITE = "app.bank.bd"
+# The DNS server of the example, which is every site as well when it is asked directly
+INTERNET = "1.1.1.1"
 NOERROR, SERVFAIL, NXDOMAIN = 0, 2, 3
 
 
@@ -77,33 +79,69 @@ class Database(BaseHTTPRequestHandler):
         pass
 
 
-def socks5(folder):
-    """A SOCKS5 proxy that is all sites as well, and sends what it was asked for."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(folder / "site.pem", folder / "site.key")
+def in_background(function):
+    threading.Thread(target=function, daemon=True).start()
+
+
+def answer_dns():
+    """Every name has the same address."""
 
     def serve(stream):
         try:
-            read = lambda size: stream.recv(size, socket.MSG_WAITALL)
-            read(read(2)[1])
-            stream.sendall(b"\x05\x00")
-            read(4)
-            name = read(read(1)[0]).decode()
-            port = struct.unpack("!H", read(2))[0]
-            stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
-            with context.wrap_socket(stream, server_side=True) as tls:
-                tls.recv(4096)
-                body = f"{name}:{port}".encode()
-                tls.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
-        except (OSError, IndexError, struct.error):
+            with stream, stream.makefile("rb") as file:
+                while size := file.read(2):
+                    query = file.read(struct.unpack("!H", size)[0])
+                    end = query.index(b"\0", 12) + 5
+                    is_a = query[end - 4 : end - 2] == b"\0\x01"
+                    record = b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + socket.inet_aton(INTERNET)
+                    header = query[:2] + struct.pack("!5H", 0x8180, 1, is_a, 0, 0)
+                    response = header + query[12:end] + record * is_a
+                    stream.sendall(struct.pack("!H", len(response)) + response)
+        except (OSError, ValueError, struct.error):
             pass
 
-    def accept():
-        while True:
-            threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+    server = socket.create_server((INTERNET, 53))
+    while True:
+        in_background(lambda stream=server.accept()[0]: serve(stream))
 
-    server = socket.create_server((WORLD, 1080))
-    threading.Thread(target=accept, daemon=True).start()
+
+def sites(folder):
+    """All sites, which send what they were asked for: through a SOCKS5 proxy, and
+    directly."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(folder / "site.pem", folder / "site.key")
+
+    def site(stream, asked):
+        with context.wrap_socket(stream, server_side=True) as tls:
+            tls.recv(4096)
+            tls.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(asked) + asked)
+
+    def socks5(stream):
+        read = lambda size: stream.recv(size, socket.MSG_WAITALL)
+        read(read(2)[1])
+        stream.sendall(b"\x05\x00")
+        read(4)
+        name = read(read(1)[0]).decode()
+        port = struct.unpack("!H", read(2))[0]
+        stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
+        site(stream, f"{name}:{port}".encode())
+
+    def direct(stream):
+        site(stream, f"{stream.getpeername()[0]}, directly".encode())
+
+    def serve(server, answer):
+        def one(stream):
+            try:
+                with stream:
+                    answer(stream)
+            except (OSError, IndexError, struct.error):
+                pass
+
+        while True:
+            in_background(lambda stream=server.accept()[0]: one(stream))
+
+    for address, answer in (((WORLD, 1080), socks5), ((INTERNET, 443), direct), ((INTERNET, 20002), direct)):
+        in_background(lambda server=socket.create_server(address), answer=answer: serve(server, answer))
 
 
 class Server:
@@ -231,6 +269,7 @@ def make_networks():
     ip("-n", "two-world", "link", "set", "sw0", "up")
     for address in (WORLD, PAID, EXPIRED, STRANGER, LATER):
         ip("-n", "two-world", "addr", "add", f"{address}/24", "dev", "sw0")
+    ip("-n", "two-world", "addr", "add", f"{INTERNET}/32", "dev", "sw0")
     for name, address in SERVERS.items():
         ip("netns", "add", f"two-{name}")
         ip("link", "add", f"to-{name}", "netns", "two-world", "type", "veth", "peer", "name", "eth0", "netns", f"two-{name}")
@@ -238,6 +277,7 @@ def make_networks():
         ip("-n", f"two-{name}", "link", "set", "lo", "up")
         ip("-n", f"two-{name}", "addr", "add", f"{address}/24", "dev", "eth0")
         ip("-n", f"two-{name}", "link", "set", "eth0", "up")
+        ip("-n", f"two-{name}", "route", "add", "default", "via", WORLD)
 
 
 def wireguard(folder, servers, action):
@@ -308,6 +348,13 @@ def test(folder, dns, proxy):
     expect("only customers", [visit(folder, client) for client in everyone], [f"{SITE}:443", "closed", "closed"])
     expect("port 53 doesn't answer others", port_53(), "closed")
 
+    proxy.set(BD_SOCKS5="")
+    proxy.start()
+    itself = f"{SERVERS['proxy']}, directly"
+    for port in (443, 20002):
+        expected = [itself, "closed", "closed"]
+        expect(f"without a SOCKS5 or HTTP proxy, port {port}", [visit(folder, c, port=port) for c in everyone], expected)
+
 
 def clean():
     for name in ("world", *SERVERS):
@@ -329,8 +376,9 @@ def main():
                 servers[-1].docker("load", "-i", folder / "image.tar")
             with open("/run/netns/two-world") as world:
                 os.setns(world.fileno(), os.CLONE_NEWNET)
-            threading.Thread(target=ThreadingHTTPServer((WORLD, 8000), Database).serve_forever, daemon=True).start()
-            socks5(folder)
+            in_background(ThreadingHTTPServer((WORLD, 8000), Database).serve_forever)
+            in_background(answer_dns)
+            sites(folder)
             test(folder, *servers)
             print("all passed")
         except Exception as error:

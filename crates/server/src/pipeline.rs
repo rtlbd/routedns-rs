@@ -53,7 +53,7 @@ use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::passes::Passes;
-use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
+use crate::proxy::{DIRECT, NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sessions::Sessions;
 use crate::sni_proxy::{self, Names, SniProxy};
 use crate::tenant_source;
@@ -705,8 +705,20 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
         }
     };
     let has_names = !matches!(names, Names::All);
-    let servers = match (route.resolver, route.servers) {
-        (Some(resolver), None) => {
+    let servers = route.servers.map(|servers| {
+        let servers = servers.into_iter().zip(1..).map(|(server, number)| {
+            let server = from_environment(server, |name| std::env::var(name).ok());
+            server.with_context(|| format!("server {number}"))
+        });
+        servers.collect::<anyhow::Result<Vec<_>>>()
+    });
+    let servers = servers.transpose()?;
+    let is_direct = servers.as_ref().is_none_or(|servers| {
+        // Such as from an environment variable
+        matches!(servers.as_slice(), [server] if server == DIRECT)
+    });
+    let servers = match (route.resolver, servers) {
+        (Some(resolver), _) if is_direct => {
             // Clients choose where it connects to.
             ensure!(has_names, "names or bd-route are needed with a resolver");
             ensure!(
@@ -716,13 +728,13 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
             let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
             return Ok(sni_proxy::Route { names, target, log });
         }
-        (None, Some(servers)) => servers,
-        _ => bail!("either a resolver or servers are needed"),
+        (None, Some(_)) if is_direct => bail!("\"direct\" needs a resolver as well"),
+        (_, Some(servers)) => servers,
+        _ => bail!("a resolver or servers are needed"),
     };
     ensure!(!servers.is_empty(), "servers is empty");
     let servers = servers.into_iter().zip(1..).map(|(server, number)| {
-        let server = from_environment(server, |name| std::env::var(name).ok());
-        let server = server.and_then(|server| sni_proxy::Server::parse(&server));
+        let server = sni_proxy::Server::parse(&server);
         server.with_context(|| format!("server {number}"))
     });
     let servers: Vec<_> = servers.collect::<anyhow::Result<_>>()?;
@@ -2148,11 +2160,20 @@ mod tests {
             ("{ servers = [] }".into(), "servers is empty"),
             (
                 "{ names = ['a.example'] }".into(),
-                "either a resolver or servers",
+                "a resolver or servers are needed",
             ),
             (
-                format!("{{ resolver = 'b', {plain} }}"),
-                "either a resolver or servers",
+                "{ names = ['a.example'], servers = ['direct'] }".into(),
+                "needs a resolver as well",
+            ),
+            (
+                "{ servers = ['direct'], resolver = 'b' }".into(),
+                "names or bd-route are needed with a resolver",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'b', servers = ['direct', '192.0.2.1'] }"
+                    .into(),
+                "server 1: must be",
             ),
             (
                 "{ resolver = 'b' }".into(),
@@ -2206,6 +2227,11 @@ mod tests {
             format!("{bd}{}", config(&format!("{route}, {{ {last}, {socks} }}")))
         };
         assert!(build(Config::parse(&routes("bd-route = 'c'")).unwrap()).is_ok());
+        for server in ["direct", "192.0.2.1"] {
+            let route =
+                format!("{{ names = ['a.example'], resolver = 'b', servers = ['{server}'] }}");
+            assert!(build(Config::parse(&config(&route)).unwrap()).is_ok());
+        }
         let error = error(&routes("bd-route = 'bd'"));
         assert!(error.contains("isn't one of the routes: b, c"), "{error}");
         let limits = "[connection-limits]\ntotal = 1\n";

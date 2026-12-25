@@ -946,7 +946,7 @@ def main():
         lines = sample.read_text().splitlines() if sample.exists() else []
         values = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
         # The compose file does the same.
-        values["BD_HTTP"] = values.get("BD_HTTP") or values.get("BD_SOCKS5", "")
+        values |= {name: values.get(name) or "direct" for name in ("BD_SOCKS5", "BD_HTTP")}
         name = path.relative_to(ROOT / "examples")
         report.check(f"{name} is valid", lambda: subprocess.run(command, env=values | environment).returncode, NOERROR)
     with Lab() as lab:
