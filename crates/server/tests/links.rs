@@ -246,7 +246,9 @@ async fn needs_the_same_secret() {
     assert_eq!(dns.encrypt(false).await.0, 200);
     assert_eq!(dns.ask().await, ResponseCode::NoError);
     let (status, error) = dns.encrypt(true).await;
-    assert_eq!(status, 502, "{error}");
+    assert_eq!(status, 502);
+    let error = error["error"].as_str().unwrap();
+    assert!(error.contains("has another shared-secret"), "{error}");
     assert_eq!(dns.ask().await, ResponseCode::NoError);
 }
 
@@ -264,6 +266,11 @@ async fn works_without_a_secret() {
             .0,
         404
     );
+    let dns = lab.dns(proxy.dns, &secret(SECRET)).await;
+    assert_eq!(dns.encrypt(false).await.0, 200);
+    let (_, error) = dns.encrypt(true).await;
+    let error = error["error"].as_str().unwrap();
+    assert!(error.contains("doesn't encrypt"), "{error}");
     // One side alone doesn't break what works with the other setting.
     let ready = lab.proxy(&secret(SECRET)).await;
     let dns = lab.dns(ready.dns, "").await;

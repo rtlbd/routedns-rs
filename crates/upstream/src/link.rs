@@ -3,6 +3,7 @@
 //! that someone has to renew. The PROXY header is inside, so nobody on the way
 //! learns which client asks for what.
 
+use std::io;
 use std::sync::Arc;
 
 use anyhow::ensure;
@@ -86,6 +87,19 @@ impl Link {
     pub(crate) fn server_name() -> ServerName<'static> {
         ServerName::try_from("link.invalid").expect("this is a valid name")
     }
+}
+
+/// Says what is most likely wrong if there is no encryption.
+pub(crate) fn explain(error: io::Error) -> io::Error {
+    let tls = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    let text = match tls {
+        Some(Error::InvalidCertificate(_)) => "the other server has another shared-secret",
+        _ if error.kind() == io::ErrorKind::UnexpectedEof => {
+            "the other server doesn't encrypt: it has no shared-secret, or an older version"
+        }
+        _ => return error,
+    };
+    io::Error::other(text)
 }
 
 /// The key of one side.

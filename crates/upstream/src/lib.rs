@@ -401,7 +401,8 @@ impl Shared {
             && encrypt
         {
             let connector = TlsConnector::from(link.client.clone());
-            let mut stream = connector.connect(Link::server_name(), stream).await?;
+            let stream = connector.connect(Link::server_name(), stream).await;
+            let mut stream = stream.map_err(link::explain)?;
             stream.write_all(&header).await?;
             return Ok(Box::new(stream));
         }
