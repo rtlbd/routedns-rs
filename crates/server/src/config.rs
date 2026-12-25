@@ -372,10 +372,14 @@ pub struct SniRoute {
     /// As in lists of domains: `.example.com` is the domain and everything
     /// below it. Without any, the route is for all names.
     pub names: Option<Vec<String>>,
+    /// Instead of names: those that the bd-domain-list sends to this one of its
+    /// routes, whatever is on the list at the moment.
+    pub bd_route: Option<String>,
     /// Connect to the site itself, at the address that this resolver finds.
     pub resolver: Option<String>,
     /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
-    /// or `http://user:password@ip:port` for an HTTP proxy.
+    /// or `http://user:password@ip:port` for an HTTP proxy, and the same with
+    /// `socks5://` for a SOCKS5 proxy.
     pub servers: Option<Vec<String>>,
     pub balance: Option<Balance>,
     /// Tell the servers the address of the client with the PROXY protocol.

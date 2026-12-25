@@ -425,10 +425,12 @@ pub(crate) enum Failure {
     Io(#[from] io::Error),
     #[error("timed out")]
     Timeout(#[from] tokio::time::error::Elapsed),
-    #[error("the HTTP proxy wants a user name and password that it accepts")]
+    #[error("the proxy wants a user name and password that it accepts")]
     Login,
     #[error("the HTTP proxy answered with status {0}")]
     Refused(u16),
+    #[error("the SOCKS5 proxy answered with code {0}")]
+    Socks(u8),
     #[error("the site has no public address")]
     NoAddress,
     #[error("can't look up the site: {0}")]

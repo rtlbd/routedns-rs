@@ -136,6 +136,57 @@ async fn http_proxy(status: &'static str, to: SocketAddr) -> (SocketAddr, Seen) 
     (address, result)
 }
 
+/// What a SOCKS5 proxy answers in each of its steps.
+#[derive(Clone, Copy)]
+struct Steps {
+    method: &'static [u8],
+    login: &'static [u8],
+    connect: &'static [u8],
+}
+
+const OPEN: Steps = Steps {
+    method: &[5, 0],
+    login: &[],
+    connect: &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+};
+const WITH_LOGIN: Steps = Steps {
+    method: &[5, 2],
+    login: &[1, 0],
+    connect: &[5, 0, 0, 3, 1, b'x', 0, 0],
+};
+
+/// A SOCKS5 proxy that connects to one address, whatever it is asked for. Seen
+/// is everything up to there.
+async fn socks_proxy(steps: Steps, to: SocketAddr) -> (SocketAddr, Seen) {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let seen = Seen::default();
+    let result = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for answer in [steps.method, steps.login, steps.connect] {
+                    if answer.is_empty() {
+                        continue;
+                    }
+                    stream.read_buf(&mut asked).await?;
+                    // One byte at a time, as from a slow one
+                    for byte in answer {
+                        stream.write_all(&[*byte]).await?;
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                seen.lock().unwrap().push(asked);
+                let mut server = TcpStream::connect(to).await?;
+                copy_bidirectional(&mut stream, &mut server).await
+            });
+        }
+    });
+    (address, result)
+}
+
 /// An address where nothing listens.
 async fn closed_port() -> SocketAddr {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -321,6 +372,98 @@ async fn http_proxies_that_fail() {
         }
         let expected = if is_down { 1 } else { 2 };
         assert_eq!(asked.lock().unwrap().len(), expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn asks_socks_proxies() {
+    let tls = Tls::new();
+    let (one, _) = tls.server("one", 0).await;
+    let (two, _) = tls.server("two", 0).await;
+    let (open, open_seen) = socks_proxy(OPEN, one).await;
+    let (login, login_seen) = socks_proxy(WITH_LOGIN, two).await;
+    let routes = format!(
+        "{{ names = ['.one.test'], servers = ['socks5://{open}'] }},
+         {{ names = ['two.test'], servers = ['socks5://me:p:w@{login}'] }}"
+    );
+    let proxy = Proxy::start(&routes, |_| {}).await;
+    assert_eq!(tls.ask(proxy.address, "app.one.test").await.unwrap(), "one");
+    assert_eq!(tls.ask(proxy.address, "two.test").await.unwrap(), "two");
+    let request = |name: &str| {
+        let head = [5, 1, 0, 3, name.len() as u8];
+        let port = proxy.address.port().to_be_bytes();
+        [&head[..], name.as_bytes(), &port].concat()
+    };
+    // The proxy gets the name, and looks it up itself.
+    let expected = [&[5, 1, 0][..], &request("app.one.test")].concat();
+    assert_eq!(open_seen.lock().unwrap()[0], expected);
+    let expected = [&b"\x05\x01\x02\x01\x02me\x03p:w"[..], &request("two.test")].concat();
+    assert_eq!(login_seen.lock().unwrap()[0], expected);
+    assert_eq!(proxy.count("forward", &open.to_string()), 1);
+}
+
+#[tokio::test]
+async fn socks_proxies_that_fail() {
+    let tls = Tls::new();
+    let (server, _) = tls.server("two", 0).await;
+    for (what, login, steps, is_down) in [
+        (
+            "no method",
+            "",
+            Steps {
+                method: &[5, 255],
+                ..OPEN
+            },
+            true,
+        ),
+        (
+            "login",
+            "me:x@",
+            Steps {
+                login: &[1, 1],
+                ..WITH_LOGIN
+            },
+            true,
+        ),
+        (
+            "other method",
+            "",
+            Steps {
+                method: &[5, 2],
+                ..OPEN
+            },
+            true,
+        ),
+        (
+            "not SOCKS5",
+            "",
+            Steps {
+                method: b"HT",
+                ..OPEN
+            },
+            true,
+        ),
+        (
+            "refused",
+            "",
+            Steps {
+                connect: &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
+                ..OPEN
+            },
+            false,
+        ),
+    ] {
+        let (bad, _) = socks_proxy(steps, server).await;
+        let (good, _) = socks_proxy(OPEN, server).await;
+        let route = format!(
+            "{{ names = ['two.test'], servers = ['socks5://{login}{bad}', 'socks5://{good}'] }}"
+        );
+        let proxy = Proxy::start(&route, |_| {}).await;
+        for _ in 0..2 {
+            assert_eq!(tls.ask(proxy.address, "two.test").await.unwrap(), "two");
+        }
+        let expected = if is_down { 1 } else { 2 };
+        assert_eq!(proxy.count("failure", &bad.to_string()), expected, "{what}");
     }
 }
 

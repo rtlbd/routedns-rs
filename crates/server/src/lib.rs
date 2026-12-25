@@ -20,6 +20,7 @@ mod quic;
 mod reload;
 pub mod sessions;
 pub mod sni_proxy;
+mod socks;
 pub mod tcp;
 pub mod tenant_source;
 pub mod tenants;

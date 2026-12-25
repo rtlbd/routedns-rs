@@ -215,6 +215,13 @@ pub struct BdLists {
 }
 
 impl BdLists {
+    /// The number of a route in the group.
+    pub(crate) fn find_route(&self, name: &str) -> anyhow::Result<usize> {
+        let routes = &self.options.routes;
+        let route = routes.iter().position(|route| route == name);
+        route.with_context(|| format!("isn't one of the routes: {}", routes.join(", ")))
+    }
+
     pub fn new(mut options: Options, domains: Arc<BdDomains>) -> anyhow::Result<Self> {
         ensure!(!options.routes.is_empty(), "there are no routes");
         ensure!(options.lists.len() <= MAX_LISTS, "there are too many lists");

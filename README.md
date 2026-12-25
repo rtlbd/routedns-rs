@@ -75,6 +75,7 @@ Complete configurations to start from:
 | [tenant-server](examples/tenant-server.toml) | Customers with their own names, from the API of your database, without HAProxy |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
+| [bd-proxy](examples/bd-proxy.toml) | Carries the traffic for Bangladeshi names, through SOCKS5 and HTTP proxies |
 | [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
 
 One for each protocol, which takes queries with it and also asks the upstream
@@ -378,6 +379,7 @@ resolvers = ["lists"]
 - Blocklists of the group with the other `lists-file` don't block these names.
   Names that someone has blocked by hand (`POST names`) are blocked for everyone.
 - `routedns.router.<id>.listed` and `.others` count the queries.
+- The [SNI proxy](#sni-proxy) can follow the list with `bd-route`.
 
 ## SNI proxy
 
@@ -393,22 +395,29 @@ The first of the `routes` that matches is used:
 - `names`: `a.example` is only this name, `.a.example` also all below it, and
   `*.a.example` only those below it. A route without `names` is for all others,
   also for clients that don't send a name. Without one, they are turned away.
+- `bd-route`, instead of `names`: one of the `routes` of the
+  [bd-domain-list](#bangladeshi-names). It gets the names that the list sends to
+  that route at the moment, so changes on the web and with the API work without a
+  restart. Names that someone has blocked by hand aren't forwarded. DNS has to
+  answer with the address of this server, as in
+  [examples/bd-proxy.toml](examples/bd-proxy.toml).
 - `resolver`: connect to the site itself, at the address that this resolver
   finds. It must be public, and not that of this server. Only for given `names`,
-  or anyone could use this server for any site.
+  or anyone could use this server for any site. That can be with `bd-route`, too.
 - `servers`, instead of `resolver`: `ip:port` or `ip` gets the connection as it
   is, such as another SNI proxy. `http://ip:port` is an HTTP proxy, which is
-  asked with `CONNECT <name>:<port>`, also only for given `names`. It can have a
-  login: `http://user:password@ip:port`.
+  asked with `CONNECT <name>:<port>`, also only for given `names`.
+  `socks5://ip:port` is a SOCKS5 proxy, which also gets the name and looks it up
+  itself. Both can have a login: `socks5://user:password@ip:port`.
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
-  turns. A server that can't be reached within 3 seconds, or an HTTP proxy that
+  turns. A server that can't be reached within 3 seconds, or a proxy that
   refuses the login, is only used for lack of others for 30 seconds.
 - `log = false` keeps its connections out of the [log](#log-of-the-proxies).
 - `proxy-protocol = true` tells the servers the address of the client. This lets
   a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
   could claim any address.
 
-`additional-ports` are served in the same way as that of `address`. Sites, HTTP
+`additional-ports` are served in the same way as that of `address`. Sites, other
 proxies and an `ip` without a port are asked on the port that the client uses.
 
 `[bans]`, `[connection-limits]` and `allowed-net` work as for DNS. Connections are

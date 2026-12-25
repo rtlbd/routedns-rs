@@ -53,7 +53,7 @@ use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sessions::Sessions;
-use crate::sni_proxy::{self, SniProxy};
+use crate::sni_proxy::{self, Names, SniProxy};
 use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
@@ -601,7 +601,7 @@ fn sni_routes(
     let routes = routes.into_iter().zip(1..).map(|(route, number)| {
         let route = sni_route(route, builder).with_context(|| format!("route {number}"))?;
         ensure!(
-            !route.names.is_empty() || number == last,
+            !matches!(route.names, Names::All) || number == last,
             "route {number} has no names, so those after it have no effect"
         );
         Ok(route)
@@ -610,16 +610,32 @@ fn sni_routes(
 }
 
 fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<sni_proxy::Route> {
-    let has_names = route.names.is_some();
     let log = route.log;
-    let names = route.names.unwrap_or_default();
-    ensure!(!has_names || !names.is_empty(), "names is empty");
-    let names = names.iter().map(|name| NamePattern::parse(name));
-    let names: Vec<_> = names.collect::<anyhow::Result<_>>()?;
+    let names = match (route.names, route.bd_route) {
+        (Some(_), Some(_)) => bail!("either names or bd-route, not both"),
+        (None, None) => Names::All,
+        (Some(names), None) => {
+            ensure!(!names.is_empty(), "names is empty");
+            let names = names.iter().map(|name| NamePattern::parse(name));
+            Names::These(names.collect::<anyhow::Result<_>>()?)
+        }
+        (None, Some(name)) => {
+            let lists = builder.bd_lists.as_ref();
+            let (_, lists) = lists.context("bd-route: there is no bd-domain-list with routes")?;
+            Names::Bd {
+                domains: builder.bd_domains.clone(),
+                route: lists
+                    .find_route(&name)
+                    .with_context(|| format!("bd-route: {name:?}"))?,
+                own_names: builder.own_names.clone(),
+            }
+        }
+    };
+    let has_names = !matches!(names, Names::All);
     let servers = match (route.resolver, route.servers) {
         (Some(resolver), None) => {
             // Clients choose where it connects to.
-            ensure!(has_names, "names are needed with a resolver");
+            ensure!(has_names, "names or bd-route are needed with a resolver");
             ensure!(
                 route.balance.is_none() && !route.proxy_protocol,
                 "balance and proxy-protocol only work with servers"
@@ -637,11 +653,14 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
         server.with_context(|| format!("server {number}"))
     });
     let servers: Vec<_> = servers.collect::<anyhow::Result<_>>()?;
-    if servers.iter().any(|server| server.is_http_proxy()) {
-        ensure!(has_names, "names are needed for an HTTP proxy");
+    if servers.iter().any(|server| server.is_proxy()) {
+        ensure!(
+            has_names,
+            "names or bd-route are needed for an HTTP or SOCKS5 proxy"
+        );
         ensure!(
             !route.proxy_protocol,
-            "proxy-protocol doesn't work with an HTTP proxy"
+            "proxy-protocol doesn't work with an HTTP or SOCKS5 proxy"
         );
     }
     let balance = match route.balance {
@@ -2041,6 +2060,7 @@ mod tests {
         };
         let plain = "servers = ['192.0.2.1:443']";
         let http = "servers = ['http://192.0.2.1:3128']";
+        let socks = "servers = ['socks5://192.0.2.1:1080']";
         for (routes, expected) in [
             (String::new(), "routes is empty"),
             (format!("{{ names = [], {plain} }}"), "names is empty"),
@@ -2056,7 +2076,7 @@ mod tests {
             ),
             (
                 "{ resolver = 'b' }".into(),
-                "names are needed with a resolver",
+                "names or bd-route are needed with a resolver",
             ),
             (
                 "{ names = ['a.example'], resolver = 'x' }".into(),
@@ -2076,16 +2096,38 @@ mod tests {
             ),
             (
                 format!("{{ {http} }}"),
-                "names are needed for an HTTP proxy",
+                "names or bd-route are needed for an HTTP or SOCKS5 proxy",
             ),
             (
                 format!("{{ names = ['a.example'], proxy-protocol = true, {http} }}"),
                 "proxy-protocol doesn't work",
             ),
+            (format!("{{ {socks} }}"), "needed for an HTTP or SOCKS5"),
+            (
+                format!("{{ names = ['a.example'], proxy-protocol = true, {socks} }}"),
+                "proxy-protocol doesn't work",
+            ),
+            (
+                format!("{{ names = ['a.example'], bd-route = 'b', {plain} }}"),
+                "not both",
+            ),
+            (
+                format!("{{ bd-route = 'b', {plain} }}"),
+                "there is no bd-domain-list",
+            ),
         ] {
             let error = error(&config(&routes));
             assert!(error.contains(expected), "{routes}: {error}");
         }
+        let bd = "[groups.bd]\ntype = 'bd-domain-list'\nresolvers = ['b']\nroutes = ['b', 'c']\n\
+                  [groups.c]\ntype = 'drop'\n";
+        let routes = |last: &str| {
+            let route = "{ bd-route = 'b', resolver = 'b' }";
+            format!("{bd}{}", config(&format!("{route}, {{ {last}, {socks} }}")))
+        };
+        assert!(build(Config::parse(&routes("bd-route = 'c'")).unwrap()).is_ok());
+        let error = error(&routes("bd-route = 'bd'"));
+        assert!(error.contains("isn't one of the routes: b, c"), "{error}");
         let limits = "[connection-limits]\ntotal = 1\n";
         let text = format!("{}\n{limits}", config(&format!("{{ {plain} }}")));
         assert!(build(Config::parse(&text).unwrap()).is_ok());
