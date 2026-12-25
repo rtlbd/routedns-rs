@@ -13,6 +13,7 @@ use anyhow::{Context, ensure};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use rdns_core::Resolver;
+use rdns_core::metrics::{CounterMap, Metrics};
 use rdns_groups::{Action, BdDomains, OwnNames};
 use rdns_proxy_protocol::encode_v2;
 use rustls::server::Acceptor;
@@ -22,6 +23,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::passes::{Entered, Passes};
 use crate::proxy::{
     Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, Visit, dial,
     relay,
@@ -38,6 +40,8 @@ pub struct SniProxy {
     pub listener: ProxyListener,
     /// The first one that matches is used.
     pub routes: Vec<Route>,
+    /// If set, clients need a subscription for routes with names.
+    passes: Option<(Arc<Passes>, CounterMap)>,
     passing: Arc<Passing>,
 }
 
@@ -46,7 +50,41 @@ impl SniProxy {
         Self {
             listener,
             routes,
+            passes: None,
             passing: Arc::default(),
+        }
+    }
+
+    /// Checks the subscription of clients, and counts the results.
+    pub fn with_passes(mut self, passes: Arc<Passes>, metrics: &Metrics) -> Self {
+        let results = metrics.map(&format!("listener.{}.pass", self.listener.id));
+        self.passes = Some((passes, results));
+        self
+    }
+
+    /// Whether the client has a subscription. Routes for all names are for
+    /// something else, such as DNS over HTTPS, and `None` here.
+    fn check(
+        &self,
+        route: &Route,
+        name: Option<&str>,
+        peer: SocketAddr,
+        visit: &mut Visit,
+    ) -> Result<Option<Entered>, Closed> {
+        let (Some((passes, results)), Some(name)) = (&self.passes, name) else {
+            return Ok(None);
+        };
+        if matches!(route.names, Names::All) || passes.is_for_dns(name) {
+            return Ok(None);
+        }
+        let entered = passes.enter(peer.ip(), name);
+        let result = entered.verdict.name();
+        results.inc(result);
+        visit.tenant.clone_from(&entered.tenant);
+        visit.pass = result;
+        match entered.is_welcome {
+            true => Ok(Some(entered)),
+            false => Err(Closed::Subscription(result)),
         }
     }
 }
@@ -368,6 +406,27 @@ impl SniProxy {
         if !route.log {
             visit.ignore();
         }
+        let entered = self.check(route, name, peer, visit)?;
+        let ended = entered.as_ref().map(|entered| entered.close.clone());
+        let ended = ended.unwrap_or_default();
+        tokio::select! {
+            result = self.connect(client, peer, hello, name, route, visit) => result,
+            () = ended.cancelled() => Err(Closed::Subscription("ended")),
+        }
+    }
+
+    /// Forwards a client that has sent `hello` until now.
+    async fn connect(
+        &self,
+        mut client: TcpStream,
+        peer: SocketAddr,
+        hello: Vec<u8>,
+        name: Option<&str>,
+        route: &Route,
+        visit: &mut Visit,
+    ) -> Result<(), Closed> {
+        let listener = &self.listener;
+        let local = client.local_addr()?;
         let mut first = Vec::new();
         let (mut stream, rest, label) = match &route.target {
             Target::Site(resolver) => {

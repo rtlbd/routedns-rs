@@ -12,7 +12,7 @@ use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
-use rdns_core::{ClientInfo, Resolver};
+use rdns_core::{ClientInfo, Resolver, TenantId};
 use rdns_groups::{LogFormat, LogWriter};
 use rdns_upstream::is_public;
 use serde_json::json;
@@ -50,6 +50,9 @@ pub(crate) struct Visit {
     protocol: &'static str,
     client: SocketAddr,
     pub(crate) user: Option<String>,
+    /// Only if clients of the SNI proxy need a subscription.
+    pub(crate) tenant: Option<TenantId>,
+    pub(crate) pass: &'static str,
     pub(crate) site: Option<String>,
     pub(crate) port: Option<u16>,
     server: Option<SocketAddr>,
@@ -104,6 +107,11 @@ impl Drop for Visit {
             ("client_ip", json!(self.client.ip().to_canonical())),
             ("client_port", json!(self.client.port())),
             ("user", json!(self.user.as_deref().unwrap_or_default())),
+            (
+                "tenant",
+                json!(self.tenant.as_ref().map_or("", |t| t.as_str())),
+            ),
+            ("pass", json!(self.pass)),
             ("site", json!(self.site.as_deref().unwrap_or_default())),
             ("port", json!(self.port.unwrap_or_default())),
             (
@@ -216,6 +224,8 @@ impl ProxyListener {
             protocol,
             client,
             user: None,
+            tenant: None,
+            pass: "",
             site: None,
             port: None,
             server: None,
@@ -347,6 +357,8 @@ pub(crate) enum Closed {
     Invalid(&'static str),
     #[error("the client was banned")]
     Banned,
+    #[error("the client needs a subscription: {0}")]
+    Subscription(&'static str),
 }
 
 impl Closed {
@@ -362,6 +374,7 @@ impl Closed {
             Self::Login | Self::NoLogin => "login",
             Self::Invalid(_) => "invalid",
             Self::Banned => "banned",
+            Self::Subscription(reason) => reason,
         }
     }
 }

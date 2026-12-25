@@ -10,6 +10,8 @@ use ipnet::IpNet;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
+use crate::passes::Mode;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -22,6 +24,8 @@ pub struct Config {
     pub connection_limits: Option<ConnectionLimits>,
     #[serde(rename = "proxy-log")]
     pub proxy_log: Option<ProxyLog>,
+    /// For SNI proxies with `subscribers`.
+    pub passes: Option<Passes>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
     #[serde(default)]
@@ -42,6 +46,30 @@ pub struct ProxyLog {
     pub output_format: LogFormat,
     /// Or else the standard output.
     pub output_file: Option<PathBuf>,
+}
+
+/// Which addresses have used DNS with a subscription.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Passes {
+    /// How long after the last connection for DNS, in seconds.
+    #[serde(default = "default_pass_ttl")]
+    pub ttl: u32,
+    /// Where to keep them for a restart, and what the admin API changes.
+    pub file: Option<PathBuf>,
+}
+
+impl Default for Passes {
+    fn default() -> Self {
+        Self {
+            ttl: default_pass_ttl(),
+            file: None,
+        }
+    }
+}
+
+fn default_pass_ttl() -> u32 {
+    3600
 }
 
 /// Where to find out about tenants that clients name in TLS.
@@ -322,6 +350,8 @@ pub enum Listener {
         allowed_net: Vec<IpNet>,
         /// The first one that matches is used.
         routes: Vec<SniRoute>,
+        /// Whether clients need a subscription for the routes with names.
+        subscribers: Option<Mode>,
     },
     /// For clients that are set to use an HTTP proxy.
     HttpProxy(ForwardProxy),

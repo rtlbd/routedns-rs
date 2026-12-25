@@ -21,6 +21,7 @@ use crate::bans::Bans;
 use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
 use crate::managed_lists::{Checked, ListError, ManagedLists};
+use crate::passes::{Mode, Passes};
 use crate::sessions::Sessions;
 use crate::tenants::{Status, Tenants};
 
@@ -43,6 +44,7 @@ pub struct Control {
     pub lists: Option<Arc<ManagedLists>>,
     pub bd: Option<Arc<BdLists>>,
     pub device_lock: Option<Arc<DeviceLock>>,
+    pub passes: Option<Arc<Passes>>,
     pub sessions: Arc<Sessions>,
     pub metrics: Arc<Metrics>,
     pub started: Timestamp,
@@ -59,6 +61,12 @@ struct NewBan {
     reason: String,
     /// Without it, the ban doesn't end.
     seconds: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewMode {
+    mode: Mode,
 }
 
 fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
@@ -168,6 +176,20 @@ impl Control {
                 result.map_err(|error| failure(&error))?;
                 change(&format!("unban {address}"));
                 Ok(json!({ "ip": address, "banned": false }))
+            }
+            ("GET", ["passes"]) => Ok(json!(self.passes()?.overview())),
+            ("PATCH", ["passes"]) => {
+                let passes = self.passes()?.clone();
+                let NewMode { mode } = read(body).await?;
+                if !passes.has_file() {
+                    let text = "[passes] needs a file, or else a restart undoes this";
+                    return Err(error(StatusCode::CONFLICT, text));
+                }
+                let changing = tokio::spawn(async move { passes.set_mode(mode).await });
+                let result = changing.await.unwrap_or_else(|error| Err(error.into()));
+                result.map_err(|error| failure(&error))?;
+                change(&format!("subscribers: {mode:?}").to_lowercase());
+                Ok(json!({ "mode": mode }))
             }
             ("GET", ["names"]) => {
                 let lists = self.lists()?.clone();
@@ -285,7 +307,10 @@ impl Control {
             }
             (
                 _,
-                ["status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"]
+                [
+                    "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
+                    | "passes",
+                ]
                 | ["tenants" | "bans" | "lists" | "names", _]
                 | ["lists", _, "refresh"]
                 | ["bd", "names" | "lists"]
@@ -372,6 +397,11 @@ impl Control {
         self.device_lock.as_ref().ok_or_else(missing)
     }
 
+    fn passes(&self) -> Result<&Arc<Passes>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "no SNI proxy has subscribers");
+        self.passes.as_ref().ok_or_else(missing)
+    }
+
     fn tenant(&self, code: &str) -> Result<(TenantId, Status), (StatusCode, String)> {
         let tenants = self.tenants()?;
         let tenant = tenant_id(code)?;
@@ -405,6 +435,7 @@ impl Control {
             "tenants_updated_at": updated.and_then(|time| Timestamp::from_second(time).ok()),
             "bans": self.bans.as_ref().map(|bans| bans.list().len()),
             "device_lock": devices,
+            "subscribers": self.passes.as_ref().map(|passes| passes.mode()),
             // For each file, the days until it expires.
             "certificates": metrics["routedns.certificate.days"],
         })

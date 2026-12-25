@@ -51,6 +51,7 @@ use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
+use crate::passes::Passes;
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::sessions::Sessions;
 use crate::sni_proxy::{self, Names, SniProxy};
@@ -102,6 +103,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         own_names: Arc::default(),
         connections: None,
         device_lock: None,
+        passes: None,
         sessions: Arc::default(),
         reset: None,
     };
@@ -200,6 +202,11 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.resolver(&id)?;
     }
 
+    builder.passes = passes(config.passes, &config.listeners, &builder)?;
+    if let Some(passes) = &builder.passes {
+        builder.services.push(passes.clone());
+    }
+
     let mut listeners = Vec::new();
     let mut admin = Vec::new();
     let mut sni_proxies = Vec::new();
@@ -213,11 +220,21 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
                 additional_ports,
                 allowed_net,
                 routes,
-            } => sni_routes(routes, &mut builder).map(|routes| {
+                subscribers,
+            } => sni_routes(routes, &mut builder).and_then(|routes| {
                 let address = address.with_default(443);
                 let mut listener = builder.proxy(id, address, allowed_net);
                 listener.additional_ports = additional_ports;
-                sni_proxies.push(SniProxy::new(listener, routes));
+                let mut proxy = SniProxy::new(listener, routes);
+                if let (Some(_), Some(passes)) = (subscribers, &builder.passes) {
+                    ensure!(
+                        proxy.routes.iter().any(|r| !matches!(r.names, Names::All)),
+                        "subscribers has no effect without a route with names or bd-route"
+                    );
+                    proxy = proxy.with_passes(passes.clone(), &builder.metrics);
+                }
+                sni_proxies.push(proxy);
+                Ok(())
             }),
             config::Listener::HttpProxy(proxy) => forward_proxy(id, proxy, 3128, &mut builder)
                 .map(|options| http_proxies.push(HttpProxy(options))),
@@ -275,6 +292,36 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     })
 }
 
+fn passes(
+    options: Option<config::Passes>,
+    listeners: &BTreeMap<String, config::Listener>,
+    builder: &Builder,
+) -> anyhow::Result<Option<Arc<Passes>>> {
+    let modes = listeners
+        .iter()
+        .filter_map(|(id, listener)| match listener {
+            config::Listener::SniProxy { subscribers, .. } => Some((id, (*subscribers)?)),
+            _ => None,
+        });
+    let modes: Vec<_> = modes.collect();
+    let Some((_, mode)) = modes.first().copied() else {
+        ensure!(
+            options.is_none(),
+            "[passes] has no effect without an SNI proxy with subscribers"
+        );
+        return Ok(None);
+    };
+    if let Some((id, _)) = modes.iter().find(|(_, other)| *other != mode) {
+        bail!("listener {id:?}: subscribers must be the same for all SNI proxies that have it");
+    }
+    let tenants = builder.tenants.clone();
+    let tenants = tenants.context("subscribers needs [tenants]")?;
+    let config::Passes { ttl, file } = options.unwrap_or_default();
+    ensure!(ttl > 0, "passes: ttl must not be 0");
+    let ttl = Duration::from_secs(ttl.into());
+    Ok(Some(Arc::new(Passes::new(tenants, mode, ttl, file))))
+}
+
 fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result<Control> {
     let key = |key: String| {
         let key = from_environment(key, |name| std::env::var(name).ok())?;
@@ -299,6 +346,7 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         lists: builder.managed_lists.clone(),
         bd: builder.bd_lists.as_ref().map(|(_, lists)| lists.clone()),
         device_lock: builder.device_lock.clone(),
+        passes: builder.passes.clone(),
         sessions: builder.sessions.clone(),
         metrics: builder.metrics.clone(),
         started: Timestamp::now(),
@@ -521,6 +569,7 @@ fn add_listener(
                 .clone()
                 .context("tenant-from-sni needs [tenants]")?,
             inactive: builder.resolver(&inactive)?,
+            passes: builder.passes.clone(),
         }),
     };
     listeners.push(Listener {
@@ -751,6 +800,7 @@ struct Builder {
     own_names: Arc<OwnNames>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
+    passes: Option<Arc<Passes>>,
     sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
     metrics: Arc<Metrics>,
@@ -2131,6 +2181,45 @@ mod tests {
         let limits = "[connection-limits]\ntotal = 1\n";
         let text = format!("{}\n{limits}", config(&format!("{{ {plain} }}")));
         assert!(build(Config::parse(&text).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn rejects_subscribers_without_effect() {
+        const TENANTS: &str = "[tenants]\nzone = 'dns.test'\nmap = 'm'\nsuspended-map = 's'\n\
+            [listeners.dot]\naddress = ':0'\nprotocol = 'dot'\nresolver = 'b'\n\
+            tenant-from-sni = true\ninactive-resolver = 'b'\n\
+            server-crt = 'c'\nserver-key = 'k'\n[groups.b]\ntype = 'drop'\n";
+        let proxy = |id: &str, options: &str| {
+            format!("[listeners.{id}]\naddress = ':0'\nprotocol = 'sni-proxy'\n{options}\n")
+        };
+        let routes = "routes = [{ names = ['.a.example'], servers = ['192.0.2.1'] }]\n";
+        let log = proxy("p", &format!("{routes}subscribers = 'log'"));
+        let valid = format!("{TENANTS}{log}[passes]\nttl = 60\nfile = 'f'");
+        assert!(build(Config::parse(&valid).unwrap()).is_ok());
+        let everything = "routes = [{ servers = ['192.0.2.1'] }]\nsubscribers = 'log'";
+        let enforce = proxy("q", &format!("{routes}subscribers = 'enforce'"));
+        for (text, expected) in [
+            (
+                format!("{TENANTS}{}[passes]", proxy("p", routes)),
+                "[passes] has no effect",
+            ),
+            (
+                format!("{TENANTS}{log}[passes]\nttl = 0"),
+                "ttl must not be 0",
+            ),
+            (
+                format!("{TENANTS}{}", proxy("p", everything)),
+                "without a route with names",
+            ),
+            (format!("{TENANTS}{log}{enforce}"), "must be the same"),
+            (
+                format!("{LISTENER}\n[groups.b]\ntype = 'drop'\n{log}"),
+                "needs [tenants]",
+            ),
+        ] {
+            let error = error(&text);
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 
     #[test]

@@ -11,8 +11,10 @@ use anyhow::Context;
 use async_trait::async_trait;
 use rdns_core::metrics::{CounterMap, Metrics};
 use rdns_core::{Resolver, Service, TenantId};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::passes::Passes;
 use crate::reload::{self, Reload};
 use crate::sessions::Sessions;
 use crate::tenant_source::Source;
@@ -42,6 +44,8 @@ pub struct Tenants {
     known: RwLock<HashMap<String, Status>>,
     /// Connections are closed when their tenant is suspended or removed.
     sessions: Arc<Sessions>,
+    /// Tells others about changes.
+    changed: watch::Sender<()>,
     /// Held while the files are read, so that nothing older replaces a change.
     changing: tokio::sync::Mutex<()>,
 }
@@ -51,6 +55,8 @@ pub struct TenantAccess {
     pub tenants: Arc<Tenants>,
     /// Answers the queries of inactive tenants.
     pub inactive: Arc<dyn Resolver>,
+    /// Lets these clients through the SNI proxy.
+    pub passes: Option<Arc<Passes>>,
 }
 
 impl Tenants {
@@ -72,6 +78,7 @@ impl Tenants {
             count: metrics.map("tenants.status"),
             known: RwLock::default(),
             sessions,
+            changed: watch::Sender::new(()),
             changing: tokio::sync::Mutex::default(),
         }
     }
@@ -81,6 +88,18 @@ impl Tenants {
         let name = server_name.to_ascii_lowercase();
         let code = name.strip_suffix(&self.zone)?.strip_suffix('.')?;
         is_code(code).then(|| TenantId::new(code))?
+    }
+
+    /// Whether tenants can have this name, or it is what their names end with.
+    pub(crate) fn has_name(&self, server_name: &str) -> bool {
+        let name = server_name.to_ascii_lowercase();
+        let rest = name.strip_suffix(&self.zone);
+        rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    }
+
+    /// Finishes after each change from now on.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     /// `None` if there is no such tenant.
@@ -154,6 +173,7 @@ impl Tenants {
                 let status = tenant.map(|tenant| self.status(tenant));
                 matches!(status, Some(None | Some(Status::Suspended)))
             });
+            self.changed.send_replace(());
         }
         Ok(())
     }

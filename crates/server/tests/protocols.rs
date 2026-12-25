@@ -29,12 +29,14 @@ use routedns_rs::device_report::Report;
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::odoh::{Odoh, Target};
+use routedns_rs::passes::{Mode, Passes};
 use routedns_rs::sessions::Sessions;
 use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -662,6 +664,7 @@ async fn tenant_server_with(
     let access = TenantAccess {
         tenants,
         inactive: inactive.clone(),
+        passes: None,
     };
     let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
     let server = start_with(ANY, transport, |listener| {
@@ -1002,6 +1005,11 @@ async fn the_admin_api_closes_connections() {
                 lists: None,
                 bd: None,
                 device_lock: Some(lock),
+                passes: listener.tenants.as_mut().map(|access| {
+                    let (mode, hour) = (Mode::Log, Duration::from_secs(3600));
+                    let passes = Passes::new(access.tenants.clone(), mode, hour, None);
+                    access.passes.insert(Arc::new(passes)).clone()
+                }),
                 sessions,
                 metrics: Arc::default(),
                 started: jiff::Timestamp::now(),
@@ -1053,7 +1061,20 @@ async fn the_admin_api_closes_connections() {
             timeout(TIMEOUT, closed).await.is_ok()
         };
 
+        assert_eq!(call("GET", "passes").await["passes"], json!([]));
+        assert!(ask(&*client("nobody.dns.test"), "a.").await.is_err());
         let (acme, _old) = connect().await;
+        // They have one before the first answer.
+        let list = call("GET", "passes").await["passes"].clone();
+        let list = list.as_array().unwrap().iter();
+        let list: Vec<_> = list
+            .map(|p| json!([p["ip"], p["tenant"], p["verdict"], p["connected"]]))
+            .collect();
+        let expected = [
+            json!(["127.0.0.1", "acme", "ok", true]),
+            json!(["127.0.0.1", "old", "inactive", true]),
+        ];
+        assert_eq!(list, expected, "{protocol:?}");
         call("POST", "tenants/ACME/suspend").await;
         assert!(is_closed("acme").await, "{protocol:?}");
         assert!(connections("old").await >= 1, "{protocol:?}");

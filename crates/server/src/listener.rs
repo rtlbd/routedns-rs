@@ -24,6 +24,7 @@ use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::device_lock::{DeviceLock, Held};
 use crate::dtls::DtlsServer;
 use crate::http::Http;
+use crate::passes;
 use crate::quic::QuicServer;
 use crate::sessions::{Sessions, Tracked};
 use crate::tenants::{Status, TenantAccess};
@@ -144,6 +145,7 @@ pub(crate) enum Channel {
 pub(crate) struct Counted(
     #[expect(dead_code, reason = "only dropped")] Option<Permit>,
     #[expect(dead_code, reason = "only dropped")] Option<Held>,
+    #[expect(dead_code, reason = "only dropped")] Option<passes::Held>,
 );
 
 /// A listener that has its address and is ready to serve.
@@ -247,7 +249,9 @@ impl Listener {
 
     /// Whether clients can use up something of their tenant by connecting.
     pub(crate) fn counts_for_tenant(&self) -> bool {
-        self.tenants.is_some() && (self.connections.is_some() || self.device_lock.is_some())
+        let has_passes = |access: &TenantAccess| access.passes.is_some();
+        let has_limits = self.connections.is_some() || self.device_lock.is_some();
+        (self.tenants.as_ref()).is_some_and(|access| has_limits || has_passes(access))
     }
 
     /// Counts a connection for the tenant of the client, as long as the result
@@ -259,15 +263,19 @@ impl Listener {
         fingerprint: Option<Fingerprint>,
         close: &CancellationToken,
     ) -> Result<Counted, &'static str> {
-        let tenant = client.tenant.as_ref().filter(|_| self.tenants.is_some());
-        let Some(tenant) = tenant else {
+        let (Some(access), Some(tenant)) = (&self.tenants, &client.tenant) else {
             return Ok(Counted::default());
+        };
+        // Only for those that may connect, and before they get an answer.
+        let pass = || {
+            let passes = access.passes.as_ref();
+            passes.map(|passes| passes.hold(tenant, client.source_ip))
         };
         let counted = || {
             let connections = self.connections.as_ref();
             let permit = connections.map(|c| c.tenant(tenant)).transpose()?;
             let Some(lock) = &self.device_lock else {
-                return Ok(Counted(permit, None));
+                return Ok(Counted(permit, None, pass()));
             };
             let fingerprint = fingerprint.ok_or("device-unknown")?;
             let device = lock.enter(tenant, client.source_ip, fingerprint, close.clone());
@@ -276,7 +284,7 @@ impl Listener {
                 info!(listener = %self.id, tenant, %ip, "refused: too many devices");
                 return Err("device-lock");
             }
-            Ok(Counted(permit, device))
+            Ok(Counted(permit, device, pass()))
         };
         counted().inspect_err(|reason| self.metrics.errors.inc(reason))
     }
