@@ -370,6 +370,7 @@ def test(folder, dns, proxy):
     expect("as long as it lasts", [visit(folder, STRANGER), proxy.api("DELETE", f"passes/{STRANGER}")["removed"], visit(folder, STRANGER)],
            [f"{SITE}:443", 1, "closed"])
     problems = lambda server, code: [problem["id"] for problem in server.api("GET", f"tenants/{code}/diagnose")["problems"]]
+    expect("nothing is wrong with the servers", [server.api("GET", "alerts")["alerts"] for server in (dns, proxy)], [[], []])
     expect("both know what is wrong", [problems(server, code) for server in (dns, proxy) for code in ("482913", "900001", "1")],
            [[], ["switched-off"], ["unknown"]] * 2)
 

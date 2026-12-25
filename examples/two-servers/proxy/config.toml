@@ -33,6 +33,15 @@ address = { open = 200, new = 1000, window = 30 }
 ttl = 3600
 file = "/data/passes.json"
 
+# Tells you about trouble. Without TELEGRAM_TOKEN, only the API does.
+[alerts]
+name = "Proxy server"
+file = "/data/alerts.json"
+
+[alerts.telegram]
+token = "${TELEGRAM_TOKEN}"
+chat = "${TELEGRAM_CHAT}"
+
 # Changed with the API below. A ban ends all connections of an address.
 [bans]
 file = "/data/bans.json"

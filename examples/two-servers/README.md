@@ -219,6 +219,27 @@ api -X DELETE http://127.0.0.1:8443/api/v1/passes/IP                         # �
 | BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
 | আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
 
+### Telegram-এ খবর
+
+সার্ভার নিজেই জানায়: সার্টিফিকেটের মেয়াদ ফুরাচ্ছে, গ্রাহকের তালিকা আসছে না, অন্য সার্ভার উত্তর দিচ্ছে না, বা বেশির ভাগ সাইট খুলছে না। গ্রাহকের IP, কোড বা সাইটের নাম পাঠায় না।
+
+1. Telegram-এ [@BotFather](https://t.me/BotFather)-কে `/newbot` লিখুন, একটা token দেবে।
+2. নতুন bot-কে যেকোনো কিছু লিখুন, তারপর নিজের নম্বর দেখুন। `"chat":{"id":` এর পরের সংখ্যাটাই:
+
+```sh
+read -rsp 'token: ' T; echo; curl -sS "https://api.telegram.org/bot$T/getUpdates"; unset T
+```
+
+3. দুই সার্ভারের `.env`-এ `TELEGRAM_TOKEN` আর `TELEGRAM_CHAT` বসান, তারপর `docker compose up -d --wait`।
+4. পরীক্ষা, proxy সার্ভারে:
+
+```sh
+api -X POST http://127.0.0.1:8443/api/v1/alerts/test
+api http://127.0.0.1:8443/api/v1/alerts          # এখন কী কী সমস্যা আছে
+```
+
+একটা সার্ভার পুরো বন্ধ হলে সে নিজে জানাতে পারে না, অন্যটা জানায়।
+
 ### লাইন বদল
 
 DNS সার্ভারে, `~/dns` ফোল্ডারে:

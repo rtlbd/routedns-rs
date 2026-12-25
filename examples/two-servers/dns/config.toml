@@ -3,8 +3,7 @@
 # address, and carries the traffic of those customers only.
 #
 # For that, it has to know who asks. So this server says so at the start of each
-# connection, with the PROXY protocol, which isn't encrypted. Keep it between the
-# two servers, with WireGuard for example.
+# connection. LINK_SECRET encrypts it.
 #
 # Nothing has to be changed here: "${NAME}" comes from .env, by way of
 # docker-compose.yml. README.md says how to set it all up.
@@ -41,6 +40,15 @@ key = "${API_KEY}"
 # its encryption off and on, and that is kept here.
 [links]
 file = "/data/links.json"
+
+# Tells you about trouble. Without TELEGRAM_TOKEN, only the API does.
+[alerts]
+name = "DNS server"
+file = "/data/alerts.json"
+
+[alerts.telegram]
+token = "${TELEGRAM_TOKEN}"
+chat = "${TELEGRAM_CHAT}"
 
 # Changed with the API below. A ban ends all connections of an address.
 [bans]

@@ -121,6 +121,18 @@ pub struct Lists<T: List> {
     /// How often to reload them.
     refresh: Option<Duration>,
     current: RwLock<Current<T>>,
+    /// Why each source couldn't be loaded the last time.
+    errors: RwLock<Vec<Option<String>>>,
+}
+
+/// A list that couldn't be loaded the last time.
+pub struct ListFailure<'a> {
+    /// What the configuration calls it.
+    pub name: &'a str,
+    /// Whether an older one is used.
+    pub was_loaded: bool,
+    /// Without the address of the list.
+    pub error: String,
 }
 
 struct Current<T> {
@@ -150,9 +162,28 @@ impl<T: List> Lists<T> {
                 loaded: sources.iter().map(|_| Arc::default()).collect(),
                 added: Vec::new(),
             }),
+            errors: RwLock::new(sources.iter().map(|_| None).collect()),
             sources,
             refresh,
         }
+    }
+
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// Those of the configuration that aren't up to date.
+    pub fn failures(&self) -> Vec<ListFailure<'_>> {
+        let errors = self.errors.read().unwrap();
+        let lists = self.configured().into_iter().zip(errors.iter());
+        let failures = lists.filter_map(|((source, list), error)| {
+            Some(ListFailure {
+                name: &source.name,
+                was_loaded: !list.is_empty(),
+                error: error.clone()?,
+            })
+        });
+        failures.collect()
     }
 
     /// The lists of the configuration, with what is in them now.
@@ -229,8 +260,14 @@ impl<T: List> Lists<T> {
 
     async fn load(&self, index: usize) -> anyhow::Result<()> {
         let source = &self.sources[index];
-        let list = source.location.load(&source.format).await?;
-        self.replace(index, list);
+        let result = source.location.load(&source.format).await;
+        let error = result.as_ref().err().map(|error| match source.location {
+            // The first part says which list it is, with its whole address.
+            Location::Http { .. } => error.root_cause().to_string(),
+            _ => format!("{error:#}"),
+        });
+        self.errors.write().unwrap()[index] = error;
+        self.replace(index, result?);
         Ok(())
     }
 

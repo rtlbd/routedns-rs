@@ -295,6 +295,8 @@ metrics.
 | `DELETE passes/<ip>` | Ends that before |
 | `GET links` | For [DNS on another server](#dns-on-another-server): the servers that this one asks, and whether they work, and those that ask this one |
 | `PATCH links/<resolver>` | Changes the encryption: `{"encrypted": false}` |
+| `GET alerts` | The [alerts](#alerts) that there are, up to 100 of the past, and whether they can be sent: `telegram` is `ok`, `failing`, `unused` or `off` |
+| `POST alerts/test` | Sends a test message now, with status 502 and the reason if that doesn't work, or 409 without Telegram |
 | `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
 | `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
 | `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
@@ -364,6 +366,51 @@ server, ask both, since each only knows its own part.
 | `no-pass` | The SNI proxy doesn't know the address |
 
 `last_seen` and `last_refused` say when and from where, since the start.
+
+## Alerts
+
+The server can tell you about trouble before your customers do, with Telegram
+and in the [admin API](#admin-api):
+
+```toml
+[alerts]
+name = "Proxy"                 # which server it is, for the messages
+file = "/data/alerts.json"     # so that a restart doesn't repeat them
+
+[alerts.telegram]
+token = "${TELEGRAM_TOKEN}"
+chat = "${TELEGRAM_CHAT}"
+```
+
+For the token, write `/newbot` to [@BotFather](https://t.me/BotFather). Then write
+something to the new bot, and look for `"chat":{"id":...}` in
+`https://api.telegram.org/bot<token>/getUpdates`. Groups have a negative number.
+Try it with `POST alerts/test`. If both variables are there but empty, nothing is
+sent.
+
+| Alert | When |
+|---|---|
+| A certificate expires | Within 14 days, or already |
+| New files of a certificate can't be used | After a minute |
+| The list of tenants can't be updated | For 10 minutes |
+| A list can't be loaded: blocklists, allowlists, Bangladeshi names | For an hour |
+| [DNS on another server](#dns-on-another-server): the other one doesn't answer, or doesn't ask any more | After 2 minutes, or 5 |
+| A server of a route of the [SNI proxy](#sni-proxy) can't be reached, or refuses the login | 3 times in a row, and for 2 minutes |
+| Most sites can't be reached through a route | 5 sites or more, for 3 clients or more, within 10 minutes |
+| Most questions to a DNS server fail, or to a group such as `fail-back` | 5 names or more, for 3 clients or more, within 10 minutes |
+
+- There is one message when it starts, one when it is over, and one each day in
+  between. It is over after 5 minutes without the problem. That takes longer
+  each time if it comes back within 2 hours, up to an hour.
+- Only the last attempt of each name counts, so an app that repeats the same
+  question doesn't cause an alert. With few clients, some trouble stays unseen.
+- Clients without a subscription don't count for the sites of a route.
+- A DNS server that you have removed is forgotten after a week.
+- Without any traffic, an alert about it goes on, since nobody knows.
+- If Telegram can't be reached, messages are sent later, with a pause of up to 10
+  minutes between attempts.
+- Messages don't say who uses the server or which sites. They do have the
+  addresses of your own servers and the names of your lists.
 
 ## Bangladeshi names
 
@@ -542,7 +589,8 @@ shared-secret = "${LINK_SECRET}"
   while it runs. That is kept in `file`, and refused if the other server doesn't
   answer that way.
 - Without `shared-secret`, others on the way can read the header, also with `dot`.
-- `[links]` checks every `interval` seconds, or 60, whether the other server answers.
+- `[links]` checks every `interval` seconds, or 60, and at most 120, whether the
+  other server answers.
 - Several DNS servers can use one proxy server. With several proxy servers, the
   one that answers is the one that gets the pass and the traffic.
 

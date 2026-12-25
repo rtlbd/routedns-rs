@@ -370,6 +370,8 @@ def two_servers(lab, report, ask):
         "DNS_SERVER_IP": "127.0.0.1",
         "PUBLIC_IP": here,
         "LINK_SECRET": "s" * 32,
+        "TELEGRAM_TOKEN": "",
+        "TELEGRAM_CHAT": "",
         "BD_SOCKS5": "socks5://127.0.0.1:1080",
         "BD_HTTP": f"http://{LOGIN}@127.0.0.1:3128",
     }

@@ -17,6 +17,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::admin::is_same;
+use crate::alerts::Alerts;
 use crate::bans::Bans;
 use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
@@ -51,6 +52,7 @@ pub struct Control {
     pub passes: Option<Arc<Passes>>,
     pub links: Option<Arc<Links>>,
     pub incoming: Arc<Contacts>,
+    pub alerts: Option<Arc<Alerts>>,
     pub sessions: Arc<Sessions>,
     /// Whether customers use DNS here, and not only the proxy.
     pub serves_tenants: bool,
@@ -275,6 +277,14 @@ impl Control {
                 change(&format!("link {id}, encrypted: {encrypted}"));
                 Ok(json!(link))
             }
+            ("GET", ["alerts"]) => Ok(self.alerts()?.overview()),
+            ("POST", ["alerts", "test"]) => {
+                let missing = || error(StatusCode::CONFLICT, "Telegram isn't configured");
+                let result = self.alerts()?.test().await.ok_or_else(missing)?;
+                result.map_err(|reason| (StatusCode::BAD_GATEWAY, reason))?;
+                change("send a test message");
+                Ok(json!({ "status": "ok" }))
+            }
             ("GET", ["names"]) => {
                 let lists = self.lists()?.clone();
                 let names = finish(async move { lists.list_names() }).await?;
@@ -390,13 +400,14 @@ impl Control {
                 _,
                 [
                     "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
-                    | "passes" | "links",
+                    | "passes" | "links" | "alerts",
                 ]
                 | [
                     "tenants" | "bans" | "lists" | "names" | "links" | "passes",
                     _,
                 ]
                 | ["lists", _, "refresh"]
+                | ["alerts", "test"]
                 | ["bd", "names" | "lists"]
                 | ["bd", "names" | "lists", _]
                 | ["bd", "lists", _, "refresh"]
@@ -488,6 +499,11 @@ impl Control {
     fn passes(&self) -> Result<&Arc<Passes>, (StatusCode, String)> {
         let missing = || error(StatusCode::NOT_FOUND, "no SNI proxy has subscribers");
         self.passes.as_ref().ok_or_else(missing)
+    }
+
+    fn alerts(&self) -> Result<&Arc<Alerts>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[alerts] isn't configured");
+        self.alerts.as_ref().ok_or_else(missing)
     }
 
     fn tenant(&self, code: &str) -> Result<(TenantId, Status), (StatusCode, String)> {

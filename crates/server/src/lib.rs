@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod alerts;
 mod api;
 pub mod bans;
 pub mod bd_lists;

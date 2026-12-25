@@ -117,6 +117,11 @@ impl Tenants {
         rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
     }
 
+    /// Whether the API with the list didn't work the last time.
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.source.as_ref().is_some_and(Source::has_failed)
+    }
+
     /// Finishes after each change from now on.
     pub(crate) fn changes(&self) -> watch::Receiver<()> {
         self.changed.subscribe()

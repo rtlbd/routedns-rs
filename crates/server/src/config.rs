@@ -26,6 +26,8 @@ pub struct Config {
     pub proxy_log: Option<ProxyLog>,
     /// For SNI proxies with `subscribers`.
     pub passes: Option<Passes>,
+    /// Tells the owner when something doesn't work.
+    pub alerts: Option<Alerts>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
     pub links: Option<Links>,
@@ -47,6 +49,32 @@ pub struct ProxyLog {
     pub output_format: LogFormat,
     /// Or else the standard output.
     pub output_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Alerts {
+    /// Which server it is, for the messages.
+    pub name: Option<String>,
+    /// Where to keep them for a restart.
+    pub file: Option<PathBuf>,
+    /// Where to send them.
+    pub telegram: Option<Telegram>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Telegram {
+    /// This and `chat` can be `${NAME}`, for a variable in the environment. If
+    /// both are empty, nothing is sent.
+    pub token: String,
+    pub chat: String,
+    #[serde(default = "default_telegram_url")]
+    pub url: String,
+}
+
+fn default_telegram_url() -> String {
+    "https://api.telegram.org".into()
 }
 
 /// Which addresses have used DNS with a subscription.

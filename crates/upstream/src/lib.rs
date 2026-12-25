@@ -32,7 +32,7 @@ pub use rdns_dtls::MAX_MESSAGE;
 use rdns_dtls::{Session, Settings};
 use rdns_proxy_protocol::{TENANT_TLV, Tlv, encode_v2};
 use rustls::RootCertStore;
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -142,8 +142,18 @@ fn identity((certificate, key): (&Path, &Path)) -> anyhow::Result<Identity> {
     let certificates = CertificateDer::pem_file_iter(certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .with_context(|| read(certificate))?;
-    let key = PrivateKeyDer::from_pem_file(key).with_context(|| read(key))?;
+    let key = private_key(key)?;
     Ok((certificates, key))
+}
+
+/// Reads a private key. The errors don't have any part of the file in them.
+pub fn private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
+    let key = PrivateKeyDer::from_pem_file(path).map_err(|error| match error {
+        pem::Error::Io(error) => error.into(),
+        pem::Error::NoItemsFound => anyhow::anyhow!("there is no private key in it"),
+        _ => anyhow::anyhow!("it isn't a valid PEM file"),
+    });
+    key.with_context(|| format!("reading {}", path.display()))
 }
 
 /// A resolver that forwards queries to one server.

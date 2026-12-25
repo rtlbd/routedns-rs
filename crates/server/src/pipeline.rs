@@ -1,6 +1,6 @@
 //! Turns a configuration into listeners connected to resolvers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +35,7 @@ use rustls::pki_types::ServerName;
 use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
+use crate::alerts::{self, Alerts, WatchedResolver};
 use crate::bans::Bans;
 use crate::bd_lists::{self, BdLists};
 use crate::certificate::Certificate;
@@ -115,7 +116,22 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             .listeners
             .values()
             .any(config::Listener::serves_tenants),
+        alerts: None,
+        alternatives: HashSet::new(),
     };
+    if let Some(options) = config.alerts {
+        let has_api = |listener: &config::Listener| {
+            matches!(listener, config::Listener::Admin { api: Some(_), .. })
+        };
+        ensure!(
+            options.telegram.is_some() || config.listeners.values().any(has_api),
+            "[alerts] has no effect without [alerts.telegram] or an admin listener with api"
+        );
+        let alerts = Alerts::new(options, alerts::INTERVAL).context("alerts")?;
+        builder.alerts = Some(Arc::new(alerts));
+        let groups = config.groups.values();
+        builder.alternatives = groups.flat_map(alternatives).cloned().collect();
+    }
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
         let refresh = Duration::from_secs(bans.refresh);
@@ -210,7 +226,12 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     }
 
     if let Some(options) = config.links {
-        ensure!(options.interval > 0, "links: interval must not be 0");
+        // The other server notices if this one is gone.
+        ensure!(
+            (1..=links::MAX_INTERVAL).contains(&options.interval),
+            "links: interval must be from 1 to {}",
+            links::MAX_INTERVAL
+        );
         ensure!(
             !builder.outgoing.is_empty(),
             "[links] has no effect without a resolver with protocol \"tcp\" and proxy-protocol"
@@ -234,6 +255,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     let mut socks_proxies = Vec::new();
     for (id, listener) in config.listeners {
         let context = format!("listener {id:?}");
+        let route_names = route_names(&listener);
         let result = match listener {
             config::Listener::SniProxy {
                 address,
@@ -252,6 +274,9 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
                         "subscribers has no effect without a route with names or bd-route"
                     );
                     proxy = proxy.with_passes(passes.clone(), &builder.metrics);
+                }
+                if let Some(alerts) = &builder.alerts {
+                    proxy = proxy.with_alerts(alerts, route_names);
                 }
                 sni_proxies.push(proxy);
                 Ok(())
@@ -310,6 +335,25 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
                 .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
         "[connection-limits] has no effect: clients only come over UDP or through a proxy"
     );
+    if let Some(alerts) = &builder.alerts {
+        for certificate in builder.certificates.values() {
+            alerts.watch(certificate.clone());
+        }
+        if let Some(tenants) = &builder.tenants {
+            alerts.watch(tenants.clone());
+        }
+        if let Some(lists) = &builder.managed_lists {
+            alerts.watch(lists.clone());
+        }
+        if let Some((_, lists)) = &builder.bd_lists {
+            alerts.watch(lists.clone());
+        }
+        if let Some(links) = &builder.links {
+            alerts.watch(links.clone());
+        }
+        alerts.watch(builder.incoming.clone());
+        builder.services.push(alerts.clone());
+    }
     // Those of proxies need another one for the site.
     let files = if has_proxies { 2 } else { 1 };
     Ok(Pipeline {
@@ -380,6 +424,7 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         passes: builder.passes.clone(),
         links: builder.links.clone(),
         incoming: builder.incoming.clone(),
+        alerts: builder.alerts.clone(),
         sessions: builder.sessions.clone(),
         serves_tenants: builder.serves_tenants,
         metrics: builder.metrics.clone(),
@@ -709,6 +754,19 @@ fn forward_proxy(
     })
 }
 
+/// What to call the routes of an SNI proxy in alerts.
+fn route_names(listener: &config::Listener) -> Vec<String> {
+    let config::Listener::SniProxy { routes, .. } = listener else {
+        return Vec::new();
+    };
+    let names = routes.iter().zip(1..);
+    let names = names.map(|(route, number)| match &route.bd_route {
+        Some(name) => name.clone(),
+        None => number.to_string(),
+    });
+    names.collect()
+}
+
 fn sni_routes(
     routes: Vec<config::SniRoute>,
     builder: &mut Builder,
@@ -770,7 +828,12 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
                 "balance and proxy-protocol only work with servers"
             );
             let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
-            return Ok(sni_proxy::Route { names, target, log });
+            return Ok(sni_proxy::Route {
+                names,
+                target,
+                log,
+                check: None,
+            });
         }
         (None, Some(_)) if is_direct => bail!("\"direct\" needs a resolver as well"),
         (_, Some(servers)) => servers,
@@ -798,7 +861,12 @@ fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<s
     };
     let servers = sni_proxy::Servers::new(servers, balance, route.proxy_protocol);
     let target = sni_proxy::Target::Servers(servers);
-    Ok(sni_proxy::Route { names, target, log })
+    Ok(sni_proxy::Route {
+        names,
+        target,
+        log,
+        check: None,
+    })
 }
 
 /// Reads a seed that is written in hexadecimal.
@@ -895,6 +963,20 @@ struct Builder {
     proxy_log: Option<ProxyLog>,
     /// By their files, since listeners can share them.
     certificates: HashMap<(PathBuf, PathBuf), Arc<Certificate>>,
+    alerts: Option<Arc<Alerts>>,
+    /// Resolvers in groups that use another one if they fail.
+    alternatives: HashSet<String>,
+}
+
+/// The resolvers of a group that chooses one of them for each query.
+fn alternatives(group: &Group) -> &[String] {
+    match group {
+        Group::FailBack { resolvers, .. }
+        | Group::Random { resolvers, .. }
+        | Group::RoundRobin { resolvers }
+        | Group::Fastest { resolvers } => resolvers,
+        _ => &[],
+    }
 }
 
 impl Builder {
@@ -959,14 +1041,25 @@ impl Builder {
         let Some(node) = self.nodes.remove(id) else {
             bail!("resolver {id:?} doesn't exist");
         };
+        // Not those of which others take the place.
+        let is_watched = match &node {
+            Node::Upstream(_) => !self.alternatives.contains(id),
+            Node::Group(group) => !alternatives(group).is_empty(),
+            Node::Router(_) => false,
+        };
         self.path.push(id.to_owned());
-        let resolver = match node {
+        let mut resolver = match node {
             Node::Upstream(upstream) => self.upstream(id, *upstream),
             Node::Group(group) => self.group(id, *group),
             Node::Router(router) => self.router(id, router),
         }
         .with_context(|| format!("{id:?}"))?;
         self.path.pop();
+        if let Some(alerts) = self.alerts.as_ref().filter(|_| is_watched) {
+            let watched = Arc::new(WatchedResolver::new(resolver));
+            alerts.watch(watched.clone());
+            resolver = watched;
+        }
         self.built.insert(id.to_owned(), resolver.clone());
         Ok(resolver)
     }
@@ -1799,6 +1892,9 @@ impl Builder {
         let refresh = (refresh > 0).then(|| Duration::from_secs(refresh));
         let lists = Arc::new(Lists::new(id, sources, refresh));
         self.services.push(lists.clone());
+        if let Some(alerts) = &self.alerts {
+            alerts.watch(lists.clone());
+        }
         lists
     }
 
@@ -2605,7 +2701,7 @@ mod tests {
             ),
             (
                 format!("[links]\ninterval = 0\n{}", config(front, server)),
-                "interval must not be 0",
+                "interval must be from 1 to 120",
             ),
         ] {
             let error = error(&text);

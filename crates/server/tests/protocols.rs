@@ -1016,6 +1016,7 @@ async fn the_admin_api_closes_connections() {
                 links: None,
                 incoming: Arc::default(),
                 serves_tenants: true,
+                alerts: None,
                 sessions,
                 metrics: Arc::default(),
                 started: jiff::Timestamp::now(),

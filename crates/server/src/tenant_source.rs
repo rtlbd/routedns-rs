@@ -135,6 +135,11 @@ impl Source {
         }
     }
 
+    /// Whether the last update failed.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.has_failed.load(Ordering::Relaxed)
+    }
+
     /// Gets the list. If that fails, the previous one stays.
     pub(crate) async fn update(&self) -> anyhow::Result<()> {
         // An older answer must not replace a newer one.

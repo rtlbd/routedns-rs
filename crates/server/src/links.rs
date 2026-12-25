@@ -10,18 +10,25 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rdns_core::Service;
 use rdns_upstream::StreamClient;
 use serde::{Deserialize, Serialize};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
+use crate::alerts::{Check, Problem};
 use crate::reload;
 
 const VERSION: u32 = 1;
 /// How many servers to remember for a listener.
 const MAX_SERVERS: usize = 100;
+/// The longest time between checks, in seconds.
+pub(crate) const MAX_INTERVAL: u64 = 120;
+/// A server that checks ours is gone after this time without a check.
+const GONE: SignedDuration = SignedDuration::from_mins(5);
+/// Then it was most likely removed on purpose.
+const FORGOTTEN: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 /// The servers that ours asks with the PROXY protocol.
 pub struct Links {
@@ -92,6 +99,11 @@ impl Link {
             client,
             health,
         }
+    }
+
+    /// The ID of its alert.
+    fn problem(&self) -> String {
+        format!("link:{}", self.id)
     }
 
     async fn check(&self) {
@@ -248,6 +260,32 @@ impl Service for Links {
     }
 }
 
+impl Check for Links {
+    fn problems(&self) -> Vec<Problem> {
+        let failed = self.links.iter().filter_map(|link| {
+            let health = link.health.lock().unwrap();
+            let error = health.as_ref()?.result.as_ref().err()?;
+            let text = format!(
+                "The server {} doesn't answer ({:?} in the configuration): {error}",
+                link.address, link.id
+            );
+            let id = link.problem();
+            Some(Problem { id, text })
+        });
+        failed.collect()
+    }
+
+    /// Longer than it takes to update the other server.
+    fn rounds(&self) -> u32 {
+        5
+    }
+
+    fn is_unsure(&self, id: &str) -> bool {
+        let link = self.links.iter().find(|link| link.problem() == id);
+        link.is_some_and(|link| link.health.lock().unwrap().is_none())
+    }
+}
+
 /// The servers that ask ours with the PROXY protocol, by listener.
 #[derive(Default)]
 pub struct Contacts(Mutex<BTreeMap<String, HashMap<IpAddr, Contact>>>);
@@ -308,5 +346,102 @@ impl Contacts {
             }));
         }
         list
+    }
+}
+
+impl Contacts {
+    /// Those that used to check ours, but don't any more.
+    fn gone(&self, now: Timestamp) -> Vec<Problem> {
+        let mut last: BTreeMap<IpAddr, Timestamp> = BTreeMap::new();
+        for server in self.list() {
+            let Some(checked) = server.checked_at else {
+                continue;
+            };
+            let latest = last.entry(server.ip).or_insert(checked);
+            *latest = checked.max(*latest);
+        }
+        last.retain(|_, checked| (GONE..FORGOTTEN).contains(&now.duration_since(*checked)));
+        let problems = last.into_keys().map(|ip| Problem {
+            id: format!("{INCOMING}{ip}"),
+            text: format!("The server {ip} doesn't ask this one any more. It may be down."),
+        });
+        problems.collect()
+    }
+}
+
+const INCOMING: &str = "incoming:";
+
+impl Check for Contacts {
+    fn problems(&self) -> Vec<Problem> {
+        self.gone(Timestamp::now())
+    }
+
+    /// After a restart, until it asks again.
+    fn is_unsure(&self, id: &str) -> bool {
+        let Some(ip) = id.strip_prefix(INCOMING) else {
+            return false;
+        };
+        let list = self.list();
+        let mut same = list.iter().filter(|server| server.ip.to_string() == ip);
+        same.all(|server| server.checked_at.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rdns_core::metrics::Metrics;
+    use rdns_upstream::{Options, Transport};
+
+    use super::*;
+
+    fn client() -> Arc<StreamClient> {
+        let options = Options {
+            host: "192.0.2.1".into(),
+            port: 53,
+            timeout: Duration::from_secs(1),
+            transport: Transport::Tcp,
+            proxy_protocol: true,
+        };
+        Arc::new(StreamClient::new("proxy", options, &Metrics::default()))
+    }
+
+    #[test]
+    fn notices_servers_that_are_gone() {
+        let contacts = Contacts::default();
+        let (dns, haproxy) = ([192, 0, 2, 1].into(), [192, 0, 2, 2].into());
+        let id = "incoming:192.0.2.1";
+        assert!(contacts.is_unsure(id));
+        contacts.note("dns", dns, true, false);
+        // It never checks this server.
+        contacts.note("dns", haproxy, false, false);
+        assert!(contacts.is_unsure(id));
+        contacts.note("dns", dns, true, true);
+        contacts.note("other", dns, true, true);
+        assert!(!contacts.is_unsure(id) && !contacts.is_unsure("link:dns"));
+
+        let now = Timestamp::now();
+        let gone = |minutes| {
+            let problems = contacts.gone(now + SignedDuration::from_mins(minutes));
+            problems.into_iter().map(|p| p.id).collect::<Vec<_>>()
+        };
+        assert!(gone(0).is_empty() && gone(4).is_empty());
+        assert_eq!(gone(6), [id]);
+        assert_eq!(gone(6 * 24 * 60), [id]);
+        assert!(gone(8 * 24 * 60).is_empty());
+    }
+
+    #[test]
+    fn notices_servers_that_dont_answer() {
+        let link = Link::new("proxy".into(), "192.0.2.1:53".into(), client());
+        let links = Links::new(None, Duration::from_secs(60), vec![link]);
+        assert!(links.is_unsure("link:proxy") && !links.is_unsure("link:other"));
+        assert!(links.problems().is_empty());
+        links.links[0].note(Err("timed out".into()));
+        let problem = links.problems().pop().unwrap();
+        assert_eq!(problem.id, "link:proxy");
+        assert!(problem.text.contains("192.0.2.1:53") && problem.text.ends_with("timed out"));
+        assert!(!links.is_unsure("link:proxy"));
+        links.links[0].note(Ok(Duration::from_millis(3)));
+        assert!(links.problems().is_empty());
     }
 }

@@ -23,7 +23,8 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::passes::{Entered, Mode, Passes};
+use crate::alerts::{Alerts, RouteCheck};
+use crate::passes::{Entered, Mode, Passes, Verdict};
 use crate::proxy::{
     Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, Visit, dial,
     relay,
@@ -59,6 +60,17 @@ impl SniProxy {
     pub fn with_passes(mut self, passes: Arc<Passes>, metrics: &Metrics) -> Self {
         let results = metrics.map(&format!("listener.{}.pass", self.listener.id));
         self.passes = Some((passes, results));
+        self
+    }
+
+    /// Tells when one of the routes doesn't work. They have no names of their
+    /// own, so these are for the messages.
+    pub fn with_alerts(mut self, alerts: &Alerts, names: Vec<String>) -> Self {
+        for (route, name) in self.routes.iter_mut().zip(names) {
+            let check = Arc::new(RouteCheck::new(&self.listener.id, &name));
+            alerts.watch(check.clone());
+            route.check = Some(check);
+        }
         self
     }
 
@@ -123,6 +135,8 @@ pub struct Route {
     pub target: Target,
     /// Whether its connections are in the log, if there is one.
     pub log: bool,
+    /// Finds out whether it works, if someone wants to know.
+    pub check: Option<Arc<RouteCheck>>,
 }
 
 /// Which names a route is for.
@@ -450,12 +464,12 @@ impl SniProxy {
         let listener = &self.listener;
         let local = client.local_addr()?;
         let mut first = Vec::new();
-        let (mut stream, rest, label) = match &route.target {
+        let reached = match &route.target {
             Target::Site(resolver) => {
                 let name = name.ok_or(Closed::NoRoute(None))?;
                 let stream = listener.site(resolver, name, local.port(), peer.ip());
-                let stream = stream.await?;
-                (stream, Vec::new(), DIRECT.to_owned())
+                let stream = stream.await;
+                stream.map(|stream| (stream, Vec::new(), DIRECT.to_owned()))
             }
             Target::Servers(servers) => {
                 if servers.proxy_protocol {
@@ -464,9 +478,16 @@ impl SniProxy {
                     let header = encode_v2(canonical(peer), canonical(local), &[]);
                     first = header.map_err(io::Error::other)?;
                 }
-                self.server(servers, name, local.port()).await?
+                self.server(servers, route, name, local.port()).await
             }
         };
+        // Whoever has no subscription may be up to anything.
+        if let Some(check) = &route.check
+            && (visit.pass.is_empty() || visit.pass == Verdict::Ok.name())
+        {
+            check.note(peer.ip(), name, reached.is_ok());
+        }
+        let (mut stream, rest, label) = reached?;
         visit.connected(&stream);
         listener.metrics.forwarded.inc(&label);
         visit.sent(hello.len());
@@ -490,12 +511,17 @@ impl SniProxy {
     async fn server(
         &self,
         servers: &Servers,
+        route: &Route,
         name: Option<&str>,
         port: u16,
     ) -> Result<(TcpStream, Vec<u8>, String), Closed> {
         for server in servers.order(self.listener.timeouts.retry) {
             let label = server.address(port).to_string();
-            match server.connect(name, port, &self.listener.timeouts).await {
+            let result = server.connect(name, port, &self.listener.timeouts).await;
+            if let Some(check) = &route.check {
+                check.note_server(&label, result.as_ref().map(|_| ()));
+            }
+            match result {
                 Ok((stream, rest)) => return Ok((stream, rest, label)),
                 Err(error) => self.listener.failed(&label, name, &error),
             }

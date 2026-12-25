@@ -24,6 +24,8 @@ services:
       BIND_BASE_URL: ${BIND_BASE_URL:?write it to .env}
       API_KEY: ${API_KEY:?write it to .env}
       ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+      TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
     volumes:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
       # fullchain.pem and privkey.pem, readable for the user with ID 1000
