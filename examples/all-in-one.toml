@@ -1,0 +1,194 @@
+# One server for everything: customers with their own names, as in
+# tenant-server.toml, and the traffic for Bangladeshi names, as in bd-proxy.toml.
+# Only customers with a subscription get these names, and only from their
+# addresses is the traffic forwarded.
+#
+# It needs what tenant-server.toml needs, and the ports of the SNI proxy, which
+# are 443 and 20002 here, only for TCP. Change: dns.example.com, 198.51.100.1 (the
+# public address of this server) and the addresses of the proxies.
+#
+# Clients have to come with the same address for DNS and for the traffic. So
+# don't give the server an IPv6 address in DNS, since these names have none.
+
+[tenants]
+zone = "dns.example.com"
+# Written by this server. It is used after a restart if the API doesn't work.
+map = "/data/tenants.map"
+# Lines with a tenant and 1. These can't connect. The file can be missing.
+suspended-map = "/data/suspended.map"
+
+[tenants.source]
+url = "${MAP_BASE_URL}"
+key = "${API_KEY}"
+interval = 60
+
+[connection-limits]
+total = 5000
+address = { open = 200, new = 1000, window = 30 }
+tenant = { open = 30, new = 240, window = 60 }
+
+# At most 3 devices for each customer. A device is an address together with a
+# kind of TLS client. It keeps its place for "ttl" seconds after it has left.
+[device-lock]
+devices = 3
+ttl = 600
+
+# So that the API can list the devices. Remove this if you don't need it.
+[device-lock.report]
+url = "${BIND_BASE_URL}"
+key = "${API_KEY}"
+
+# Changed with the API below. A ban ends all connections of an address.
+[bans]
+file = "/data/bans.json"
+
+# Addresses from which customers have used DNS. They are kept for an hour after
+# the last connection, and in this file for a restart.
+[passes]
+ttl = 3600
+file = "/data/passes.json"
+
+# The API for an admin panel. Only programs on this machine reach it with the
+# port above. For a panel elsewhere, publish the port and set allowed-net.
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+# Get a key with: openssl rand -hex 32
+api = { key = "${ADMIN_KEY}" }
+
+[listeners.dot]
+address = ":853"
+protocol = "dot"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+[listeners.doq]
+address = ":853"
+protocol = "doq"
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+# DNS over HTTPS comes through the SNI proxy below.
+[listeners.doh]
+address = "127.0.0.1:8444"
+protocol = "doh"
+proxy-protocol = true
+resolver = "active"
+tenant-from-sni = true
+inactive-resolver = "expired"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+
+
+# --- Traffic ---
+
+# Who used which site, one line for each connection, on the standard output
+[proxy-log]
+output-format = "json"
+
+[listeners.https]
+address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
+protocol = "sni-proxy"
+# "log" serves everyone, and the API lists who has no subscription. When no
+# customers are among them, change it to "enforce", here or with the API.
+subscribers = "log"
+routes = [
+  { bd-route = "through-socks", servers = ["socks5://192.0.2.20:1080"] },
+  { bd-route = "through-http", servers = ["http://192.0.2.21:3128"] },
+  { bd-route = "direct", resolver = "cache" },
+  # All others get DNS over HTTPS. This is for everyone.
+  { servers = ["127.0.0.1:8444"], proxy-protocol = true, log = false },
+]
+
+
+# --- DNS ---
+
+[groups.active]
+type = "tenant-rate-limiter"
+resolvers = ["bd"]
+requests = 1000
+window = 60
+
+# Those who haven't paid stay online, but without Bangladeshi names. This uses
+# the list below, and has no routes for it.
+[groups.expired]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["active"]
+
+# The Bangladeshi names. The API can add lists and single names, and choose one of
+# the routes for each. All of that is kept in lists-file. This comes before the
+# blocklists, so that a mistake there can't block a bank.
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["lists"]
+# How the traffic is forwarded, as above. The first is the default.
+routes = ["through-socks", "through-http", "direct"]
+lists = [{ name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" }]
+list-refresh = 3600
+# Used until the list was loaded for the first time.
+fallback-names = [".bd"]
+lists-file = "/data/bd.json"
+
+# For DNS, all three are the same: the address of this server. There are no IPv6
+# addresses or HTTPS records, or clients would go around it.
+[routers.through-socks]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.through-http]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.direct]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[groups.this-server]
+type = "static-responder"
+answer = ["IN 60 A 198.51.100.1"]
+
+[groups.no-records]
+type = "static-responder"
+rcode = 0
+
+# For everyone. The API above can add blocklists and allowlists from the web, and
+# switch them on and off. They are kept in this file. Without any, nothing is
+# blocked. This has to be before the cache, so that changes apply at once.
+[groups.lists]
+type = "blocklist-v2"
+resolvers = ["cache"]
+lists-file = "/data/lists.json"
+blocklist-refresh = 86400
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+cache-prefetch-trigger = 10
+cache-prefetch-eligible = 30
+backend = { type = "memory", size = 250000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+servfail-error = true
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"
+query-timeout = 3
+
+[resolvers.google]
+address = "dns.google:853"
+protocol = "dot"
+bootstrap-address = "8.8.8.8"
+query-timeout = 3

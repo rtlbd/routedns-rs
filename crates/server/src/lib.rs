@@ -14,6 +14,7 @@ pub mod http;
 pub mod listener;
 pub mod managed_lists;
 pub mod odoh;
+pub mod passes;
 pub mod pipeline;
 pub mod proxy;
 mod quic;

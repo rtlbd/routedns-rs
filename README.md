@@ -73,6 +73,7 @@ Complete configurations to start from:
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
 | [tenant-server](examples/tenant-server.toml) | Customers with their own names, from the API of your database, without HAProxy |
+| [all-in-one](examples/all-in-one.toml) | The same, and the traffic for Bangladeshi names, only for customers with a subscription |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
 | [bd-proxy](examples/bd-proxy.toml) | Carries the traffic for Bangladeshi names, through SOCKS5 and HTTP proxies |
@@ -286,6 +287,8 @@ metrics.
 | `GET bans` | Banned addresses |
 | `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
 | `DELETE bans/<ip>` | Ends a ban |
+| `GET passes` | For [subscribers](#subscribers): the mode, the addresses that have a pass, and those that were turned away or would be |
+| `PATCH passes` | Changes the mode: `{"mode": "enforce"}`. It can also be `log` or `off`. |
 | `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
 | `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
 | `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
@@ -426,6 +429,43 @@ isn't forwarded, browsers use HTTP/2 instead. The metrics are
 `routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
 `direct`, and `.error`.
 
+### Subscribers
+
+The SNI proxy doesn't see which tenant a client belongs to, so whoever knows the
+address of the server could use it without DNS. With `subscribers`, only those
+get through that also use DNS here, with a subscription:
+
+```toml
+[passes]
+ttl = 3600
+file = "/data/passes.json"
+
+[listeners.https]
+protocol = "sni-proxy"
+subscribers = "log"
+```
+
+- A connection to a listener with `tenant-from-sni` gives the address of the
+  client a pass, before the first answer. It lasts as long as the connection, and
+  `ttl` seconds after it. Tenants that don't exist, are suspended, or have too
+  many devices don't get one.
+- The subscription is checked for each connection through the proxy, so a pass is
+  worth nothing without one. When it ends, or the tenant is suspended, open
+  connections through the proxy are closed as well.
+- `log` lets everyone through, and the [API](#admin-api) lists who has no
+  subscription. `enforce` turns them away. `off` does nothing. Begin with `log`.
+- With `file`, passes are still there after a restart, and the API can change the
+  mode. That counts until `subscribers` in the configuration is changed.
+- This is only for routes with `names` or `bd-route`, and not for names of the
+  `zone` of the tenants, since clients need DNS over HTTPS to get a pass.
+- **An address can belong to many**, such as all customers of a mobile operator,
+  or a home. If one of them has a subscription, the proxy serves the others, too.
+  With IPv6, the /64 network counts.
+- Clients that use IPv6 for DNS and IPv4 for sites have no pass. So the server
+  should only have an IPv4 address in DNS.
+- `routedns.listener.<id>.pass` counts `ok`, `inactive`, `suspended` and
+  `no-pass`. The [log](#log-of-the-proxies) has the same in `pass`, and `tenant`.
+
 ## HTTP and SOCKS5 proxies
 
 Listeners with `protocol = "http-proxy"` (port 3128) and `protocol = "socks5"`
@@ -456,11 +496,12 @@ counts by user.
 proxies when it ends, with `output-format` and `output-file` as for `query-log`:
 
 ```json
-{"time":"2026-01-01T10:00:00.000000Z","event":"proxy","listener":"http","protocol":"http-proxy","client_ip":"203.0.113.9","client_port":51234,"user":"rahim","site":"www.shop.example","port":443,"server":"192.0.2.10:443","status":"ok","sent":1840,"received":52311,"duration_ms":4210}
+{"time":"2026-01-01T10:00:00.000000Z","event":"proxy","listener":"http","protocol":"http-proxy","client_ip":"203.0.113.9","client_port":51234,"user":"rahim","tenant":"","pass":"","site":"www.shop.example","port":443,"server":"192.0.2.10:443","status":"ok","sent":1840,"received":52311,"duration_ms":4210}
 ```
 
 `time` is when it started. If the client didn't get to the site, `status` is the
-reason, such as `login`, `forbidden` or `unavailable`. With `client_port`, a
+reason, such as `login`, `forbidden` or `unavailable`. `tenant` and `pass` are only
+for SNI proxies with [subscribers](#subscribers). With `client_port`, a
 mobile operator can tell customers apart that share an address. Paths, contents
 and passwords aren't in it. Clients that are banned or over a limit are only
 counted, and so are those that never asked for a site.

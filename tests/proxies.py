@@ -157,6 +157,157 @@ def bd_proxy(lab, report, ask):
     check("a name blocked by hand isn't forwarded", "news.example", ([], *away))
 
 
+def subscribers(lab, report, ask):
+    """Only addresses from which a tenant with a subscription uses DNS get through the SNI proxy."""
+    here, key = "127.0.0.4", "k" * 32
+    paid, expired, other, home = "127.0.1.1", "127.0.1.2", "127.0.1.3", "127.0.1.4"
+    tenants = lab.path / "tenants"
+    context = ssl.create_default_context(cafile=lab.ca)
+    names = f'tenant-from-sni = true\nresolver = "bd"\ninactive-resolver = "bd-expired"\n{lab.tls}'
+    config = f"""
+[tenants]
+zone = "dns.test"
+map = "{tenants}"
+suspended-map = "{lab.path}/suspended"
+refresh = 1
+[passes]
+file = "{lab.path}/passes.json"
+[bans]
+file = "{lab.path}/bans.json"
+[proxy-log]
+output-format = "json"
+[listeners.admin]
+protocol = "admin"
+address = "{here}:8080"
+api = {{ key = "{key}" }}
+[listeners.dot]
+protocol = "dot"
+address = "{here}:853"
+{names}
+[listeners.doh]
+protocol = "doh"
+address = "{here}:8443"
+proxy-protocol = true
+{names}
+[listeners.https]
+protocol = "sni-proxy"
+address = "{here}:443"
+subscribers = "log"
+routes = [
+  {{ bd-route = "here", resolver = "site" }},
+  {{ servers = ["{here}:8443"], proxy-protocol = true, log = false }},
+]
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["site"]
+routes = ["here"]
+names = [".bank.example"]
+[groups.bd-expired]
+type = "bd-domain-list"
+resolvers = ["site"]
+same-list-as = "bd"
+[groups.here]
+type = "static-responder"
+answer = ["IN 60 A {here}"]
+[groups.site]
+type = "static-responder"
+answer = ["IN A {SITE}"]
+"""
+
+    def start():
+        lab.resolver("subscribers", config).poll()
+        lab.wait_for(853, 443, 8443, 8080, host=here)
+
+    def call(method, path, **body):
+        data = json.dumps(body).encode() if body else None
+        request = urllib.request.Request(f"http://{here}:8080/api/v1/{path}", data, {"X-API-Key": key}, method=method)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+            return json.load(response)
+
+    def connect(client, port, name, trust=context):
+        plain = socket.create_connection((here, port), 5, (client, 0))
+        return trust.wrap_socket(plain, server_hostname=name)
+
+    def dot(client, tenant):
+        """The code of the answer for a name on the list."""
+        query = make_query("app.bank.example")
+        try:
+            with connect(client, 853, f"{tenant}.dns.test") as stream:
+                stream.sendall(struct.pack("!H", len(query)) + query)
+                return stream.recv(4096)[2 + 3] & 15
+        except (OSError, IndexError):
+            return "refused"
+
+    def doh(client, tenant):
+        """DNS over HTTPS on the port of the proxy."""
+        query = make_query("app.bank.example")
+        head = f"POST /dns-query HTTP/1.1\r\nHost: {tenant}.dns.test\r\nContent-Type: application/dns-message\r\n"
+        with connect(client, 443, f"{tenant}.dns.test") as stream:
+            stream.sendall(f"{head}Content-Length: {len(query)}\r\n\r\n".encode() + query)
+            return int(stream.recv(4096).split()[1])
+
+    def site(client):
+        there = ("--interface", client, "--connect-to", f"::{here}:")
+        return ask("https://app.bank.example/x", *there) == "443 /x"
+
+    def soon(action, expected):
+        """Files are read every second."""
+        for _ in range(60):
+            if (actual := action()) == expected:
+                break
+            time.sleep(0.1)
+        return actual
+
+    def check(what, action, expected):
+        report.check(f"subscribers: {what}", action, expected)
+
+    def stays_open(stream):
+        stream.settimeout(0.3)
+        try:
+            return stream.recv(1) != b""
+        except TimeoutError:
+            return True
+        except OSError:
+            return False
+
+    tenants.write_text("482913 1\n117755 1\n900001 0\n")
+    start()
+    check("with DNS and a subscription", lambda: (dot(paid, "482913"), dot(expired, "900001")), (0, 3))
+    check("the mode log lets everyone through", lambda: [site(ip) for ip in (paid, expired, other)], [True] * 3)
+    refused = [[expired, "inactive", "900001"], [other, "no-pass", None]]
+    check("and lists those without", lambda: sorted([r["ip"], r["reason"], r["tenant"]] for r in call("GET", "passes")["refused"]), refused)
+
+    check("change the mode", lambda: call("PATCH", "passes", mode="enforce"), {"mode": "enforce"})
+    check("only the one with a subscription", lambda: [site(ip) for ip in (paid, expired, other)], [True, False, False])
+    check("DNS over HTTPS on this port is for everyone", lambda: doh(home, "117755"), 200)
+    check("and gives a pass as well", lambda: site(home), True)
+    check("an unknown tenant gets none", lambda: (dot(other, "555555"), site(other)), ("refused", False))
+
+    sites = ssl.create_default_context(cafile=lab.ca)
+    with connect(paid, 443, "app.bank.example", sites) as first, connect(home, 443, "app.bank.example", sites) as second:
+        check("open connections", lambda: (stays_open(first), stays_open(second)), (True, True))
+        tenants.write_text("482913 0\n117755 1\n900001 1\n")
+        check("one that has paid now", lambda: soon(lambda: site(expired), True), True)
+        check("one whose subscription has ended", lambda: site(paid), False)
+        check("only its connection was closed", lambda: (stays_open(first), stays_open(second)), (False, True))
+        call("POST", "tenants/117755/suspend")
+        check("a suspended one", lambda: (soon(lambda: stays_open(second), False), site(home)), (False, False))
+        call("POST", "tenants/117755/unsuspend")
+        check("works again without DNS", lambda: site(home), True)
+
+    lab.processes["subscribers"].terminate()
+    lab.processes["subscribers"].wait(10)
+    start()
+    check("the same after a restart", lambda: ([site(ip) for ip in (paid, expired, other, home)], call("GET", "status")["subscribers"]),
+          ([False, True, False, True], "enforce"))
+
+    log = [json.loads(line) for line in (lab.path / "subscribers.log").read_text().splitlines() if line.startswith("{")]
+    seen = {(line["client_ip"], line["tenant"], line["pass"], line["status"]) for line in log}
+    for line in ((paid, "482913", "ok", "ok"), (expired, "900001", "inactive", "ok"), (paid, "482913", "inactive", "inactive"), (other, "", "no-pass", "no-pass")):
+        check(f"logs {' '.join(line)}", lambda: line in seen, True)
+    check("logs nothing else", lambda: {line["site"] for line in log}, {"app.bank.example"})
+
+
 def tunnels(count):
     """How many connections through the HTTP proxy work at the same time."""
     request = f"CONNECT bank.example:80 HTTP/1.1\r\nProxy-Authorization: Basic {b64encode(LOGIN.encode()).decode()}\r\n\r\n"
@@ -257,6 +408,7 @@ routes = [
         report.check("logs the size", lambda: max(line["received"] for line in log) > BIG, True)
 
         bd_proxy(lab, report, ask)
+        subscribers(lab, report, ask)
 
         # This program needs two files for each as well.
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
