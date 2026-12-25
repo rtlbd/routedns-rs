@@ -300,15 +300,26 @@ answer = ["IN A {SITE}"]
         call("POST", "tenants/117755/unsuspend")
         check("works again without DNS", lambda: site(home), True)
 
+    guest, stranger = "127.0.1.5", "127.0.1.6"
+    given = lambda: [[g["ip"], g["note"]] for g in call("GET", "passes")["guests"]]
+    problems = lambda *args: [p["id"] for p in call("GET", "tenants/{}/diagnose?ip={}".format(*args))["problems"]]
+    check("why it doesn't work", lambda: [problems(*who) for who in (("117755", home), ("117755", guest), ("482913", paid), ("1", paid))],
+          [[], ["no-pass"], ["expired"], ["unknown"]])
+    check("a pass for an address", lambda: (site(guest), call("PUT", f"passes/{guest}", note="monitor", seconds=600)["note"], site(guest), site(stranger)),
+          (False, "monitor", True, False))
+    check("is in the list", given, [[guest, "monitor"]])
+
     lab.processes["subscribers"].terminate()
     lab.processes["subscribers"].wait(10)
     start()
     check("the same after a restart", lambda: ([site(ip) for ip in (paid, expired, other, home)], call("GET", "status")["subscribers"]),
           ([False, True, False, True], "enforce"))
+    check("also a pass for an address", lambda: (site(guest), given()), (True, [[guest, "monitor"]]))
+    check("until someone ends it", lambda: (call("DELETE", f"passes/{guest}"), site(guest)), ({"removed": 1}, False))
 
     log = [json.loads(line) for line in (lab.path / "subscribers.log").read_text().splitlines() if line.startswith("{")]
     seen = {(line["client_ip"], line["tenant"], line["pass"], line["status"]) for line in log}
-    for line in ((paid, "482913", "ok", "ok"), (expired, "900001", "inactive", "ok"), (paid, "482913", "inactive", "inactive"), (other, "", "no-pass", "no-pass")):
+    for line in ((paid, "482913", "ok", "ok"), (expired, "900001", "inactive", "ok"), (paid, "482913", "inactive", "inactive"), (other, "", "no-pass", "no-pass"), (guest, "", "guest", "ok")):
         check(f"logs {' '.join(line)}", lambda: line in seen, True)
     check("logs nothing else", lambda: {line["site"] for line in log}, {"app.bank.example"})
 
@@ -358,6 +369,7 @@ def two_servers(lab, report, ask):
         "PROXY_SERVER_IP": here,
         "DNS_SERVER_IP": "127.0.0.1",
         "PUBLIC_IP": here,
+        "LINK_SECRET": "s" * 32,
         "BD_SOCKS5": "socks5://127.0.0.1:1080",
         "BD_HTTP": f"http://{LOGIN}@127.0.0.1:3128",
     }
@@ -418,6 +430,8 @@ def two_servers(lab, report, ask):
     check("not without a subscription", lambda: dot(expired, "900001"), (3, []))
     check("others get their real address", lambda: dot(expired, "900001", "news.example"), (0, [SITE]))
     passes = lambda: [[p["ip"], p["tenant"], p["verdict"]] for p in call("GET", "passes")["passes"]]
+    links = lambda: [[link["ip"], link["encrypted"]] for link in call("GET", "links")["incoming"]]
+    check("the DNS server hides on the way who asks", links, [["127.0.0.1", True]])
     check("only the first one has a pass", passes, [[paid, "482913", "ok"]])
     check("the mode log lets everyone through", lambda: [site(ip) for ip in (paid, expired, other)], [True] * 3)
     check("and lists those without", lambda: sorted([r["ip"], r["site"]] for r in call("GET", "passes")["refused"]),
@@ -439,6 +453,8 @@ def two_servers(lab, report, ask):
     check("and nothing works any more", lambda: (site(paid), soon(lambda: dot(paid, "482913"), (3, []))), (False, (3, [])))
     tenants.write_text("482913 1\n117755 1\n900001 1\n")
     check("a renewal", lambda: soon(lambda: site(paid), True), True)
+    # Each server reads the file at another moment.
+    check("on every server", lambda: [soon(lambda: dot(paid, "482913", server=ip), (0, [here])) for ip in (dns, second)], [(0, [here])] * 2)
     call("POST", "tenants/482913/suspend")
     check("suspended on the proxy server", lambda: site(paid), False)
     call("POST", "tenants/482913/unsuspend")

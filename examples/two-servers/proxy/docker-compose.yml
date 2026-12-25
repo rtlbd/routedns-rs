@@ -20,6 +20,7 @@ services:
       ZONE: ${ZONE:?write it to .env}
       PUBLIC_IP: ${PUBLIC_IP:?write it to .env}
       DNS_SERVER_IP: ${DNS_SERVER_IP:?write it to .env}
+      LINK_SECRET: ${LINK_SECRET?write it to .env, it can be empty}
       # With only one of them, it is used for both. Without any, this server
       # connects to the sites itself.
       BD_SOCKS5: ${BD_SOCKS5:-${BD_HTTP:-direct}}

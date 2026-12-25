@@ -288,8 +288,13 @@ metrics.
 | `GET bans` | Banned addresses |
 | `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
 | `DELETE bans/<ip>` | Ends a ban |
+| `GET tenants/<code>/diagnose` | Why something [doesn't work](#why-it-doesnt-work) for a customer. `?ip=<ip>` says where the customer is now. |
 | `GET passes` | For [subscribers](#subscribers): the mode, the addresses that have a pass, and those that were turned away or would be |
 | `PATCH passes` | Changes the mode: `{"mode": "enforce"}`. It can also be `log` or `off`. |
+| `PUT passes/<ip>` | Lets an address through for a while, whoever is there. The body can be `{"note": "...", "seconds": 86400}`. Without `seconds`, it is an hour, and at most 30 days. |
+| `DELETE passes/<ip>` | Ends that before |
+| `GET links` | For [DNS on another server](#dns-on-another-server): the servers that this one asks, and whether they work, and those that ask this one |
+| `PATCH links/<resolver>` | Changes the encryption: `{"encrypted": false}` |
 | `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
 | `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
 | `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
@@ -340,6 +345,25 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.
+
+### Why it doesn't work
+
+`GET tenants/<code>/diagnose` has a list of `problems`, each with an `id` and a
+`text`. If it is empty, this server would serve the customer. With DNS on another
+server, ask both, since each only knows its own part.
+
+| `id` | |
+|---|---|
+| `unknown` | There is no such tenant |
+| `suspended` | |
+| `expired`, `switched-off` | The subscription has ended, or `is_active` isn't 1 |
+| `no-date` | `is_active` is 1, but `expires_at` is empty or can't be read. That doesn't count as active. |
+| `banned` | The address is banned |
+| `devices`, `connections` | A device was turned away in the last hour, because of `[device-lock]` or `[connection-limits]` |
+| `not-seen` | No device has connected for DNS since the start |
+| `no-pass` | The SNI proxy doesn't know the address |
+
+`last_seen` and `last_refused` say when and from where, since the start.
 
 ## Bangladeshi names
 
@@ -482,16 +506,21 @@ a folder for each, with a compose file, and only `.env` to fill in.
 ```toml
 # On the DNS server
 [resolvers.proxy-server]
-address = "10.77.0.2:53"
+address = "198.51.100.1:53"
 protocol = "tcp"
 proxy-protocol = true
+shared-secret = "${LINK_SECRET}"
+
+[links]
+file = "/data/links.json"
 
 # On the server with the SNI proxy
 [listeners.dns]
 protocol = "tcp"
 resolver = "bd"
 proxy-protocol = true
-trusted-proxy = ["10.77.0.1"]
+trusted-proxy = ["198.51.100.5"]
+shared-secret = "${LINK_SECRET}"
 ```
 
 - `proxy-protocol` in a resolver, for `tcp` and `dot`, sends the address and the
@@ -503,8 +532,17 @@ trusted-proxy = ["10.77.0.1"]
   tenant get a pass. `allowed-net` is about the addresses of the clients.
 - The answer doesn't depend on the tenant, since the DNS server has already
   decided. The SNI proxy checks the subscription, so it needs the same `[tenants]`.
-- This header isn't encrypted, not even with `dot`. Use a network of your own, or
-  WireGuard.
+- `shared-secret` encrypts these connections, with the address and the tenant of the
+  client. Both servers need the same one, with at least 32 characters, such as from
+  `openssl rand -hex 32`. It is TLS 1.3, and the keys of both sides are made from the
+  secret, so there are no certificates. If the variable is empty, there is no
+  encryption.
+- The server with the SNI proxy takes both, encrypted or not, on the same port. The
+  DNS server decides, with `PATCH links/proxy-server` in the [admin API](#admin-api)
+  while it runs. That is kept in `file`, and refused if the other server doesn't
+  answer that way.
+- Without `shared-secret`, others on the way can read the header, also with `dot`.
+- `[links]` checks every `interval` seconds, or 60, whether the other server answers.
 - Several DNS servers can use one proxy server. With several proxy servers, the
   one that answers is the one that gets the pass and the traffic.
 

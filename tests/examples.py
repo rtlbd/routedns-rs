@@ -939,7 +939,7 @@ def behind_tcp(at):
 
 def main():
     report = Report()
-    environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
+    environment = {"VALKEY_PASSWORD": "unused", "LINK_SECRET": "s" * 32, "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
     environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key", "BIND_BASE_URL": "https://api.example/", "ADMIN_KEY": "k" * 32}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
         command, sample = [binary(), "--check", str(path)], path.with_name(".env.example")

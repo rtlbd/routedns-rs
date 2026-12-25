@@ -28,6 +28,8 @@ const VERSION: u32 = 1;
 const SAVE: Duration = Duration::from_secs(60);
 /// How many addresses that were turned away to remember.
 const MAX_REFUSED: usize = 1000;
+/// How many addresses can have a pass that someone has given them.
+const MAX_GUESTS: usize = 1000;
 
 /// What happens to clients without a subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub enum Mode {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Verdict {
     Ok,
+    /// Someone has given the address a pass.
+    Guest,
     /// The subscription has ended.
     Inactive,
     Suspended,
@@ -54,10 +58,15 @@ pub(crate) enum Verdict {
 }
 
 impl Verdict {
+    fn is_good(self) -> bool {
+        matches!(self, Self::Ok | Self::Guest)
+    }
+
     /// For the metrics and the log.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Guest => "guest",
             Self::Inactive => "inactive",
             Self::Suspended => "suspended",
             Self::NoPass => "no-pass",
@@ -82,12 +91,22 @@ struct State {
     mode: Mode,
     /// Several tenants can share an address.
     passes: HashMap<IpNet, HashMap<TenantId, Pass>>,
+    /// Those that someone has given to an address.
+    guests: HashMap<IpNet, Guest>,
     /// The connections through the proxy.
     entered: HashMap<u64, Client>,
     next: u64,
     refused: HashMap<IpNet, Refused>,
     /// Whether the file is older.
     is_changed: bool,
+}
+
+/// A pass that doesn't depend on a tenant.
+#[derive(Clone, Serialize, Deserialize)]
+struct Guest {
+    note: String,
+    since: Timestamp,
+    until: Timestamp,
 }
 
 struct Pass {
@@ -117,6 +136,15 @@ struct File {
     /// Only if the API has changed it.
     mode: Option<SavedMode>,
     passes: Vec<SavedPass>,
+    #[serde(default)]
+    guests: Vec<SavedGuest>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedGuest {
+    network: IpNet,
+    #[serde(flatten)]
+    guest: Guest,
 }
 
 /// If someone has changed the configuration since, that counts.
@@ -139,8 +167,18 @@ pub(crate) struct Overview {
     pub mode: Mode,
     pub ttl: u64,
     pub passes: Vec<ShownPass>,
+    /// Those that someone has given to an address.
+    pub guests: Vec<ShownGuest>,
     /// Those that were turned away, or would be. The last one first.
     pub refused: Vec<ShownRefused>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ShownGuest {
+    pub ip: String,
+    pub note: String,
+    pub since: Timestamp,
+    pub until: Timestamp,
 }
 
 #[derive(Debug, Serialize)]
@@ -204,6 +242,7 @@ impl Passes {
             state: Mutex::new(State {
                 mode,
                 passes: HashMap::new(),
+                guests: HashMap::new(),
                 entered: HashMap::new(),
                 next: 0,
                 refused: HashMap::new(),
@@ -248,7 +287,7 @@ impl Passes {
         let close = CancellationToken::new();
         let state = &mut *self.state.lock().unwrap();
         let (verdict, tenant) = self.find(state, &network, now);
-        if verdict != Verdict::Ok && state.mode != Mode::Off {
+        if !verdict.is_good() && state.mode != Mode::Off {
             state.refuse(network, verdict, tenant.clone(), site, now);
         }
         // While the state is locked, so that `check` can't miss it.
@@ -263,7 +302,7 @@ impl Passes {
         Entered {
             verdict,
             tenant,
-            is_welcome: verdict == Verdict::Ok || state.mode != Mode::Enforce,
+            is_welcome: verdict.is_good() || state.mode != Mode::Enforce,
             close,
             passes: self.clone(),
             number,
@@ -295,9 +334,15 @@ impl Passes {
         });
         let best = known
             .max_by_key(|(verdict, _, pass)| (*verdict == Verdict::Ok, pass.open > 0, pass.seen));
-        best.map_or((Verdict::NoPass, None), |(verdict, tenant, _)| {
+        let best = best.map_or((Verdict::NoPass, None), |(verdict, tenant, _)| {
             (verdict, Some(tenant.clone()))
-        })
+        });
+        let guest = state.guests.get(network);
+        match best {
+            (Verdict::Ok, _) => best,
+            _ if guest.is_some_and(|guest| now < guest.until) => (Verdict::Guest, None),
+            _ => best,
+        }
     }
 
     /// Closes the connections through the proxy that wouldn't be served now. An
@@ -311,10 +356,96 @@ impl Passes {
         for client in state.entered.values() {
             let tenant = client.tenant.as_ref();
             let is_paid = tenant.is_some_and(|tenant| self.verdict(tenant) == Verdict::Ok);
-            if !is_paid && self.find(state, &client.network, now).0 != Verdict::Ok {
+            if !is_paid && !self.find(state, &client.network, now).0.is_good() {
                 client.close.cancel();
             }
         }
+    }
+
+    fn show(&self, network: &IpNet, tenant: &TenantId, pass: &Pass) -> ShownPass {
+        ShownPass {
+            ip: shown(network),
+            tenant: tenant.as_str().to_owned(),
+            verdict: self.verdict(tenant),
+            connected: pass.open > 0,
+            seen_at: pass.seen,
+        }
+    }
+
+    /// The passes of one tenant, and those of its addresses that were turned
+    /// away. The last one is first in both.
+    pub(crate) fn of(&self, tenant: &TenantId) -> (Vec<ShownPass>, Vec<ShownRefused>) {
+        let now = Timestamp::now();
+        let state = self.state.lock().unwrap();
+        let passes = state.passes.iter();
+        let passes = passes.filter_map(|(network, tenants)| Some((network, tenants.get(tenant)?)));
+        let valid = passes.filter(|(_, pass)| self.is_valid(pass, now));
+        let mut passes: Vec<_> = valid.map(|(n, pass)| self.show(n, tenant, pass)).collect();
+        passes.sort_by_key(|pass| std::cmp::Reverse((pass.connected, pass.seen_at)));
+        let refused = state.refused.iter();
+        let refused = refused.filter(|(_, refused)| refused.tenant.as_ref() == Some(tenant));
+        let mut refused: Vec<_> = refused.map(|(network, r)| r.show(network)).collect();
+        refused.sort_by_key(|refused| std::cmp::Reverse(refused.last_at));
+        (passes, refused)
+    }
+
+    /// What the proxy would do with a client at this address, and because of
+    /// which tenant.
+    pub(crate) fn look_up(&self, address: IpAddr) -> (Verdict, Option<TenantId>) {
+        let network = client_network(address.to_canonical());
+        let state = self.state.lock().unwrap();
+        self.find(&state, &network, Timestamp::now())
+    }
+
+    /// Lets clients at this address through for a while, whoever they are.
+    pub(crate) async fn invite(
+        &self,
+        address: IpAddr,
+        note: String,
+        duration: SignedDuration,
+    ) -> anyhow::Result<ShownGuest> {
+        let network = client_network(address.to_canonical());
+        let now = Timestamp::now();
+        let guest = Guest {
+            note,
+            since: now,
+            until: now.checked_add(duration)?,
+        };
+        let shown = ShownGuest {
+            ip: shown(&network),
+            note: guest.note.clone(),
+            since: guest.since,
+            until: guest.until,
+        };
+        {
+            let state = &mut *self.state.lock().unwrap();
+            state.guests.retain(|_, guest| now < guest.until);
+            ensure!(
+                state.guests.len() < MAX_GUESTS || state.guests.contains_key(&network),
+                "there are already {MAX_GUESTS} of them"
+            );
+            state.guests.insert(network, guest);
+            state.refused.remove(&network);
+            state.is_changed = true;
+        }
+        self.save().await?;
+        Ok(shown)
+    }
+
+    /// Ends a pass that someone has given to an address. Returns whether there
+    /// was one.
+    pub(crate) async fn uninvite(&self, address: IpAddr) -> anyhow::Result<bool> {
+        let network = client_network(address.to_canonical());
+        {
+            let state = &mut *self.state.lock().unwrap();
+            if state.guests.remove(&network).is_none() {
+                return Ok(false);
+            }
+            state.is_changed = true;
+        }
+        self.check();
+        self.save().await?;
+        Ok(true)
     }
 
     pub(crate) fn overview(&self) -> Overview {
@@ -323,30 +454,28 @@ impl Passes {
         let mut passes = Vec::new();
         for (network, tenants) in &state.passes {
             for (tenant, pass) in tenants.iter().filter(|(_, pass)| self.is_valid(pass, now)) {
-                passes.push(ShownPass {
-                    ip: shown(network),
-                    tenant: tenant.as_str().to_owned(),
-                    verdict: self.verdict(tenant),
-                    connected: pass.open > 0,
-                    seen_at: pass.seen,
-                });
+                passes.push(self.show(network, tenant, pass));
             }
         }
         passes.sort_by(|a, b| (&a.tenant, &a.ip).cmp(&(&b.tenant, &b.ip)));
-        let refused = state.refused.iter().map(|(network, refused)| ShownRefused {
-            ip: shown(network),
-            reason: refused.verdict,
-            tenant: refused.tenant.as_ref().map(|t| t.as_str().to_owned()),
-            site: refused.site.clone(),
-            count: refused.count,
-            last_at: refused.last,
-        });
-        let mut refused: Vec<_> = refused.collect();
+        let refused = state.refused.iter();
+        let mut refused: Vec<_> = refused.map(|(network, r)| r.show(network)).collect();
         refused.sort_by_key(|refused| std::cmp::Reverse(refused.last_at));
+        let guests = state.guests.iter().filter(|(_, guest)| now < guest.until);
+        let mut guests: Vec<_> = guests
+            .map(|(network, guest)| ShownGuest {
+                ip: shown(network),
+                note: guest.note.clone(),
+                since: guest.since,
+                until: guest.until,
+            })
+            .collect();
+        guests.sort_by(|a, b| a.ip.cmp(&b.ip));
         Overview {
             mode: state.mode,
             ttl: self.ttl.as_secs(),
             passes,
+            guests,
             refused,
         }
     }
@@ -408,6 +537,15 @@ impl Passes {
                     chosen: mode,
                 }),
                 passes: saved,
+                guests: state
+                    .guests
+                    .iter()
+                    .filter(|(_, guest)| now < guest.until)
+                    .map(|(network, guest)| SavedGuest {
+                        network: *network,
+                        guest: guest.clone(),
+                    })
+                    .collect(),
             };
             serde_json::to_string(&file)?
         };
@@ -451,6 +589,8 @@ impl Passes {
             let passes = state.passes.entry(saved.network).or_default();
             passes.entry(tenant).or_insert(pass);
         }
+        let guests = file.guests.into_iter();
+        state.guests.extend(guests.map(|g| (g.network, g.guest)));
         if let Some(mode) = file.mode.filter(|mode| mode.configured == self.configured) {
             state.mode = mode.chosen;
         }
@@ -459,15 +599,43 @@ impl Passes {
         Ok(())
     }
 
-    /// Forgets the passes that have ended. Returns whether to write the file.
-    fn tidy(&self) -> bool {
+    /// Forgets the passes that have ended.
+    fn tidy(&self) -> Tidied {
         let now = Timestamp::now();
         let state = &mut *self.state.lock().unwrap();
         for tenants in state.passes.values_mut() {
             tenants.retain(|_, pass| self.is_valid(pass, now));
         }
         state.passes.retain(|_, tenants| !tenants.is_empty());
-        state.is_changed && self.file.is_some()
+        let before = state.guests.len();
+        state.guests.retain(|_, guest| now < guest.until);
+        let is_over = state.guests.len() < before;
+        state.is_changed |= is_over;
+        Tidied {
+            is_over,
+            is_changed: state.is_changed && self.file.is_some(),
+        }
+    }
+}
+
+/// What there is to do after passes have ended.
+struct Tidied {
+    /// Whether open connections may have to be closed.
+    is_over: bool,
+    /// Whether to write the file.
+    is_changed: bool,
+}
+
+impl Refused {
+    fn show(&self, network: &IpNet) -> ShownRefused {
+        ShownRefused {
+            ip: shown(network),
+            reason: self.verdict,
+            tenant: self.tenant.as_ref().map(|t| t.as_str().to_owned()),
+            site: self.site.clone(),
+            count: self.count,
+            last_at: self.last,
+        }
     }
 }
 
@@ -538,9 +706,11 @@ impl Service for Passes {
                     _ = save.tick() => true,
                 };
                 let Some(this) = this.upgrade() else { return };
-                if !is_time {
+                let tidied = is_time.then(|| this.tidy());
+                if tidied.as_ref().is_none_or(|tidied| tidied.is_over) {
                     this.check();
-                } else if this.tidy() {
+                }
+                if tidied.is_some_and(|tidied| tidied.is_changed) {
                     let result = this.save().await;
                     if let Err(error) = &result
                         && !failed
@@ -694,6 +864,48 @@ mod tests {
         assert!(entered.close.is_cancelled());
         drop(entered);
         assert!(passes.state.lock().unwrap().entered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guests_come_in_for_a_while() {
+        let lab = Lab::new("passes-guests").await;
+        let passes = lab.passes(Mode::Enforce, HOUR);
+        let (guest, other) = (ip("192.0.2.1"), "192.0.2.2");
+        let long = SignedDuration::from_hours(1);
+        assert!(!enter(&passes, "192.0.2.1").2);
+        let given = passes.invite(guest, "monitor".into(), long).await.unwrap();
+        assert_eq!(given.until.duration_since(given.since), long);
+        assert_eq!(enter(&passes, "192.0.2.1"), (Verdict::Guest, None, true));
+        assert!(!enter(&passes, other).2);
+        // It is no longer someone who was turned away.
+        let refused = passes.overview().refused;
+        assert_eq!(refused.iter().map(|r| &r.ip).collect::<Vec<_>>(), [other]);
+        // A customer there is still known as one, but only while paying.
+        let _held = passes.hold(&tenant("a"), guest);
+        assert_eq!(enter(&passes, "192.0.2.1").0, Verdict::Ok);
+        lab.set("a 0\n").await;
+        assert_eq!(enter(&passes, "192.0.2.1"), (Verdict::Guest, None, true));
+
+        let again = lab.passes(Mode::Enforce, HOUR);
+        again.load().await.unwrap();
+        assert_eq!(again.overview().guests[0].note, "monitor");
+        let entered = again.enter(guest, Some("bank.test"));
+        again.check();
+        assert!(!entered.close.is_cancelled());
+        assert!(again.uninvite(guest).await.unwrap());
+        assert!(entered.close.is_cancelled());
+        assert!(!again.uninvite(guest).await.unwrap());
+
+        // One that ends by itself
+        let short = SignedDuration::from_millis(100);
+        again.invite(guest, String::new(), short).await.unwrap();
+        let entered = again.enter(guest, Some("bank.test"));
+        assert!(entered.is_welcome && !again.tidy().is_over);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!again.enter(guest, None).is_welcome);
+        assert!(again.tidy().is_over && again.overview().guests.is_empty());
+        again.check();
+        assert!(entered.close.is_cancelled());
     }
 
     #[tokio::test]

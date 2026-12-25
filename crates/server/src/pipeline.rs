@@ -27,8 +27,8 @@ use rdns_groups::{
 };
 use rdns_lua::{Script, ScriptOptions};
 use rdns_upstream::{
-    HttpMethod, HttpsClient, HttpsOptions, MAX_MESSAGE, OdohClient, OdohForwarder, OdohOptions,
-    QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, dtls_settings,
+    HttpMethod, HttpsClient, HttpsOptions, Link, MAX_MESSAGE, OdohClient, OdohForwarder,
+    OdohOptions, QuicClient, QuicOptions, StreamClient, Tls, UdpClient, UdpOptions, dtls_settings,
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
@@ -41,7 +41,7 @@ use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
-    words_from_environment,
+    optional_from_environment, words_from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::control::{self, Control};
@@ -49,6 +49,7 @@ use crate::device_lock::DeviceLock;
 use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::http::Http;
+use crate::links::{self, Contacts, Links};
 use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
@@ -107,6 +108,13 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         passes: None,
         sessions: Arc::default(),
         reset: None,
+        outgoing: Vec::new(),
+        links: None,
+        incoming: Arc::default(),
+        serves_tenants: config
+            .listeners
+            .values()
+            .any(config::Listener::serves_tenants),
     };
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
@@ -199,6 +207,19 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     // Everything, used or not, so that mistakes don't go unnoticed.
     while let Some(id) = builder.nodes.keys().next().cloned() {
         builder.resolver(&id)?;
+    }
+
+    if let Some(options) = config.links {
+        ensure!(options.interval > 0, "links: interval must not be 0");
+        ensure!(
+            !builder.outgoing.is_empty(),
+            "[links] has no effect without a resolver with protocol \"tcp\" and proxy-protocol"
+        );
+        let interval = Duration::from_secs(options.interval);
+        let outgoing = std::mem::take(&mut builder.outgoing);
+        let links = Arc::new(Links::new(options.file, interval, outgoing));
+        builder.services.push(links.clone());
+        builder.links = Some(links);
     }
 
     builder.passes = passes(config.passes, &config.listeners, &builder)?;
@@ -357,7 +378,10 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         bd: builder.bd_lists.as_ref().map(|(_, lists)| lists.clone()),
         device_lock: builder.device_lock.clone(),
         passes: builder.passes.clone(),
+        links: builder.links.clone(),
+        incoming: builder.incoming.clone(),
         sessions: builder.sessions.clone(),
+        serves_tenants: builder.serves_tenants,
         metrics: builder.metrics.clone(),
         started: Timestamp::now(),
         denied: builder.metrics.counter(&format!("listener.{id}.denied")),
@@ -391,7 +415,12 @@ fn add_listener(
             allowed_net,
             proxy_protocol,
             trusted_proxy,
+            shared_secret,
         } => {
+            ensure!(
+                shared_secret.is_none() || trusted_proxy.is_some(),
+                "shared-secret needs trusted-proxy"
+            );
             if let Some(networks) = trusted_proxy {
                 ensure!(
                     proxy_protocol,
@@ -401,6 +430,8 @@ fn add_listener(
                 front = Some(Front {
                     networks,
                     passes: builder.passes.clone(),
+                    link: link(&id, shared_secret)?,
+                    incoming: builder.incoming.clone(),
                 });
             }
             let transport = Transport::Tcp {
@@ -611,6 +642,19 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+/// The encryption that belongs to a secret, unless it is empty.
+fn link(id: &str, secret: Option<String>) -> anyhow::Result<Option<Link>> {
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    let secret = optional_from_environment(secret, |name| std::env::var(name).ok());
+    let Some(secret) = secret.context("shared-secret")? else {
+        warn!(id, "shared-secret is empty, so there is no encryption");
+        return Ok(None);
+    };
+    Link::new(&secret).context("shared-secret").map(Some)
 }
 
 fn device_report(report: config::DeviceReport, metrics: &Metrics) -> anyhow::Result<Report> {
@@ -839,6 +883,12 @@ struct Builder {
     passes: Option<Arc<Passes>>,
     sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
+    /// The servers that are told who the client is.
+    outgoing: Vec<links::Link>,
+    links: Option<Arc<Links>>,
+    incoming: Arc<Contacts>,
+    /// Whether a listener finds tenants by the server name.
+    serves_tenants: bool,
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
@@ -949,6 +999,7 @@ impl Builder {
             ),
             ("enable-0rtt", upstream.enable_0rtt, &[Doq]),
             ("proxy-protocol", upstream.proxy_protocol, &[Tcp, Dot]),
+            ("shared-secret", upstream.shared_secret.is_some(), &[Tcp]),
             ("transport", upstream.transport.is_some(), &[Doh, Odoh]),
             ("doh", upstream.doh.is_some(), &[Doh, Odoh]),
             ("target", upstream.target.is_some(), &[Odoh]),
@@ -967,6 +1018,10 @@ impl Builder {
         ensure!(
             protocol == Odoh || !upstream.address.is_empty(),
             "address is missing"
+        );
+        ensure!(
+            upstream.shared_secret.is_none() || upstream.proxy_protocol,
+            "shared-secret needs proxy-protocol"
         );
         let timeout = match upstream.query_timeout {
             Some(0) => bail!("query-timeout must not be 0"),
@@ -1043,6 +1098,7 @@ impl Builder {
                 };
                 return Ok(Arc::new(UdpClient::new(id, options, &self.metrics)));
             }
+            let is_link = protocol == Tcp && upstream.proxy_protocol;
             let transport = if protocol == Dtls {
                 let name = upstream.server_name.unwrap_or(name);
                 let settings = dtls_settings(name, upstream.ca.as_deref(), client)?;
@@ -1053,7 +1109,11 @@ impl Builder {
                 );
                 rdns_upstream::Transport::Dtls { settings, payload }
             } else {
-                rdns_upstream::Transport::Tcp
+                let link = link(id, upstream.shared_secret)?;
+                link.map_or(
+                    rdns_upstream::Transport::Tcp,
+                    rdns_upstream::Transport::Link,
+                )
             };
             let options = rdns_upstream::Options {
                 host,
@@ -1062,7 +1122,12 @@ impl Builder {
                 transport,
                 proxy_protocol: upstream.proxy_protocol,
             };
-            return Ok(Arc::new(StreamClient::new(id, options, &self.metrics)));
+            let client = Arc::new(StreamClient::new(id, options, &self.metrics));
+            if is_link {
+                let link = links::Link::new(id.into(), upstream.address, client.clone());
+                self.outgoing.push(link);
+            }
+            return Ok(client);
         };
         let name = upstream.server_name.unwrap_or(name);
         let server_name = ServerName::try_from(name.clone())
@@ -2489,6 +2554,66 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inconsistent_links() {
+        let secret = "shared-secret = '0123456789abcdef0123456789abcdef'";
+        let config = |listener: &str, resolver: &str| {
+            format!(
+                "[listeners.a]\naddress = ':0'\nprotocol = 'tcp'\nresolver = 'r'\n{listener}\n\
+                 [resolvers.r]\naddress = '192.0.2.1'\n{resolver}\n"
+            )
+        };
+        let (front, server) = (
+            "proxy-protocol = true\ntrusted-proxy = ['192.0.2.2']",
+            "protocol = 'tcp'\nproxy-protocol = true",
+        );
+        let links = "[links]\nfile = 'links.json'\n";
+        let valid = format!(
+            "{links}{}",
+            config(
+                &format!("{front}\n{secret}"),
+                &format!("{server}\n{secret}")
+            )
+        );
+        build(Config::parse(&valid).unwrap()).unwrap();
+        for (text, expected) in [
+            (config(secret, server), "shared-secret needs trusted-proxy"),
+            (
+                config(front, &format!("protocol = 'tcp'\n{secret}")),
+                "shared-secret needs proxy-protocol",
+            ),
+            (
+                config(
+                    front,
+                    &format!("protocol = 'dot'\nproxy-protocol = true\n{secret}"),
+                ),
+                "shared-secret has no effect with this protocol",
+            ),
+            (
+                config(front, &format!("{server}\nshared-secret = 'short'")),
+                "a shared secret needs at least 32 characters",
+            ),
+            (
+                config(
+                    front,
+                    &format!("{server}\nshared-secret = '${{RDNS_NOT_SET}}'"),
+                ),
+                "RDNS_NOT_SET is not set",
+            ),
+            (
+                format!("{links}{}", config(front, "protocol = 'tcp'")),
+                "[links] has no effect",
+            ),
+            (
+                format!("[links]\ninterval = 0\n{}", config(front, server)),
+                "interval must not be 0",
+            ),
+        ] {
+            let error = error(&text);
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn rejects_weak_keys_of_the_admin_api() {
         let build = |api: &str| {
             let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
@@ -2769,6 +2894,20 @@ mod tests {
             ));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+    }
+
+    #[test]
+    fn variables_that_may_be_empty() {
+        let variable = |name: &str| match name {
+            "SET" => Some("value".to_owned()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        let get = |text: &str| optional_from_environment(text.into(), variable);
+        assert_eq!(get("${SET}").unwrap().as_deref(), Some("value"));
+        assert_eq!(get("plain").unwrap().as_deref(), Some("plain"));
+        assert_eq!(get("${EMPTY}").unwrap(), None);
+        assert!(get("${OTHER}").is_err());
     }
 
     #[test]

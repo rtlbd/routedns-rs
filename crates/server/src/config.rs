@@ -28,6 +28,7 @@ pub struct Config {
     pub passes: Option<Passes>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
+    pub links: Option<Links>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -66,6 +67,21 @@ impl Default for Passes {
             file: None,
         }
     }
+}
+
+/// Checks the servers that are told with the PROXY protocol who the client is.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Links {
+    /// Where to keep what the admin API changes.
+    pub file: Option<PathBuf>,
+    /// How often to check them, in seconds.
+    #[serde(default = "default_link_interval")]
+    pub interval: u64,
+}
+
+fn default_link_interval() -> u64 {
+    60
 }
 
 fn default_pass_ttl() -> u32 {
@@ -247,6 +263,10 @@ pub enum Listener {
         /// tenant can use SNI proxies with `subscribers`.
         #[serde(default, deserialize_with = "some_networks")]
         trusted_proxy: Option<Vec<IpNet>>,
+        /// Lets those encrypt their connections, if they have the same one. It
+        /// can be `${NAME}`, for a variable in the environment. If that is
+        /// empty, there is no encryption.
+        shared_secret: Option<String>,
     },
     Dot {
         address: ListenAddress,
@@ -371,6 +391,25 @@ pub enum Listener {
         /// Lets the admin panel see and change things.
         api: Option<AdminApi>,
     },
+}
+
+impl Listener {
+    /// Whether it finds tenants by the server name.
+    pub(crate) fn serves_tenants(&self) -> bool {
+        matches!(
+            self,
+            Self::Dot {
+                tenant_from_sni: true,
+                ..
+            } | Self::Doh {
+                tenant_from_sni: true,
+                ..
+            } | Self::Doq {
+                tenant_from_sni: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -533,6 +572,9 @@ pub struct Upstream {
     /// Tell the server who the client is. Only for TCP and TLS.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Encrypt the connections to a server of ours that has the same one, along
+    /// with who the client is. Only for TCP with the PROXY protocol.
+    pub shared_secret: Option<String>,
     /// Send queries along with the handshake, if possible. Only for QUIC.
     #[serde(default, rename = "enable-0rtt")]
     pub enable_0rtt: bool,
@@ -981,6 +1023,19 @@ pub(crate) fn from_environment(
     variable(name)
         .filter(|value| !value.is_empty())
         .with_context(|| format!("environment variable {name} is not set"))
+}
+
+/// The same, but the variable can be empty. It still has to be set, or else a
+/// wrong name would go unnoticed.
+pub(crate) fn optional_from_environment(
+    text: String,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    if name.is_some_and(|name| variable(name).is_some_and(|value| value.is_empty())) {
+        return Ok(None);
+    }
+    from_environment(text, variable).map(Some)
 }
 
 /// The same for each word, such as the address in "IN 60 A ${ADDRESS}".

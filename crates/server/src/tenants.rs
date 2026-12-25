@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use jiff::Timestamp;
 use rdns_core::metrics::{CounterMap, Metrics};
 use rdns_core::{Resolver, Service, TenantId};
 use tokio::sync::watch;
@@ -17,7 +19,7 @@ use tracing::{info, warn};
 use crate::passes::Passes;
 use crate::reload::{self, Reload};
 use crate::sessions::Sessions;
-use crate::tenant_source::Source;
+use crate::tenant_source::{Source, Subscription};
 
 /// What the maps say about a tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,10 +46,27 @@ pub struct Tenants {
     known: RwLock<HashMap<String, Status>>,
     /// Connections are closed when their tenant is suspended or removed.
     sessions: Arc<Sessions>,
+    /// What clients of a tenant have done last.
+    activity: Mutex<HashMap<TenantId, Activity>>,
     /// Tells others about changes.
     changed: watch::Sender<()>,
     /// Held while the files are read, so that nothing older replaces a change.
     changing: tokio::sync::Mutex<()>,
+}
+
+/// The last time that a client of a tenant has connected, and that one was
+/// turned away.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Activity {
+    pub seen: Option<Visit>,
+    pub refused: Option<(Visit, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Visit {
+    pub at: Timestamp,
+    pub ip: IpAddr,
+    pub listener: Arc<str>,
 }
 
 /// How a listener treats clients depending on their tenant.
@@ -78,6 +97,7 @@ impl Tenants {
             count: metrics.map("tenants.status"),
             known: RwLock::default(),
             sessions,
+            activity: Mutex::default(),
             changed: watch::Sender::new(()),
             changing: tokio::sync::Mutex::default(),
         }
@@ -105,6 +125,40 @@ impl Tenants {
     /// `None` if there is no such tenant.
     pub(crate) fn status(&self, tenant: &TenantId) -> Option<Status> {
         self.known.read().unwrap().get(tenant.as_str()).copied()
+    }
+
+    pub(crate) fn subscription(&self, tenant: &TenantId) -> Option<Subscription> {
+        self.source.as_ref()?.subscription(tenant.as_str())
+    }
+
+    /// Notes that a client of this tenant is here, or why it can't be.
+    pub(crate) fn note(
+        &self,
+        tenant: &TenantId,
+        ip: IpAddr,
+        listener: &Arc<str>,
+        result: Result<(), &'static str>,
+    ) {
+        // Anyone can ask for others, without end.
+        if self.status(tenant).is_none() {
+            return;
+        }
+        let visit = Visit {
+            at: Timestamp::now(),
+            ip,
+            listener: listener.clone(),
+        };
+        let mut activity = self.activity.lock().unwrap();
+        let activity = activity.entry(tenant.clone()).or_default();
+        match result {
+            Ok(()) => activity.seen = Some(visit),
+            Err(reason) => activity.refused = Some((visit, reason)),
+        }
+    }
+
+    pub(crate) fn activity(&self, tenant: &TenantId) -> Activity {
+        let activity = self.activity.lock().unwrap();
+        activity.get(tenant).cloned().unwrap_or_default()
     }
 
     /// All tenants, in the order of their codes.
@@ -168,6 +222,9 @@ impl Tenants {
             self.count.set("suspended", suspended as i64);
             *current = known;
             drop(current);
+            let mut activity = self.activity.lock().unwrap();
+            activity.retain(|tenant, _| self.status(tenant).is_some());
+            drop(activity);
             self.sessions.close(|session| {
                 let tenant = session.tenant.as_ref();
                 let status = tenant.map(|tenant| self.status(tenant));

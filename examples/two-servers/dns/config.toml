@@ -37,6 +37,11 @@ ttl = 600
 url = "${BIND_BASE_URL}"
 key = "${API_KEY}"
 
+# Checks every minute whether the proxy server answers. The API below can switch
+# its encryption off and on, and that is kept here.
+[links]
+file = "/data/links.json"
+
 # Changed with the API below. A ban ends all connections of an address.
 [bans]
 file = "/data/bans.json"
@@ -122,6 +127,9 @@ lists-file = "/data/bd.json"
 address = "${PROXY_SERVER_IP}"
 protocol = "tcp"
 proxy-protocol = true
+# Hides on the way who asks, and for what. It has to be the same on the other
+# server. If it is empty in .env, there is no encryption.
+shared-secret = "${LINK_SECRET}"
 query-timeout = 3
 
 # For everyone. The API above can add blocklists and allowlists from the web, and

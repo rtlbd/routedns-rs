@@ -17,14 +17,14 @@
 |---|---|
 | [`dns/`](dns) | DNS সার্ভারে |
 | [`proxy/`](proxy) | Proxy সার্ভারে |
-| [`wireguard/`](wireguard) | দুটোতেই, WireGuard ব্যবহার করলে |
+| [`wireguard/`](wireguard) | লাগে না। শুধু নিজের WireGuard ব্যবহার করতে চাইলে |
 
 `config.toml` বদলাতে হয় না, সব মান `.env`-এ।
 
 ## ১. যা লাগবে
 
 - দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
-- `v0.2.2`-এর পরের রিলিজ। তার আগের image-এ এটা নেই।
+- `v0.3.0`-এর পরের রিলিজ। তার আগের image-এ `LINK_SECRET` নেই।
 - DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
 - `*.dns.example.com`-এর wildcard সার্টিফিকেট, **শুধু DNS সার্ভারে**। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে সার্টিফিকেট লাগে না: ট্রাফিক সেখানে খোলা হয় না, গ্রাহক সাইটের আসল সার্টিফিকেটই পায়।
 - গ্রাহকের তালিকার API: `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY`
@@ -36,8 +36,8 @@ Proxy সার্ভার থেকে সাইট খোলে কি না
 
 | সার্ভার | সবার জন্য | শুধু অন্য সার্ভারের জন্য |
 |---|---|---|
-| DNS | 853 আর 443, TCP ও UDP | 51820/UDP (WireGuard) |
-| Proxy | 443 আর 20002, TCP | 51820/UDP (WireGuard), না থাকলে 53/TCP |
+| DNS | 853 আর 443, TCP ও UDP | |
+| Proxy | 443 আর 20002, TCP | 53/TCP |
 
 **SOCKS5/HTTP proxy ব্যবহার করলে সেটা যেন সবার জন্য খোলা না থাকে।** সেটায় শুধু proxy সার্ভারের IP ঢুকতে দিন। নইলে অন্যরা সরাসরি সেটাই ব্যবহার করবে, গেটপাস তা আটকাতে পারে না।
 
@@ -52,15 +52,23 @@ docker login ghcr.io                                    # image private হল�
 
 ## ৩. দুই সার্ভারের মাঝের লাইন
 
-| | কখন | `.env`-এ কোন IP |
-|---|---|---|
-| **WireGuard** | আলাদা হোস্টিং। এটাই ভালো। | `10.77.0.1` আর `10.77.0.2` |
-| প্রাইভেট নেটওয়ার্ক | একই হোস্টিং, প্রাইভেট IP আছে | ওই প্রাইভেট IP দুটো |
-| পাবলিক IP | আগে শুধু চালিয়ে দেখতে | পাবলিক IP দুটো |
+DNS সার্ভার proxy সার্ভারকে জানায় কোন গ্রাহক, কোন IP থেকে, কোন ডোমেইন চাইছে। লাইনটা এনক্রিপ্ট করতে একটা গোপন লেখা বানিয়ে **দুই সার্ভারের `.env`-এ একই** বসান:
 
-WireGuard ছাড়া পাবলিক IP দিয়েও গেটপাস কাজ করে, আর অন্য কেউ 53 পোর্ট ব্যবহার করতে পারে না। কিন্তু মাঝপথে গ্রাহকের IP, কোড আর ডোমেইন **পড়া যায়**।
+```sh
+openssl rand -hex 32
+```
 
-### WireGuard
+```
+LINK_SECRET=যা_এসেছে
+```
+
+আর কিছু লাগে না: বাড়তি প্রোগ্রাম, পোর্ট বা সার্টিফিকেট নেই। এটা TLS 1.3, আর দুই সার্ভার একে অপরকে এই গোপন লেখা দিয়েই চেনে।
+
+DNS সার্ভার ঠিক করে লাইনটা এনক্রিপ্ট হবে কি না। চালু থাকতেই বদলানো যায়, নিচের "লাইন বদল" দেখুন।
+
+### নিজের WireGuard দিয়ে
+
+আগে থেকে WireGuard থাকলে বা 53 পোর্ট বাইরে একেবারেই খুলতে না চাইলে। তখন `LINK_SECRET` খালি রাখা যায়, আর `.env`-এ পাবলিক IP-র বদলে `PROXY_SERVER_IP=10.77.0.2`, `DNS_SERVER_IP=10.77.0.1`, `DNS_LISTEN_IP=10.77.0.2`। দুই সার্ভারে UDP 51820 একে অপরের জন্য খুলুন।
 
 দুই সার্ভারেই:
 
@@ -118,7 +126,8 @@ nano .env
 | নাম | কী |
 |---|---|
 | `ZONE` | `dns.example.com`, শুরুতে `*.` ছাড়া |
-| `PROXY_SERVER_IP` | `10.77.0.2`, বা ওপরের টেবিলের IP |
+| `PROXY_SERVER_IP` | Proxy সার্ভারের পাবলিক IP |
+| `LINK_SECRET` | দুই সার্ভারে একই, `openssl rand -hex 32` |
 | `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY` | গ্রাহকের তালিকা আর ডিভাইসের API |
 | `ADMIN_KEY` | `openssl rand -hex 32` |
 
@@ -128,8 +137,9 @@ nano .env
 |---|---|
 | `ZONE`, `MAP_BASE_URL`, `API_KEY` | DNS সার্ভারের মতো একই |
 | `PUBLIC_IP` | এই সার্ভারের পাবলিক IP |
-| `DNS_SERVER_IP` | `10.77.0.1`। একাধিক DNS সার্ভার হলে মাঝে কমা |
-| `DNS_LISTEN_IP` | `10.77.0.2`। WireGuard না থাকলে `PUBLIC_IP`-র মান |
+| `DNS_SERVER_IP` | DNS সার্ভারের পাবলিক IP। একাধিক হলে মাঝে কমা |
+| `DNS_LISTEN_IP` | সাধারণত `PUBLIC_IP`-র মান |
+| `LINK_SECRET` | DNS সার্ভারের মতো হুবহু একই |
 | `BD_SOCKS5`, `BD_HTTP` | বাংলাদেশি সার্ভারে দুটোই **খালি**। বিদেশে হলে যেকোনো একটা |
 | `ADMIN_KEY` | আলাদা একটা, `openssl rand -hex 32` |
 
@@ -189,6 +199,13 @@ api -X PATCH -d '{"mode": "log"}' http://127.0.0.1:8443/api/v1/passes        # �
 
 মুড restart-এর পরেও থাকে।
 
+`enforce`-এ একজন আটকে গেলে সবার জন্য `log`-এ ফেরার দরকার নেই। শুধু তার IP-কে কিছুক্ষণের গেটপাস দিন, `seconds` না দিলে এক ঘণ্টা:
+
+```sh
+api -X PUT -d '{"note": "monitor", "seconds": 86400}' http://127.0.0.1:8443/api/v1/passes/IP
+api -X DELETE http://127.0.0.1:8443/api/v1/passes/IP                         # আগেই শেষ করতে
+```
+
 ## ৯. রোজকার কাজ
 
 | কাজ | কীভাবে |
@@ -197,9 +214,24 @@ api -X PATCH -d '{"mode": "log"}' http://127.0.0.1:8443/api/v1/passes        # �
 | আগের ভার্সনে ফেরা | `.env`-এ `ROUTEDNS_RS_IMAGE=ghcr.io/rtlbd/routedns-rs:vX.Y.Z`, তারপর `docker compose up -d --wait` |
 | `.env` বা `config.toml` বদলের পর | `docker compose up -d --force-recreate --wait` |
 | লগ | `docker compose logs -f` |
+| একজন গ্রাহকের কেন চলছে না | দুই সার্ভারে `GET tenants/<code>/diagnose?ip=IP`। `ip` না দিলেও চলে |
 | গ্রাহক suspend | **দুই সার্ভারেই** `POST tenants/<code>/suspend` |
 | BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
 | আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
+
+### লাইন বদল
+
+DNS সার্ভারে, `~/dns` ফোল্ডারে:
+
+```sh
+set -a; . ./.env; set +a
+api() { curl -sS --resolve "api.$ZONE:8443:127.0.0.1" -H "X-API-Key: $ADMIN_KEY" "$@"; }
+api https://api.$ZONE:8443/api/v1/links                                                   # কী অবস্থায় আছে
+api -X PATCH -d '{"encrypted": false}' https://api.$ZONE:8443/api/v1/links/proxy-server    # এনক্রিপশন ছাড়া
+api -X PATCH -d '{"encrypted": true}' https://api.$ZONE:8443/api/v1/links/proxy-server     # আবার এনক্রিপ্ট
+```
+
+Restart লাগে না, আর restart-এর পরেও থাকে। নতুন পথে proxy সার্ভার উত্তর না দিলে কিছুই বদলায় না, কারণটা বলে দেয়।
 
 `data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban আর গেটপাস। Backup:
 
@@ -213,12 +245,13 @@ DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দ
 
 | যা দেখছেন | কারণ আর সমাধান |
 |---|---|
-| `cannot assign requested address` | `DNS_LISTEN_IP` এই সার্ভারে নেই। WireGuard চালু কি না দেখুন: `sudo wg show` |
+| `cannot assign requested address` | `DNS_LISTEN_IP` এই সার্ভারে নেই: `ip -br addr`। WireGuard-এর IP হলে সেটা চালু কি না দেখুন |
 | `address already in use` | অন্য প্রোগ্রাম ওই পোর্টে আছে: `sudo ss -ltnup` |
 | `write it to .env` | লেখার শুরুতে যে নাম আছে, `.env`-এ সেটা নেই |
 | DNS ঠিক, কিন্তু BD সাইট খোলে না | Proxy সার্ভার থেকে `curl -sSI -m 10 https://BD_DOMAIN/`। না খুললে `.env`-এ বাংলাদেশি IP-র proxy দিন |
 | Container বারবার বন্ধ হচ্ছে | `docker compose logs`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
+| DNS সার্ভারের লগে `the server doesn't answer` | ওপরের মতো। শুধু এনক্রিপশন চালু থাকলে হয়? তাহলে দুই `.env`-এর `LINK_SECRET` এক নয় |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |
 | সব গ্রাহক আটকে যাচ্ছে | মুড `log`-এ ফেরান, তারপর `refused`-এর কারণ দেখুন |
 | নতুন যোগ করা ডোমেইন proxy দিয়ে যায় না | নামটা দুই সার্ভারেই যোগ করতে হয় |
