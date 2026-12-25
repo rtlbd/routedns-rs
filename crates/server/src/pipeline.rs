@@ -17,12 +17,12 @@ use rdns_cache::{
 use rdns_core::metrics::Metrics;
 use rdns_core::{Resolver, Service};
 use rdns_groups::{
-    Blocklist, BlocklistOptions, ClientBlocklist, Conditions, DropAll, EcsModifier, EcsOperation,
-    EdnsModifier, ExtendedError, FailBack, Failures, Fastest, FastestTcp, Format, IpRateLimiter,
-    Limit, List, Lists, Location, LogFormat, LogWriter, NameLists, NetworkFormat, NetworkLists,
-    OwnNames, QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions,
-    ResponseCollapse, ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source,
-    StaticOptions, StaticResponder, Syslog, SyslogOptions, SyslogServer, Template,
+    BdDomainList, BdDomains, BdNames, Blocklist, BlocklistOptions, ClientBlocklist, Conditions,
+    DropAll, EcsModifier, EcsOperation, EdnsModifier, ExtendedError, FailBack, Failures, Fastest,
+    FastestTcp, Format, IpRateLimiter, Limit, List, Lists, Location, LogFormat, LogWriter,
+    NameLists, NetworkFormat, NetworkLists, OwnNames, QueryLog, Random, Replace, ResponseBlocklist,
+    ResponseBlocklistOptions, ResponseCollapse, ResponseLists, ResponseMinimize, RoundRobin, Route,
+    Router, Source, StaticOptions, StaticResponder, Syslog, SyslogOptions, SyslogServer, Template,
     TenantRateLimiter, TruncateRetry, TtlModifier, TtlSelect,
 };
 use rdns_lua::{Script, ScriptOptions};
@@ -36,6 +36,7 @@ use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
 use crate::bans::Bans;
+use crate::bd_lists::{self, BdLists};
 use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
@@ -95,6 +96,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         tenants: None,
         bans: None,
         managed_lists: None,
+        list_files: Vec::new(),
+        bd_lists: None,
+        bd_domains: Arc::default(),
+        own_names: Arc::default(),
         connections: None,
         device_lock: None,
         sessions: Arc::default(),
@@ -292,6 +297,7 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         tenants: builder.tenants.clone(),
         bans: builder.bans.clone(),
         lists: builder.managed_lists.clone(),
+        bd: builder.bd_lists.as_ref().map(|(_, lists)| lists.clone()),
         device_lock: builder.device_lock.clone(),
         sessions: builder.sessions.clone(),
         metrics: builder.metrics.clone(),
@@ -718,6 +724,12 @@ struct Builder {
     tenants: Option<Arc<Tenants>>,
     bans: Option<Arc<Bans>>,
     managed_lists: Option<Arc<ManagedLists>>,
+    list_files: Vec<PathBuf>,
+    /// With the ID of the group that has them.
+    bd_lists: Option<(String, Arc<BdLists>)>,
+    bd_domains: Arc<BdDomains>,
+    /// Those of the managed lists. They count more than Bangladeshi names.
+    own_names: Arc<OwnNames>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
     sessions: Arc<Sessions>,
@@ -1073,15 +1085,15 @@ impl Builder {
                 );
                 let blocklist = self.lists(id, sources, blocklist_refresh);
                 let allowlist = has_allowlist.then(|| self.lists(id, allowed, allowlist_refresh));
-                let mut names = None;
                 if let (Some(file), Some(allowlist)) = (lists_file, &allowlist) {
+                    self.list_file(&file)?;
                     let refresh = match blocklist_refresh {
                         0 => LISTS_REFRESH,
                         refresh => refresh,
                     };
                     let refresh = Duration::from_secs(refresh);
                     let (block, allow) = (blocklist.clone(), allowlist.clone());
-                    let own = names.insert(Arc::<OwnNames>::default()).clone();
+                    let own = self.own_names.clone();
                     let lists = ManagedLists::new(file, refresh, block, allow, own);
                     let lists = Arc::new(lists);
                     self.services.push(lists.clone());
@@ -1095,9 +1107,77 @@ impl Builder {
                     allowlist,
                     on_allowed: self.optional(allowlist_resolver)?,
                     error: extended_error(edns0_ede)?,
-                    names,
+                    names: is_managed.then(|| self.own_names.clone()),
+                    exempt: is_managed.then(|| self.bd_domains.clone()),
                 };
                 self.blocklist(id, &resolvers, blocklist, options)?
+            }
+            Group::BdDomainList {
+                resolvers,
+                routes,
+                lists,
+                list_refresh,
+                names,
+                fallback_names,
+                lists_file,
+                same_list_as,
+            } => {
+                let next = self.resolver(&resolvers.0)?;
+                let mut targets = Vec::new();
+                if let Some(other) = same_list_as {
+                    ensure!(
+                        routes.is_empty()
+                            && lists.is_empty()
+                            && names.is_empty()
+                            && fallback_names.is_empty()
+                            && lists_file.is_none(),
+                        "with same-list-as, only resolvers can be set"
+                    );
+                    self.resolver(&other)?;
+                    let owner = self.bd_lists.as_ref().map(|(id, _)| id);
+                    ensure!(
+                        owner == Some(&other),
+                        "same-list-as: {other:?} isn't a bd-domain-list with routes"
+                    );
+                } else {
+                    ensure!(!routes.is_empty(), "routes or same-list-as is missing");
+                    ensure!(list_refresh > 0, "list-refresh must not be 0");
+                    for route in &routes {
+                        targets.push(self.resolver(route)?);
+                    }
+                    if let Some(file) = &lists_file {
+                        self.list_file(file)?;
+                    }
+                    let names = bd_names(names).context("names")?;
+                    let fallback = bd_names(fallback_names).context("fallback-names")?;
+                    let lists = lists.into_iter().map(|list| bd_lists::Configured {
+                        source: list.source,
+                        name: list.name,
+                        route: list.route,
+                    });
+                    let options = bd_lists::Options {
+                        file: lists_file,
+                        refresh: Duration::from_secs(list_refresh),
+                        routes,
+                        lists: lists.collect(),
+                        names,
+                        fallback,
+                    };
+                    let lists = Arc::new(BdLists::new(options, self.bd_domains.clone())?);
+                    self.services.push(lists.clone());
+                    ensure!(
+                        self.bd_lists.replace((id.to_owned(), lists)).is_none(),
+                        "only one bd-domain-list can have routes, others need same-list-as"
+                    );
+                }
+                Arc::new(BdDomainList::new(
+                    id,
+                    next,
+                    self.bd_domains.clone(),
+                    targets,
+                    self.own_names.clone(),
+                    &self.metrics,
+                ))
             }
             Group::OldBlocklist {
                 resolvers,
@@ -1527,6 +1607,15 @@ impl Builder {
     }
 
     /// Lists for this group, which are loaded when the server starts.
+    fn list_file(&mut self, file: &Path) -> anyhow::Result<()> {
+        ensure!(
+            self.list_files.iter().all(|other| other != file),
+            "each group needs a lists-file of its own"
+        );
+        self.list_files.push(file.to_owned());
+        Ok(())
+    }
+
     fn lists<T: List>(
         &mut self,
         id: &str,
@@ -1657,6 +1746,12 @@ fn inline<F>(id: &str, rules: Vec<String>, format: F) -> Source<F> {
         format,
         allow_failure: false,
     }
+}
+
+fn bd_names(names: Vec<String>) -> anyhow::Result<BdNames> {
+    let (names, invalid) = BdNames::parse(&(), names.iter().map(String::as_str))?;
+    ensure!(invalid == 0, "{invalid} of the names are invalid");
+    Ok(names)
 }
 
 fn name_sources(
@@ -1838,8 +1933,8 @@ mod tests {
         let pipeline = build(Config::parse(&text).unwrap()).unwrap();
         assert_eq!(pipeline.listeners.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
-        // One of them is the certificate.
-        assert_eq!(pipeline.services.len(), 8);
+        // One of them is the certificate. Both groups share the Bangladeshi names.
+        assert_eq!(pipeline.services.len(), 7);
     }
 
     #[test]
@@ -2118,6 +2213,66 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inconsistent_bd_lists() {
+        const BD: &str = "[groups.bd]\ntype = 'bd-domain-list'\nresolvers = ['b']\n";
+        const OTHER: &str = "[groups.a]\ntype = 'bd-domain-list'\nresolvers = ['b']\n";
+        let build = |groups: &str| {
+            let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
+            let group = "[groups.b]\ntype = 'drop'\n";
+            Config::parse(&format!("{listener}{group}{groups}")).and_then(super::build)
+        };
+        let valid = format!("{BD}routes = ['b']\n{OTHER}same-list-as = 'bd'");
+        assert!(build(&valid).is_ok());
+        let web = "https://a.example/";
+        for (groups, expected) in [
+            (BD.to_owned(), "routes or same-list-as"),
+            (format!("{BD}routes = ['x']"), "\"x\" doesn't exist"),
+            (
+                format!("{BD}routes = ['b']\nnames = ['bd']"),
+                "1 of the names",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlist-refresh = 0"),
+                "list-refresh",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlists = [{{ source = 'http://a.example' }}]"),
+                "https://",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlists = [{{ source = '{web}', route = 'c' }}]"),
+                "isn't in routes",
+            ),
+            (
+                format!(
+                    "{BD}routes = ['b']\nlists = [{{ source = '{web}' }}, {{ source = '{web}' }}]"
+                ),
+                "twice",
+            ),
+            (format!("{BD}same-list-as = 'b'"), "isn't a bd-domain-list"),
+            (format!("{BD}same-list-as = 'bd'"), "loop"),
+            (
+                format!("{BD}same-list-as = 'a'\nnames = ['.bd']\n{OTHER}routes = ['b']"),
+                "only resolvers",
+            ),
+            (
+                format!("{BD}routes = ['b']\n{OTHER}routes = ['b']"),
+                "only one",
+            ),
+            (
+                format!(
+                    "{BD}routes = ['b']\nlists-file = 'f'\n[groups.c]\ntype = 'blocklist-v2'\n\
+                     resolvers = ['b']\nlists-file = 'f'"
+                ),
+                "of its own",
+            ),
+        ] {
+            let error = format!("{:#}", build(&groups).err().unwrap());
+            assert!(error.contains(expected), "{groups}: {error}");
+        }
+    }
+
+    #[test]
     fn rejects_weak_keys_of_the_admin_api() {
         let build = |api: &str| {
             let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
@@ -2373,7 +2528,8 @@ mod tests {
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
         let lists = "type = 'blocklist-v2'\nresolvers = ['c']\nlists-file = '/data/lists.json'";
-        let both = format!("[groups.b]\n{lists}\n[groups.d]\n{lists}");
+        let other = lists.replace("lists.json", "other.json");
+        let both = format!("[groups.b]\n{lists}\n[groups.d]\n{other}");
         let end = "[groups.c]\ntype = 'static-responder'";
         assert!(error(&format!("{LISTENER}\n{both}\n{end}")).contains("only one group"));
         let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";

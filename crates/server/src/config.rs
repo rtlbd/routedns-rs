@@ -596,6 +596,29 @@ pub enum Group {
         lists_file: Option<PathBuf>,
         edns0_ede: Option<ExtendedError>,
     },
+    /// The names that only tenants with a subscription get.
+    BdDomainList {
+        /// Where all other names go.
+        resolvers: Next,
+        /// Which resolvers these names can go to. The first is the default.
+        #[serde(default)]
+        routes: Vec<String>,
+        #[serde(default)]
+        lists: Vec<BdList>,
+        #[serde(default = "default_bd_refresh")]
+        list_refresh: u64,
+        /// These are always on the list.
+        #[serde(default)]
+        names: Vec<String>,
+        /// These are, as long as one of the lists couldn't be loaded.
+        #[serde(default)]
+        fallback_names: Vec<String>,
+        /// Where to keep what the admin API changes, and copies of the lists.
+        lists_file: Option<PathBuf>,
+        /// Another group with the list, instead of all the above besides
+        /// `resolvers`. Clients of this one don't get the names.
+        same_list_as: Option<String>,
+    },
     /// An older form of it, with a single list.
     #[serde(rename = "blocklist")]
     OldBlocklist {
@@ -868,6 +891,10 @@ fn default_lua_concurrency() -> usize {
 fn default_tag() -> String {
     "routedns-rs".into()
 }
+fn default_bd_refresh() -> u64 {
+    3600
+}
+
 fn default_ip_window() -> u64 {
     60
 }
@@ -946,6 +973,15 @@ pub struct List {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_failure: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BdList {
+    pub source: String,
+    /// Without it, the source is the name.
+    pub name: Option<String>,
+    pub route: Option<String>,
 }
 
 /// Which formats a list of names can have.

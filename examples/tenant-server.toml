@@ -99,9 +99,31 @@ server-key = "/certs/privkey.pem"
 
 [groups.active]
 type = "tenant-rate-limiter"
-resolvers = ["lists"]
+resolvers = ["bd"]
 requests = 1000
 window = 60
+
+# Those who haven't paid stay online, but without Bangladeshi names. This uses
+# the list below, and has no routes for it.
+[groups.expired]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["active"]
+
+# The Bangladeshi names. The API can add lists and single names, and choose one of
+# the routes for each. All of that is kept in lists-file. This comes before the
+# blocklists, so that a mistake there can't block a bank.
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["lists"]
+# The first is the default. Any group or resolver of this file can be here, such
+# as one for DNS servers in Bangladesh.
+routes = ["cache", "google"]
+lists = [{ name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" }]
+list-refresh = 3600
+# Used until the list was loaded for the first time.
+fallback-names = [".bd"]
+lists-file = "/data/bd.json"
 
 # For everyone. The API above can add blocklists and allowlists from the web, and
 # switch them on and off. They are kept in this file. Without any, nothing is
@@ -111,13 +133,6 @@ type = "blocklist-v2"
 resolvers = ["cache"]
 lists-file = "/data/lists.json"
 blocklist-refresh = 86400
-
-# Those who haven't paid stay online, but without Bangladeshi names.
-[groups.expired]
-type = "blocklist-v2"
-resolvers = ["active"]
-blocklist-format = "domain"
-blocklist = [".bd"]
 
 [groups.cache]
 type = "cache"

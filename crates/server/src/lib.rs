@@ -1,6 +1,7 @@
 pub mod admin;
 mod api;
 pub mod bans;
+pub mod bd_lists;
 pub mod certificate;
 pub mod config;
 pub mod connections;

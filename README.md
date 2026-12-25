@@ -293,7 +293,15 @@ metrics.
 | `GET names` | Names that are blocked or allowed by hand |
 | `POST names` | Blocks or allows a name: `{"name": "*.example.com", "kind": "block", "note": "..."}`. `kind` can also be `allow`. |
 | `DELETE names/<name>` | Removes the name |
-| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so |
+| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so. `bd` is `null`, or why it is a Bangladeshi name, and its route. |
+| `GET bd` | The routes for [Bangladeshi names](#bangladeshi-names), and whether `fallback-names` are used now |
+| `GET bd/lists` | The lists of those names |
+| `POST bd/lists` | Adds one: `{"source": "https://...", "name": "...", "route": "..."}`. Only `source` is needed. |
+| `PATCH bd/lists/<id>` | Changes `{"enabled": false}`, `{"name": "..."}` or `{"route": "..."}` |
+| `POST bd/lists/<id>/refresh`, `DELETE bd/lists/<id>` | Loads the list now, or removes it |
+| `GET bd/names` | Single names that were added |
+| `POST bd/names` | Adds a name, or changes it: `{"name": "*.example.com", "route": "...", "note": "..."}` |
+| `DELETE bd/names/<name>` | Removes the name |
 
 ```sh
 curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
@@ -307,9 +315,9 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
 - `expires_in` of a device are the seconds until its place is free. It is `null`
   while the device is connected.
 - Lists are for the group of type `blocklist-v2` with a `lists-file`, such as
-  `/data/lists.json`, where they are kept, together with the names. Copies are in `/data/lists.copies`, so
-  a restart doesn't need the web. Only one group can have it, and it has to be
-  before the cache for changes to apply at once.
+  `/data/lists.json`, where they are kept, together with the names. Copies are in
+  `/data/lists.copies`, so a restart doesn't need the web. Only one group can
+  have it, and it has to be before the cache for changes to apply at once.
 - A list is only added if it can be loaded, with status 502 and the reason if
   not. It is loaded again after `blocklist-refresh` seconds, or after a day
   without it. If that fails, the previous one stays, and it is tried again after
@@ -321,12 +329,55 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
   Names count more than all lists and the rules in the configuration of the
   group. If two of them fit, the one further up counts: with `*.example.com`
   blocked, allowing `*.a.example.com` has no effect. `covered_by` shows that.
-- Groups that come before this one, such as one for expired tenants, still decide
-  first, and `check` doesn't know them. An alias of a blocked name in another
+- Other groups that come before this one still decide first, and `check` doesn't
+  know them. An alias of a blocked name in another
   domain isn't blocked.
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.
+
+## Bangladeshi names
+
+A group of type `bd-domain-list` has the names that only tenants with a
+subscription get. All other names work for everyone.
+
+```toml
+# For listeners: resolver = "bd", inactive-resolver = "bd-expired"
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["lists"]                 # all other names
+routes = ["bd-cache", "google"]       # names on the list, the first by default
+lists = [{ source = "https://lists.example.com/bd.txt", route = "bd-cache" }]
+list-refresh = 3600
+fallback-names = [".bd"]
+lists-file = "/data/bd.json"
+
+[groups.bd-expired]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["lists"]
+```
+
+- A group with `same-list-as` answers that the names don't exist, for queries of
+  every type. There is only one list, so both groups always agree.
+- `example.com`, `.example.com` and `*.example.com` all mean the name and
+  everything below it. A whole top-level domain needs the dot, as in `.bd`, and is
+  only possible in lists and in the configuration.
+- `routes` are resolvers, groups or routers. The API can choose one of them for
+  each list and name, but not add new ones. A single name counts more than lists,
+  and among lists the first one with the name. Of two single names that fit, the
+  one further up counts.
+- `names` in the configuration are always on the list. `fallback-names` only are
+  while a list that is enabled was never loaded and has no copy, so that expired
+  tenants don't get the names just because the web doesn't work.
+- `lists-file` keeps what the API changes. Copies of the lists are next to it, in
+  `/data/bd.copies`. Without it, the API can only show the list. Lists in the
+  configuration can be disabled with the API, but not removed.
+- A list that can't be loaded stays as it was, and is tried again after a minute.
+  At the start, the server waits up to 10 seconds for lists without a copy.
+- Blocklists of the group with the other `lists-file` don't block these names.
+  Names that someone has blocked by hand (`POST names`) are blocked for everyone.
+- `routedns.router.<id>.listed` and `.others` count the queries.
 
 ## SNI proxy
 

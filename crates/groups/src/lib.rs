@@ -2,6 +2,7 @@
 
 mod adblock;
 mod balance;
+mod bd_domains;
 mod blocklist;
 mod fail_back;
 mod failure;
@@ -23,6 +24,7 @@ mod syslog;
 mod template;
 
 pub use balance::{Fastest, Random, RoundRobin};
+pub use bd_domains::{BdDomainList, BdDomains, BdFound, BdList, BdNames, BdTable};
 pub use blocklist::{
     Blocklist, BlocklistOptions, ClientBlocklist, ResponseBlocklist, ResponseBlocklistOptions,
     ResponseLists,

@@ -18,8 +18,9 @@ use tracing::{info, warn};
 
 use crate::admin::is_same;
 use crate::bans::Bans;
+use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
-use crate::managed_lists::{ListError, ManagedLists};
+use crate::managed_lists::{Checked, ListError, ManagedLists};
 use crate::sessions::Sessions;
 use crate::tenants::{Status, Tenants};
 
@@ -40,6 +41,7 @@ pub struct Control {
     pub tenants: Option<Arc<Tenants>>,
     pub bans: Option<Arc<Bans>>,
     pub lists: Option<Arc<ManagedLists>>,
+    pub bd: Option<Arc<BdLists>>,
     pub device_lock: Option<Arc<DeviceLock>>,
     pub sessions: Arc<Sessions>,
     pub metrics: Arc<Metrics>,
@@ -77,7 +79,7 @@ async fn finish<T: Send + 'static>(
     result.map_err(|error| {
         let status = match &error {
             ListError::Missing => StatusCode::NOT_FOUND,
-            ListError::Exists => StatusCode::CONFLICT,
+            ListError::Exists | ListError::Configured => StatusCode::CONFLICT,
             ListError::Invalid(_) => StatusCode::BAD_REQUEST,
             ListError::Unavailable(_) => StatusCode::BAD_GATEWAY,
             ListError::Failed(error) => return failure(error),
@@ -190,8 +192,64 @@ impl Control {
                 let mut query = form_urlencoded::parse(query);
                 let name = query.find_map(|(key, value)| (key == "name").then_some(value));
                 let name = name.unwrap_or_default().into_owned();
-                let lists = self.lists()?.clone();
-                Ok(json!(finish(async move { lists.check(&name) }).await?))
+                self.check(name).await
+            }
+            ("GET", ["bd"]) => Ok(json!(self.bd()?.overview())),
+            ("GET", ["bd", "names"]) => {
+                let bd = self.bd()?.clone();
+                let names = finish(async move { bd.list_names() }).await?;
+                Ok(json!({ "names": names }))
+            }
+            ("POST", ["bd", "names"]) => {
+                let bd = self.bd()?.clone();
+                let new = read(body).await?;
+                let name = finish(async move { bd.set_name(new).await }).await?;
+                change(&format!("add {} to bd, route {}", name.name, name.route));
+                Ok(json!(name))
+            }
+            ("DELETE", ["bd", "names", name]) => {
+                let (bd, owned) = (self.bd()?.clone(), (*name).to_owned());
+                finish(async move { bd.remove_name(&owned).await }).await?;
+                change(&format!("remove {name} from bd"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("GET", ["bd", "lists"]) => {
+                let bd = self.bd()?.clone();
+                let lists = finish(async move { bd.list() }).await?;
+                Ok(json!({ "lists": lists }))
+            }
+            ("POST", ["bd", "lists"]) => {
+                let bd = self.bd()?.clone();
+                let new = read(body).await?;
+                let list = finish(async move { bd.add(new).await }).await?;
+                change(&format!(
+                    "add list {:?} to bd, route {}",
+                    list.name, list.route
+                ));
+                Ok(json!(list))
+            }
+            ("PATCH", ["bd", "lists", id]) => {
+                let (bd, id) = (self.bd()?.clone(), (*id).to_owned());
+                let new = read(body).await?;
+                let list = finish(async move { bd.change(&id, new).await }).await?;
+                let state = if list.enabled { "enabled" } else { "disabled" };
+                let (name, route) = (&list.name, &list.route);
+                change(&format!(
+                    "change list {name:?} of bd, now {state}, route {route}"
+                ));
+                Ok(json!(list))
+            }
+            ("DELETE", ["bd", "lists", id]) => {
+                let (bd, owned) = (self.bd()?.clone(), (*id).to_owned());
+                finish(async move { bd.remove(&owned).await }).await?;
+                change(&format!("remove list {id} of bd"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("POST", ["bd", "lists", id, "refresh"]) => {
+                let (bd, id) = (self.bd()?.clone(), (*id).to_owned());
+                let list = finish(async move { bd.update(&id).await }).await?;
+                change(&format!("refresh list {:?} of bd", list.name));
+                Ok(json!(list))
             }
             ("GET", ["lists"]) => {
                 let lists = self.lists()?.clone();
@@ -227,9 +285,12 @@ impl Control {
             }
             (
                 _,
-                ["status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check"]
+                ["status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"]
                 | ["tenants" | "bans" | "lists" | "names", _]
                 | ["lists", _, "refresh"]
+                | ["bd", "names" | "lists"]
+                | ["bd", "names" | "lists", _]
+                | ["bd", "lists", _, "refresh"]
                 | ["tenants", _, "suspend" | "unsuspend" | "devices"]
                 | ["tenants", _, "devices", _],
             ) => Err(error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")),
@@ -269,6 +330,41 @@ impl Control {
     fn lists(&self) -> Result<&Arc<ManagedLists>, (StatusCode, String)> {
         let missing = || error(StatusCode::NOT_FOUND, "no group has a lists-file");
         self.lists.as_ref().ok_or_else(missing)
+    }
+
+    fn bd(&self) -> Result<&Arc<BdLists>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "no group is a bd-domain-list");
+        self.bd.as_ref().ok_or_else(missing)
+    }
+
+    /// What happens to a name, from both kinds of lists.
+    async fn check(&self, name: String) -> Answer {
+        let (lists, bd) = (self.lists.clone(), self.bd.clone());
+        if bd.is_none() {
+            self.lists()?;
+        }
+        finish(async move {
+            let found = bd.as_ref().map(|bd| bd.check(&name)).transpose()?;
+            let found = found.flatten();
+            let mut checked = match lists {
+                Some(lists) => lists.check(&name)?,
+                None => Checked::nowhere(&name)?,
+            };
+            // Only names that someone has blocked by hand come before them.
+            if found.is_some() && checked.by != Some("names") {
+                checked = Checked::nowhere(&name)?;
+                checked.by = Some("bd");
+            }
+            Ok(json!({
+                "name": checked.name,
+                "blocked": checked.blocked,
+                "by": checked.by,
+                "list": checked.list,
+                "rule": checked.rule,
+                "bd": found,
+            }))
+        })
+        .await
     }
 
     fn devices(&self) -> Result<&Arc<DeviceLock>, (StatusCode, String)> {

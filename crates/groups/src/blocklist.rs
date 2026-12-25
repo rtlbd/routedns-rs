@@ -11,6 +11,7 @@ use rdns_core::metrics::{Counter, Metrics};
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, policy_reply};
 use tracing::debug;
 
+use crate::bd_domains::BdDomains;
 use crate::lists::{Found, NameLists, NetworkLists};
 use crate::modify::client_subnet;
 use crate::own_names::{Action, OwnNames};
@@ -40,6 +41,8 @@ pub struct BlocklistOptions {
     pub error: Option<ExtendedError>,
     /// Names that count more than all lists.
     pub names: Option<Arc<OwnNames>>,
+    /// Names that no list may block, only those above.
+    pub exempt: Option<Arc<BdDomains>>,
 }
 
 impl Blocklist {
@@ -74,6 +77,13 @@ impl Resolver for Blocklist {
         };
         let own = self.options.names.as_ref();
         let own = own.and_then(|names| names.find(&question.name().to_ascii()));
+        if own.is_none()
+            && let Some(exempt) = &self.options.exempt
+            && exempt.find(&question.name().to_ascii()).is_some()
+        {
+            self.allowed.inc();
+            return self.next.resolve(query, client).await;
+        }
         let allowlist = self.options.allowlist.as_ref();
         let is_allowed = match own {
             Some((_, action)) => action == Action::Allow,
