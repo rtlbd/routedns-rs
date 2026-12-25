@@ -54,7 +54,7 @@ use crate::history::History;
 use crate::http::Http;
 use crate::links::{self, Contacts, Links};
 use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
-use crate::machine::Machine;
+use crate::machine::{self, DiskCheck, Machine, MemoryCheck, PacketCheck};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::panel::{Panel, parse_origin};
@@ -138,7 +138,15 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             options.telegram.is_some() || config.listeners.values().any(has_api),
             "[alerts] has no effect without [alerts.telegram] or an admin listener with api"
         );
+        // Without any of them, it is at least that of the whole system.
+        let panel = config.panel.as_ref().map(|panel| &panel.file);
+        let file = panel.or(options.file.as_ref());
+        let folder = file.map_or(Path::new("/"), |file| machine::folder(file));
+        let disk = DiskCheck(folder.to_owned());
         let alerts = Alerts::new(options, alerts::INTERVAL).context("alerts")?;
+        alerts.watch(Arc::new(disk));
+        alerts.watch(Arc::new(MemoryCheck));
+        alerts.watch(Arc::new(PacketCheck::default()));
         builder.alerts = Some(Arc::new(alerts));
         let groups = config.groups.values();
         builder.alternatives = groups.flat_map(alternatives).cloned().collect();

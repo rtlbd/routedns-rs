@@ -398,6 +398,9 @@ sent.
 | A server of a route of the [SNI proxy](#sni-proxy) can't be reached, or refuses the login | 3 times in a row, and for 2 minutes |
 | Most sites can't be reached through a route | 5 sites or more, for 3 clients or more, within 10 minutes |
 | Most questions to a DNS server fail, or to a group such as `fail-back` | 5 names or more, for 3 clients or more, within 10 minutes |
+| The disk is 90% full: that with the file of the [panel](#panel), or else that with the file of the alerts | After a minute |
+| 90% of the memory is in use | For 5 minutes |
+| UDP packets are lost, since they come faster than the server can read them | 100 or more, and 1% of all, within 10 minutes |
 
 - There is one message when it starts, one when it is over, and one each day in
   between. It is over after 5 minutes without the problem. That takes longer
@@ -407,6 +410,10 @@ sent.
 - Clients without a subscription don't count for the sites of a route.
 - A DNS server that you have removed is forgotten after a week.
 - Without any traffic, an alert about it goes on, since nobody knows.
+- In a container, the memory is that of the whole machine. A limit of the
+  container isn't watched.
+- If packets are lost without an attack, more of them have to wait for the
+  server: raise `net.core.rmem_default` on the machine, and restart the server.
 - If Telegram can't be reached, messages are sent later, with a pause of up to 10
   minutes between attempts.
 - Messages don't say who uses the server or which sites. They do have the

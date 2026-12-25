@@ -3,7 +3,7 @@
 //! Linux says all of that in `/proc`. In a container, it is about the whole
 //! machine, except for the network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::alerts::{Check, PER_MINUTE, Problem};
 use crate::database;
 use crate::history::{MAX_HOURS, periods, time};
 
@@ -31,6 +32,17 @@ const HOUR: i64 = 3600;
 const OS_RELEASE: [&str; 2] = ["/host/os-release", "/etc/os-release"];
 /// The base of the image, which says nothing about the machine.
 const NO_NAME: &str = "Distroless";
+
+/// From when on the disk or the memory is too full, in percent. The panel
+/// warns at the same time.
+const FULL: f64 = 90.0;
+/// A program can need a lot of memory for a moment.
+const MEMORY_ROUNDS: u32 = 5 * PER_MINUTE;
+/// How long lost packets count, and how many there have to be, also as a part
+/// of all, in percent. A few of many don't matter, since clients ask again.
+const LOST_WINDOW: Duration = Duration::from_secs(10 * 60);
+const MIN_LOST: u64 = 100;
+const MIN_LOST_PART: f64 = 1.0;
 
 /// Time of a processor since the start, in ticks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,6 +82,29 @@ struct Memory {
     swap_free: u64,
 }
 
+impl Memory {
+    /// By programs, which can't be freed for others
+    fn used(self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+}
+
+/// UDP packets since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Packets {
+    received: u64,
+    /// There was no room for them, since nobody has read the others in time.
+    lost: u64,
+}
+
+impl Packets {
+    fn read() -> Self {
+        // Without IPv6, or in some containers, a few files are missing.
+        let optional = |path| read(path).unwrap_or_default();
+        packets(&optional("/proc/net/snmp"), &optional("/proc/net/snmp6"))
+    }
+}
+
 /// What the files in `/proc` say at one time.
 struct Reading {
     at: Instant,
@@ -83,20 +118,18 @@ struct Reading {
     memory: Memory,
     /// Received and sent bytes of each interface to the internet
     traffic: HashMap<String, (u64, u64)>,
-    /// UDP packets for which there was no room
-    lost: u64,
+    packets: Packets,
 }
 
 impl Reading {
     fn take() -> anyhow::Result<Self> {
         let (cpu, cores) = processors(&read("/proc/stat")?).context("/proc/stat")?;
-        // Without IPv6, or in some containers, a few of them are missing.
+        // As with packets
         let optional = |path| read(path).unwrap_or_default();
         let routes = routes(
             &optional("/proc/net/route"),
             &optional("/proc/net/ipv6_route"),
         );
-        let lost = lost(&optional("/proc/net/snmp"), &optional("/proc/net/snmp6"));
         Ok(Self {
             at: Instant::now(),
             cpu,
@@ -106,7 +139,7 @@ impl Reading {
             load: load(&read("/proc/loadavg")?).context("/proc/loadavg")?,
             memory: memory(&read("/proc/meminfo")?).context("/proc/meminfo")?,
             traffic: traffic(&optional("/proc/net/dev"), &routes),
-            lost,
+            packets: Packets::read(),
         })
     }
 }
@@ -197,20 +230,24 @@ fn traffic(dev: &str, routes: &[String]) -> HashMap<String, (u64, u64)> {
         .collect()
 }
 
-fn lost(snmp: &str, snmp6: &str) -> u64 {
-    let v4 = || {
-        // A line with names, and then one with the numbers
-        let mut lines = snmp.lines().filter_map(|line| line.strip_prefix("Udp:"));
-        let mut names = lines.next()?.split_whitespace();
-        let index = names.position(|name| name == "RcvbufErrors")?;
-        lines.next()?.split_whitespace().nth(index)?.parse().ok()
+fn packets(snmp: &str, snmp6: &str) -> Packets {
+    // A line with names, and then one with the numbers
+    let mut lines = snmp.lines().filter_map(|line| line.strip_prefix("Udp:"));
+    let mut next = || lines.next().unwrap_or_default().split_whitespace();
+    let v4: HashMap<_, _> = next().zip(next()).collect();
+    let v6 = snmp6.lines().filter_map(|line| {
+        let (name, number) = line.strip_prefix("Udp6")?.split_once(char::is_whitespace)?;
+        Some((name, number.trim()))
+    });
+    let v6: HashMap<_, _> = v6.collect();
+    let sum = |name| {
+        let numbers = [&v4, &v6].map(|numbers| numbers.get(name)?.parse::<u64>().ok());
+        numbers.into_iter().flatten().sum()
     };
-    let v6 = || {
-        let mut lines = snmp6.lines();
-        let number = lines.find_map(|line| line.strip_prefix("Udp6RcvbufErrors"))?;
-        number.trim().parse().ok()
-    };
-    v4().unwrap_or(0) + v6().unwrap_or(0_u64)
+    Packets {
+        received: sum("InDatagrams"),
+        lost: sum("RcvbufErrors"),
+    }
 }
 
 /// What changes all the time, as an average of some time.
@@ -279,13 +316,10 @@ impl Sample {
             received += bytes.0.saturating_sub(before.0);
             sent += bytes.1.saturating_sub(before.1);
         }
-        let Memory {
-            total, available, ..
-        } = now.memory;
         Self {
             usage: Usage {
                 cpu,
-                memory: percent(total.saturating_sub(available), total),
+                memory: percent(now.memory.used(), now.memory.total),
                 load: now.load[0],
                 received: received as f64 / seconds,
                 sent: sent as f64 / seconds,
@@ -296,7 +330,7 @@ impl Sample {
                 now.ticks.saturating_sub(before.ticks),
                 now.cpu.all.saturating_sub(before.cpu.all),
             ),
-            lost: now.lost.saturating_sub(before.lost),
+            lost: now.packets.lost.saturating_sub(before.packets.lost),
         }
     }
 }
@@ -477,7 +511,7 @@ impl Machine {
             load,
             ..
         } = state.reading;
-        let used = memory.total.saturating_sub(memory.available);
+        let used = memory.used();
         let (files, most_files) = files();
         Ok(Some(json!({
             "os": system(),
@@ -494,7 +528,7 @@ impl Machine {
                 "cache": memory.available.saturating_sub(memory.free),
             },
             "swap": { "total": memory.swap, "used": memory.swap.saturating_sub(memory.swap_free) },
-            "disks": disk(&self.file).into_iter().collect::<Vec<_>>(),
+            "disks": Disk::of(folder(&self.file)).iter().map(Disk::to_json).collect::<Vec<_>>(),
             "network": {
                 "connections": connections,
                 // In the last hour
@@ -517,20 +551,54 @@ impl Machine {
     }
 }
 
-/// The disk with the file. What only root could still write counts as used, as
-/// in `df`, but the size is without it.
-fn disk(file: &Path) -> Option<Value> {
+/// Where the file is.
+pub fn folder(file: &Path) -> &Path {
     // Of a path such as `panel.db`, it is empty.
     let folder = file.parent().filter(|folder| *folder != Path::new(""));
-    let folder = folder.unwrap_or(Path::new("."));
-    let disk = statvfs(folder).ok()?;
-    let used = disk.blocks().saturating_sub(disk.blocks_free());
-    let bytes = |blocks: u64| blocks * disk.fragment_size();
-    Some(json!({
-        "path": folder.display().to_string(),
-        "used": bytes(used),
-        "total": bytes(used + disk.blocks_available()),
-    }))
+    folder.unwrap_or(Path::new("."))
+}
+
+/// The one with a folder, in bytes. What only root could still write counts as
+/// used, as in `df`, but the size is without it.
+struct Disk<'a> {
+    folder: &'a Path,
+    used: u64,
+    total: u64,
+}
+
+impl<'a> Disk<'a> {
+    fn of(folder: &'a Path) -> Option<Self> {
+        let disk = statvfs(folder).ok()?;
+        let used = disk.blocks().saturating_sub(disk.blocks_free());
+        let bytes = |blocks: u64| blocks * disk.fragment_size();
+        Some(Self {
+            folder,
+            used: bytes(used),
+            total: bytes(used + disk.blocks_available()),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.folder.display().to_string(),
+            "used": self.used,
+            "total": self.total,
+        })
+    }
+
+    fn problem(&self) -> Option<Problem> {
+        let part = percent(self.used, self.total);
+        let left = bytes(self.total - self.used);
+        let folder = self.folder.display();
+        (part >= FULL).then(|| Problem {
+            id: format!("disk:{folder}"),
+            text: format!(
+                "The disk with {folder} is {}% full, and {left} are left. Without any, bans, \
+                 lists and statistics can't be saved.",
+                part.floor()
+            ),
+        })
+    }
 }
 
 /// With what isn't in the main file yet.
@@ -541,6 +609,18 @@ fn size(file: &Path) -> u64 {
         std::fs::metadata(path).map_or(0, |file| file.len())
     });
     sizes.iter().sum()
+}
+
+/// Such as `1.5 GB`.
+fn bytes(number: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let (mut number, mut unit) = (number as f64, 0);
+    while number >= 1024.0 && unit + 1 < units.len() {
+        number /= 1024.0;
+        unit += 1;
+    }
+    let digits = usize::from(number < 10.0 && unit > 0);
+    format!("{number:.digits$} {}", units[unit])
 }
 
 /// Open files and connections of this process, and how many it can have.
@@ -615,6 +695,87 @@ impl Service for Machine {
     }
 }
 
+// --- Alerts, which also work without the panel ---
+
+/// Whether there is room on the disk with a folder.
+pub struct DiskCheck(pub PathBuf);
+
+impl Check for DiskCheck {
+    fn problems(&self) -> Vec<Problem> {
+        let disk = Disk::of(&self.0);
+        disk.and_then(|disk| disk.problem()).into_iter().collect()
+    }
+}
+
+/// Whether the machine has memory left.
+pub struct MemoryCheck;
+
+impl MemoryCheck {
+    fn problem(memory: Memory, resident: u64) -> Option<Problem> {
+        let part = percent(memory.used(), memory.total);
+        (part >= FULL).then(|| Problem {
+            id: "memory".into(),
+            text: format!(
+                "{}% of the memory is in use, {} of it by this server, and {} are left. Without \
+                 any, Linux ends programs, which can be this one.",
+                part.floor(),
+                bytes(resident),
+                bytes(memory.available)
+            ),
+        })
+    }
+}
+
+impl Check for MemoryCheck {
+    fn problems(&self) -> Vec<Problem> {
+        let memory = read("/proc/meminfo").ok().and_then(|text| memory(&text));
+        let status = read("/proc/self/status").unwrap_or_default();
+        let resident = kilobytes(&status, "VmRSS").unwrap_or_default();
+        let problem = memory.and_then(|memory| Self::problem(memory, resident));
+        problem.into_iter().collect()
+    }
+
+    fn rounds(&self) -> u32 {
+        MEMORY_ROUNDS
+    }
+}
+
+/// Whether UDP packets are read in time.
+#[derive(Default)]
+pub struct PacketCheck(Mutex<VecDeque<(Instant, Packets)>>);
+
+impl PacketCheck {
+    fn note(&self, at: Instant, now: Packets) -> Option<Problem> {
+        let mut past = self.0.lock().unwrap();
+        while past
+            .front()
+            .is_some_and(|(time, _)| at - *time > LOST_WINDOW)
+        {
+            past.pop_front();
+        }
+        past.push_back((at, now));
+        let (_, before) = past.front()?;
+        let lost = now.lost.saturating_sub(before.lost);
+        let received = now.received.saturating_sub(before.received);
+        let part = percent(lost, lost + received);
+        (lost >= MIN_LOST && part >= MIN_LOST_PART).then(|| Problem {
+            id: "packets".into(),
+            text: format!(
+                "{lost} UDP packets were lost within 10 minutes, {}% of all, since they came \
+                 faster than the server could read them.",
+                part.floor()
+            ),
+        })
+    }
+}
+
+impl Check for PacketCheck {
+    fn problems(&self) -> Vec<Problem> {
+        let problem = self.note(Instant::now(), Packets::read());
+        problem.into_iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,8 +840,13 @@ mod tests {
         let snmp = "Tcp: RtoAlgorithm\nTcp: 1\n\
             Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors\n\
             Udp: 100 2 30 90 28 0\nUdpLite: RcvbufErrors\nUdpLite: 5\n";
-        let snmp6 = "Udp6InErrors 4\nUdp6RcvbufErrors                \t3\n";
-        assert_eq!((lost(snmp, snmp6), lost("", "")), (31, 0));
+        let snmp6 = "Udp6InDatagrams \t7\nUdp6InErrors 4\nUdp6RcvbufErrors                \t3\n";
+        let expected = Packets {
+            received: 107,
+            lost: 31,
+        };
+        assert_eq!(packets(snmp, snmp6), expected);
+        assert_eq!(packets("", ""), Packets::default());
 
         let names = [
             (
@@ -724,7 +890,10 @@ mod tests {
                 swap_free: 0,
             },
             traffic: HashMap::from([("eth0".to_owned(), (1000 * seconds, 3000 * seconds))]),
-            lost: seconds / 60,
+            packets: Packets {
+                received: 1000 * seconds,
+                lost: seconds / 60,
+            },
         }
     }
 
@@ -799,6 +968,65 @@ mod tests {
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));
         }
+    }
+
+    #[test]
+    fn warns_when_something_is_full() {
+        let text = |problem: Option<Problem>| problem.map(|problem| problem.text);
+        let disk = |used| Disk {
+            folder: Path::new("/data"),
+            used: used * MB,
+            total: 40_000 * MB,
+        };
+        assert_eq!(disk(35_999).problem(), None);
+        let expected = "The disk with /data is 90% full, and 3.9 GB are left. Without any, bans, \
+                        lists and statistics can't be saved.";
+        assert_eq!(text(disk(36_000).problem()).as_deref(), Some(expected));
+        let expected = "disk:/data";
+        assert_eq!(disk(40_000).problem().unwrap().id, expected);
+        assert!(
+            text(disk(39_999).problem())
+                .unwrap()
+                .contains("99% full, and 1.0 MB")
+        );
+
+        let memory = |available| Memory {
+            total: 2000 * MB,
+            available: available * MB,
+            ..Memory::default()
+        };
+        assert_eq!(MemoryCheck::problem(memory(201), 0), None);
+        let expected = "92% of the memory is in use, 300 MB of it by this server, and 150 MB are \
+                        left. Without any, Linux ends programs, which can be this one.";
+        let problem = MemoryCheck::problem(memory(150), 300 * MB);
+        assert_eq!(text(problem).as_deref(), Some(expected));
+
+        assert_eq!(folder(Path::new("/data/panel.db")), Path::new("/data"));
+        assert_eq!(folder(Path::new("panel.db")), Path::new("."));
+        let numbers = [0, 1023, 1024, 15 * MB, 3 << 40].map(bytes);
+        assert_eq!(numbers, ["0 B", "1023 B", "1.0 KB", "15 MB", "3.0 TB"]);
+    }
+
+    #[test]
+    fn warns_when_many_packets_are_lost() {
+        let check = PacketCheck::default();
+        let begin = Instant::now();
+        let note = |minute: u64, received, lost| {
+            let at = begin + Duration::from_secs(60 * minute);
+            check.note(at, Packets { received, lost })
+        };
+        // What was before the start doesn't count.
+        assert_eq!(note(0, 1_000_000, 5000), None);
+        assert_eq!(note(1, 1_000_100, 5099), None, "too few");
+        assert_eq!(note(2, 1_020_000, 5150), None, "a small part");
+        let problem = note(3, 1_020_000, 5600).unwrap();
+        let expected = "600 UDP packets were lost within 10 minutes, 2% of all, since they came \
+                        faster than the server could read them.";
+        assert_eq!((&*problem.id, &*problem.text), ("packets", expected));
+        assert!(note(12, 1_030_000, 5600).is_some());
+        assert_eq!(note(14, 1_030_000, 5600), None, "too long ago");
+        // As if the counters had started again.
+        assert_eq!(note(15, 0, 0), None);
     }
 
     #[test]

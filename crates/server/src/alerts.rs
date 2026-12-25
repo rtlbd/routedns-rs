@@ -38,7 +38,7 @@ use crate::tenants::Tenants;
 
 /// How often to look for problems.
 pub const INTERVAL: Duration = Duration::from_secs(30);
-const PER_MINUTE: u32 = 2;
+pub(crate) const PER_MINUTE: u32 = 2;
 /// For how many rounds a problem has to be gone.
 const CALM: u32 = 5 * PER_MINUTE;
 /// The same for one that comes back again and again.
@@ -1497,7 +1497,11 @@ mod tests {
         }
         let control = pipeline.admin[0].control.as_ref().unwrap();
         let checks = control.alerts.as_ref().unwrap().checks.lock().unwrap();
-        let problems: Vec<_> = checks.iter().flat_map(|check| check.problems()).collect();
+        let problems = checks.iter().flat_map(|check| check.problems());
+        // The machine with the tests may be busy.
+        let is_ours =
+            |problem: &Problem| problem.id.contains(":") && !problem.id.starts_with("disk:");
+        let problems: Vec<_> = problems.filter(is_ours).collect();
         let ids: Vec<_> = problems.iter().map(|problem| &*problem.id).collect();
         assert_eq!(ids.len(), 2, "{problems:?}");
         assert!(ids.contains(&"dns:upstream") && ids.contains(&"list:lists:ads"));
