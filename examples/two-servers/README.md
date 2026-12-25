@@ -23,7 +23,7 @@
 
 ## ১. যা লাগবে
 
-- দুটো Linux সার্ভার, Docker আর Compose সহ (`docker compose version` 2.24 বা নতুন)
+- দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
 - `v0.2.2`-এর পরের রিলিজ। তার আগের image-এ এটা নেই।
 - DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
 - `*.dns.example.com`-এর wildcard সার্টিফিকেট, দুই সার্ভারেই। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে এটা শুধু admin API-র জন্য।
@@ -206,6 +206,7 @@ DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দ
 | `cannot assign requested address` | `DNS_LISTEN_IP` এই সার্ভারে নেই। WireGuard চালু কি না দেখুন: `sudo wg show` |
 | `address already in use` | অন্য প্রোগ্রাম ওই পোর্টে আছে: `sudo ss -ltnup` |
 | `write it to .env` | লেখার শুরুতে যে নাম আছে, `.env`-এ সেটা নেই |
+| লগে `environment variable BD_SOCKS5 is not set` | `BD_SOCKS5` আর `BD_HTTP` দুটোই খালি। অন্তত একটা দিন |
 | Container বারবার বন্ধ হচ্ছে | `docker compose logs`। বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |

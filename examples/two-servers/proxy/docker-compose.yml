@@ -20,9 +20,10 @@ services:
       ZONE: ${ZONE:?write it to .env}
       PUBLIC_IP: ${PUBLIC_IP:?write it to .env}
       DNS_SERVER_IP: ${DNS_SERVER_IP:?write it to .env}
-      # One of them is enough.
-      BD_SOCKS5: ${BD_SOCKS5:-${BD_HTTP:?write it or BD_SOCKS5 to .env}}
-      BD_HTTP: ${BD_HTTP:-${BD_SOCKS5:?write it or BD_HTTP to .env}}
+      # One of them is enough. Without both, the log of the container says so. Not
+      # with ":?" here, since older versions of Compose then want both.
+      BD_SOCKS5: ${BD_SOCKS5:-${BD_HTTP:-}}
+      BD_HTTP: ${BD_HTTP:-${BD_SOCKS5:-}}
       MAP_BASE_URL: ${MAP_BASE_URL:?write it to .env}
       API_KEY: ${API_KEY:?write it to .env}
       ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
