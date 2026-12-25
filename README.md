@@ -474,7 +474,8 @@ subscribers = "log"
 ### DNS on another server
 
 The DNS server that the clients use can tell the server with the SNI proxy who
-asks. Both have to be this program. See [examples/two-servers](examples/two-servers).
+asks. Both have to be this program. [examples/two-servers](examples/two-servers) has
+a folder for each, with a compose file, and only `.env` to fill in.
 
 ```toml
 # On the DNS server
@@ -552,6 +553,7 @@ known.
 docker build -t routedns-rs .
 deploy/test/default.py routedns-rs # tests it without a configuration
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
+sudo deploy/test/two_servers.py routedns-rs # tests examples/two-servers
 ```
 
 CI does the same for every change, but only pushes the images of
@@ -613,9 +615,11 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   An answer is also cached when its client has left.
 - After a failure of Valkey, the cache does without it for a second at a time.
   In RouteDNS every query waits for the timeout.
-- `${NAME}` is read from the environment where a value can be secret:
-  `redis-password`, `reset-token`, `key-seed` and the `servers` of an SNI proxy.
-  It has to be the whole value, and isn't replaced anywhere else.
+- `${NAME}` is read from the environment where a value can be secret, or belongs
+  to the machine: `redis-password`, `reset-token`, `key-seed`, the `servers` of an
+  SNI proxy, networks, the `zone` of `[tenants]`, the `address` of a resolver, and
+  each word of an `answer`, such as `IN 60 A ${PUBLIC_IP}`. Otherwise, it has to be
+  the whole value, and isn't replaced anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty

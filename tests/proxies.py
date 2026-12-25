@@ -320,13 +320,13 @@ def two_servers(lab, report, ask):
     tenants = lab.path / "two-tenants"
     names = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt"
 
-    def example(name, address, *changes):
-        text = (ROOT / f"examples/two-servers/{name}.toml").read_text()
+    def example(name, address):
+        text = (ROOT / f"examples/two-servers/{name}/config.toml").read_text()
         # Files instead of the API of the customers.
         start, end = text.index("[tenants.source]"), text.index("[connection-limits]")
         text = text[:start] + "[connection-limits]" + text[end + len("[connection-limits]") :]
         for old, new in (
-            ('zone = "dns.example.com"', 'zone = "dns.test"\nrefresh = 1'),
+            ('zone = "${ZONE}"', 'zone = "${ZONE}"\nrefresh = 1'),
             ("/data/tenants.map", str(tenants)),
             ("/data/", f"{lab.path}/two-{address}-"),
             ("/certs/fullchain.pem", f"{lab.path}/cert.pem"),
@@ -334,7 +334,6 @@ def two_servers(lab, report, ask):
             ('address = ":', f'address = "{address}:'),
             ("${ADMIN_KEY}", key),
             (names, "http://127.0.0.1:8000/bd.txt"),
-            *changes,
         ):
             assert old in text, old
             text = text.replace(old, new)
@@ -347,16 +346,24 @@ def two_servers(lab, report, ask):
         return text[:start] + f'[groups.cache]\ntype = "static-responder"\nanswer = ["IN A {SITE}"]\n' + text[end:]
 
     def dns_server(address):
-        text = static(example("dns", address, ("10.77.0.2", here)), None)
+        text = static(example("dns", address), None)
         start, end = text.index("# So that the API can list the devices"), text.index("# Changed with the API")
         return text[:start] + text[end:]
 
     # On this machine, connections to others come from 127.0.0.1.
-    proxy = static(example("proxy", here, ("10.77.0.1", "127.0.0.1"), ("198.51.100.1", here)), "# --- Traffic ---")
+    proxy = static(example("proxy", here), "# --- Traffic ---")
+    env = {
+        "ZONE": "dns.test",
+        "PROXY_SERVER_IP": here,
+        "DNS_SERVER_IP": "127.0.0.1",
+        "PUBLIC_IP": here,
+        "BD_SOCKS5": "socks5://127.0.0.1:1080",
+        "BD_HTTP": f"http://{LOGIN}@127.0.0.1:3128",
+    }
     trust = ssl.create_default_context(cafile=lab.ca)
 
     def start():
-        lab.resolver("two-proxy", proxy)
+        lab.resolver("two-proxy", proxy, env=env)
         lab.wait_for(53, 443, 20002, 8443, host=here)
 
     def call(method, path, **body):
@@ -404,7 +411,7 @@ def two_servers(lab, report, ask):
     tenants.write_text("482913 1\n117755 1\n900001 0\n")
     start()
     for address in (dns, second):
-        lab.resolver(f"two-dns-{address}", dns_server(address))
+        lab.resolver(f"two-dns-{address}", dns_server(address), env=env)
     for address in (dns, second):
         lab.wait_for(853, 443, 8443, host=address)
 

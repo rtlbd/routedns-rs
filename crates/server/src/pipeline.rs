@@ -41,6 +41,7 @@ use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
+    words_from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::control::{self, Control};
@@ -157,10 +158,9 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
-        ensure!(
-            !tenants.zone.trim_matches('.').is_empty(),
-            "tenants: zone is empty"
-        );
+        let zone = from_environment(tenants.zone, |name| std::env::var(name).ok());
+        let zone = zone.context("tenants: zone")?;
+        ensure!(!zone.trim_matches('.').is_empty(), "tenants: zone is empty");
         let refresh = Duration::from_secs(tenants.refresh);
         let (map, suspended) = (tenants.map, tenants.suspended_map);
         let source = tenants.source.map(|source| {
@@ -174,9 +174,8 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             tenant_source::Source::new(options, &metrics)
         });
         let source = source.transpose().context("tenants.source")?;
-        let zone = &tenants.zone;
         let tenants = Tenants::new(
-            zone,
+            &zone,
             map,
             suspended,
             refresh,
@@ -914,8 +913,9 @@ impl Builder {
         id.map(|id| self.resolver(&id)).transpose()
     }
 
-    fn upstream(&mut self, id: &str, upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
+    fn upstream(&mut self, id: &str, mut upstream: Upstream) -> anyhow::Result<Arc<dyn Resolver>> {
         use UpstreamProtocol::{Doh, Doq, Dot, Dtls, Odoh, Tcp, Udp};
+        upstream.address = from_environment(upstream.address, |name| std::env::var(name).ok())?;
         let protocol = upstream.protocol;
         // Options that would be ignored are most likely mistakes.
         for (option, is_set, protocols) in [
@@ -1802,9 +1802,11 @@ fn weekday(name: &str) -> anyhow::Result<Weekday> {
 }
 
 fn static_options(answer: config::StaticAnswer) -> anyhow::Result<StaticOptions> {
+    let records = answer.answer.iter();
+    let records = records.map(|r| words_from_environment(r, |name| std::env::var(name).ok()));
     Ok(StaticOptions {
         code: response_code(answer.rcode)?,
-        answer: answer.answer,
+        answer: records.collect::<Result<_, _>>()?,
         ns: answer.ns,
         extra: answer.extra,
         truncate: answer.truncate,

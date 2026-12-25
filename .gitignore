@@ -11,3 +11,7 @@ __pycache__
 /.env
 /compose.yml
 /config.toml
+# The same for the examples that are complete folders
+/examples/two-servers/*/.env
+/examples/two-servers/*/certs/*
+!/examples/two-servers/*/certs/.gitkeep

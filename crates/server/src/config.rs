@@ -982,6 +982,18 @@ pub(crate) fn from_environment(
         .with_context(|| format!("environment variable {name} is not set"))
 }
 
+/// The same for each word, such as the address in "IN 60 A ${ADDRESS}".
+pub(crate) fn words_from_environment(
+    text: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let words = text.split(' ');
+    let words: Result<Vec<_>, _> = words
+        .map(|word| from_environment(word.into(), &variable))
+        .collect();
+    Ok(words?.join(" "))
+}
+
 fn default_ip_prefix4() -> u8 {
     24
 }
@@ -1220,6 +1232,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_of_the_environment() {
+        let replace = |text: &str| {
+            let variable = |name: &str| (name == "IP").then(|| "192.0.2.1".to_owned());
+            words_from_environment(text, variable).map_err(|error| error.to_string())
+        };
+        assert_eq!(replace("IN 60 A ${IP}").unwrap(), "IN 60 A 192.0.2.1");
+        for text in ["IN TXT \"a  b\" ", "IN TXT \"$IP x${IP}\"", ""] {
+            assert_eq!(replace(text).unwrap(), text);
+        }
+        let error = "environment variable OTHER is not set";
+        assert_eq!(replace("IN A ${OTHER}").unwrap_err(), error);
+    }
 
     #[test]
     fn networks_from_the_environment() {

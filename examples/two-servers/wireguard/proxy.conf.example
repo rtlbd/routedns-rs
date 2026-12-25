@@ -1,0 +1,12 @@
+# Proxy সার্ভারে /etc/wireguard/wg0.conf নামে রাখুন, chmod 600 দিয়ে।
+[Interface]
+Address = 10.77.0.2/24
+ListenPort = 51820
+# এই সার্ভারের /etc/wireguard/key ফাইলের লেখা
+PrivateKey = PROXY_SERVER_PRIVATE_KEY
+
+[Peer]
+# অন্য সার্ভারের /etc/wireguard/pub ফাইলের লেখা
+PublicKey = DNS_SERVER_PUBLIC_KEY
+AllowedIPs = 10.77.0.1/32
+Endpoint = DNS_SERVER_PUBLIC_IP:51820

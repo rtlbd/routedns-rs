@@ -942,8 +942,13 @@ def main():
     environment = {"VALKEY_PASSWORD": "unused", "PROXY_LOGIN": "a:b", "ODOH_KEY_SEED": SEED, "ALLOWED_NET": "192.0.2.10"}
     environment |= {"MAP_BASE_URL": "https://api.example/", "API_KEY": "key", "BIND_BASE_URL": "https://api.example/", "ADMIN_KEY": "k" * 32}
     for path in sorted((ROOT / "examples").rglob("*.toml")):
-        command = [binary(), "--check", str(path)]
-        report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
+        command, sample = [binary(), "--check", str(path)], path.with_name(".env.example")
+        lines = sample.read_text().splitlines() if sample.exists() else []
+        values = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+        # The compose file does the same.
+        values["BD_HTTP"] = values.get("BD_HTTP") or values.get("BD_SOCKS5", "")
+        name = path.relative_to(ROOT / "examples")
+        report.check(f"{name} is valid", lambda: subprocess.run(command, env=values | environment).returncode, NOERROR)
     with Lab() as lab:
         for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists, bd_domains):
             name = example.__name__.replace("_", "-")

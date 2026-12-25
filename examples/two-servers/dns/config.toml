@@ -1,17 +1,16 @@
 # The DNS server of two: customers connect to this one, and it sends the queries
-# for Bangladeshi names to the server in proxy.toml. That one answers with its own
+# for Bangladeshi names to the server in ../proxy. That one answers with its own
 # address, and carries the traffic of those customers only.
 #
 # For that, it has to know who asks. So this server says so at the start of each
 # connection, with the PROXY protocol, which isn't encrypted. Keep it between the
 # two servers, with WireGuard for example.
 #
-# It is tenant-server.toml, which says what it needs, except for the end of the
-# part with the Bangladeshi names. Change: dns.example.com, and 10.77.0.2 (the
-# address of the other server in WireGuard).
+# Nothing has to be changed here: "${NAME}" comes from .env, by way of
+# docker-compose.yml. README.md says how to set it all up.
 
 [tenants]
-zone = "dns.example.com"
+zone = "${ZONE}"
 # Written by this server. It is used after a restart if the API doesn't work.
 map = "/data/tenants.map"
 # Lines with a tenant and 1. These can't connect. The file can be missing.
@@ -43,7 +42,7 @@ key = "${API_KEY}"
 file = "/data/bans.json"
 
 # The API for an admin panel. Only programs on this machine reach it with the
-# port above. For a panel elsewhere, publish the port and set allowed-net.
+# port in docker-compose.yml.
 [listeners.admin]
 address = ":8443"
 protocol = "admin"
@@ -120,7 +119,7 @@ lists-file = "/data/bd.json"
 # With several of them, use a group with type = "fail-back" as the route. The one
 # that answers is the one that customers connect to.
 [resolvers.proxy-server]
-address = "10.77.0.2:53"
+address = "${PROXY_SERVER_IP}"
 protocol = "tcp"
 proxy-protocol = true
 query-timeout = 3
