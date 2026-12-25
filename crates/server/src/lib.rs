@@ -18,6 +18,7 @@ pub mod history;
 pub mod http;
 pub mod links;
 pub mod listener;
+pub mod machine;
 pub mod managed_lists;
 pub mod odoh;
 pub mod panel;

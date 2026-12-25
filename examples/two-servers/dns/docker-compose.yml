@@ -30,6 +30,8 @@ services:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
       # fullchain.pem and privkey.pem, readable for the user with ID 1000
       - ./certs:/certs:ro
+      # So that the panel can say which system it is
+      - /etc/os-release:/host/os-release:ro
       - data:/data
     # For the lists from the web, before this server can answer itself
     dns: [1.1.1.1, 8.8.8.8]

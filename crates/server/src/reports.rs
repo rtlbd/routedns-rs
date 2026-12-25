@@ -17,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::admin::Body;
 use crate::history::{DAYS, Entry, Filter, History, MAX_HOURS};
+use crate::machine::Machine;
 use crate::panel::Session;
 
 const MAX_QUERIES: usize = 1000;
@@ -36,6 +37,7 @@ pub struct Endpoint {
 #[derive(Clone, Default)]
 pub struct Reports {
     pub history: Option<Arc<History>>,
+    pub machine: Option<Arc<Machine>>,
     pub listeners: Arc<[Endpoint]>,
     pub upstreams: Arc<[Endpoint]>,
 }
@@ -175,7 +177,7 @@ impl Parameters {
                 anyhow::Ok(number)
             };
             match (path, &*name) {
-                ("stats", "hours") => parameters.hours = number(MAX_HOURS)?,
+                ("stats" | "system", "hours") => parameters.hours = number(MAX_HOURS)?,
                 ("stats", "top") => parameters.top = number(MAX_TOP)?,
                 ("queries", "limit") => parameters.limit = number(MAX_QUERIES)?,
                 ("queries", "before") => {
@@ -228,6 +230,7 @@ mod tests {
             ("queries", "client=a"),
             ("queries", "status=ok"),
             ("queries", "hours=1"),
+            ("system", "top=1"),
             ("queries/live", "limit=1"),
             ("stats", "hours=721"),
             ("stats", "hours=-1"),

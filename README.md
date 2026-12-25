@@ -463,6 +463,7 @@ These are for the panel, but also work with a key of the admin API:
 | `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 720, default 24), `top` (up to 100, default 10) |
 | `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
 | `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
+| `system` | The machine: processor, memory, load, disk, network and system, what this server uses of it, and all that over time | `hours` (1 to 720, default 24) |
 | `upstreams` | Queries, response codes and errors of each upstream server since the start | |
 
 - `status` of a query is `allowed`, `blocked`, `rate_limited` or `error`. A name
@@ -482,6 +483,12 @@ These are for the panel, but also work with a key of the admin API:
   that couldn't be written, such as with a full disk.
 - Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
   in there. The metrics count them.
+- `system` is measured every 5 seconds, and kept as an average of each minute for
+  30 days. Times without numbers are those when the server was off. `lost` counts
+  UDP packets in the last hour that came faster than they could be read.
+- In a container, `system` is about the whole machine, but the traffic is that of
+  the container. For the name of the system, the container needs
+  `/etc/os-release:/host/os-release:ro` as a volume.
 
 ## Bangladeshi names
 

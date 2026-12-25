@@ -45,7 +45,7 @@ maxminddb = "0.34"
 mlua = { version = "0.12", features = ["lua51", "vendored"] }
 moka = { version = "0.12", features = ["sync"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
-nix = { version = "0.31", default-features = false, features = ["resource"] }
+nix = { version = "0.31", default-features = false, features = ["fs", "resource"] }
 odoh-rs = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-udp = "0.6"

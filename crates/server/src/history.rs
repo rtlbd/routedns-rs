@@ -604,15 +604,8 @@ impl History {
 
     fn statistics_at(&self, now: Timestamp, hours: usize, limit: usize) -> anyhow::Result<Value> {
         let now = now.as_second();
-        let (step, length) = match hours {
-            0..=2 => (60, PERIOD),
-            3..=6 => (PERIOD, PERIOD),
-            7..=24 => (PERIOD, HOUR),
-            25..=72 => (HOUR, HOUR),
-            73..=168 => (3 * HOUR, 6 * HOUR),
-            _ => (6 * HOUR, 6 * HOUR),
-        };
-        let from = (now - hours as i64 * HOUR).div_euclid(length) * length;
+        let (step, length) = lengths(hours);
+        let (from, _) = periods(now, hours);
         let mut series = vec![Counts::default(); ((now - from) / step + 1) as usize];
         let mut tables: [Table; TABLES.len()] = Default::default();
 
@@ -730,13 +723,32 @@ impl Service for History {
     }
 }
 
+/// How long the periods of a chart are, and of the most frequent values.
+fn lengths(hours: usize) -> (i64, i64) {
+    match hours {
+        0..=2 => (60, PERIOD),
+        3..=6 => (PERIOD, PERIOD),
+        7..=24 => (PERIOD, HOUR),
+        25..=72 => (HOUR, HOUR),
+        73..=168 => (3 * HOUR, 6 * HOUR),
+        _ => (6 * HOUR, 6 * HOUR),
+    }
+}
+
+/// When a chart of the last hours starts, and how long its periods are.
+pub(crate) fn periods(now: i64, hours: usize) -> (i64, i64) {
+    let (step, length) = lengths(hours);
+    let from = (now - hours as i64 * HOUR).div_euclid(length) * length;
+    (from, step)
+}
+
 fn point(start: i64, counts: Counts) -> Value {
     let mut point = counts.to_json();
     point.insert("time".into(), time(start));
     Value::Object(point)
 }
 
-fn time(second: i64) -> Value {
+pub(crate) fn time(second: i64) -> Value {
     Timestamp::from_second(second)
         .map(|time| time.to_string())
         .ok()

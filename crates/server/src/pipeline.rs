@@ -54,6 +54,7 @@ use crate::history::History;
 use crate::http::Http;
 use crate::links::{self, Contacts, Links};
 use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
+use crate::machine::Machine;
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
 use crate::panel::{Panel, parse_origin};
@@ -116,6 +117,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         sessions: Arc::default(),
         reset: None,
         history: None,
+        machine: None,
         panel: None,
         upstreams: Vec::new(),
         outgoing: Vec::new(),
@@ -190,6 +192,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.device_lock = Some(devices);
     }
     if let Some(panel) = config.panel {
+        let machine = Machine::open(&panel.file).context("panel: file")?;
+        let machine = Arc::new(machine);
+        builder.services.push(machine.clone());
+        builder.machine = Some(machine);
         let (panel, history) = build_panel(panel, &metrics).context("panel")?;
         builder.services.push(history.clone());
         builder.services.push(panel.clone());
@@ -345,6 +351,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     });
     let reports = Reports {
         history: builder.history,
+        machine: builder.machine,
         listeners: endpoints.collect(),
         upstreams: builder.upstreams.into(),
     };
@@ -1025,6 +1032,7 @@ struct Builder {
     sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
     history: Option<Arc<History>>,
+    machine: Option<Arc<Machine>>,
     panel: Option<Arc<Panel>>,
     /// For the API.
     upstreams: Vec<Endpoint>,

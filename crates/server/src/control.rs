@@ -24,6 +24,7 @@ use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
 use crate::history::History;
 use crate::links::{Contacts, LinkError, Links};
+use crate::machine::Machine;
 use crate::managed_lists::{Checked, ListError, ManagedLists};
 use crate::panel::{Panel, Session};
 use crate::passes::{Mode, Passes};
@@ -225,6 +226,18 @@ impl Control {
             ("GET", ["queries"]) => {
                 let (history, wanted) = (self.history()?.clone(), parameters("queries", head)?);
                 look_up(move || reports::queries(&history, &wanted)).await
+            }
+            ("GET", ["system"]) => {
+                let machine = self.machine()?.clone();
+                let hours = parameters("system", head)?.hours;
+                let connections = self.sessions.count();
+                let report = look_up(move || Ok(json!(machine.report(hours, connections)?)));
+                let report = report.await?;
+                if report.is_null() {
+                    let text = "nothing is measured yet";
+                    return Err(error(StatusCode::SERVICE_UNAVAILABLE, text));
+                }
+                Ok(report)
             }
             ("GET", ["upstreams"]) => Ok(self.reports.upstreams(&self.metrics)),
             ("GET", ["metrics"]) => Ok(self.metrics.to_json()),
@@ -464,7 +477,7 @@ impl Control {
                 _,
                 [
                     "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
-                    | "passes" | "links" | "alerts" | "stats" | "queries" | "upstreams",
+                    | "passes" | "links" | "alerts" | "stats" | "queries" | "upstreams" | "system",
                 ]
                 | ["queries", "live"]
                 | [
@@ -525,6 +538,11 @@ impl Control {
     fn history(&self) -> Result<&Arc<History>, (StatusCode, String)> {
         let missing = || error(StatusCode::NOT_FOUND, "[panel] isn't configured");
         self.reports.history.as_ref().ok_or_else(missing)
+    }
+
+    fn machine(&self) -> Result<&Arc<Machine>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[panel] isn't configured");
+        self.reports.machine.as_ref().ok_or_else(missing)
     }
 
     fn tenants(&self) -> Result<&Arc<Tenants>, (StatusCode, String)> {

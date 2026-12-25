@@ -9,7 +9,8 @@ use anyhow::Context;
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Each one brings the file from the version with its index to the next.
-const VERSIONS: [&str; 1] = ["
+const VERSIONS: [&str; 2] = [
+    "
     CREATE TABLE account (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         name TEXT NOT NULL,
@@ -74,7 +75,21 @@ const VERSIONS: [&str; 1] = ["
         elapsed INTEGER NOT NULL,
         PRIMARY KEY (length, start, kind, value)
     ) STRICT, WITHOUT ROWID;
-"];
+",
+    "
+    -- What the machine did in each minute, on average
+    CREATE TABLE machine (
+        start INTEGER PRIMARY KEY,
+        cpu REAL NOT NULL,
+        memory REAL NOT NULL,
+        load REAL NOT NULL,
+        received REAL NOT NULL,
+        sent REAL NOT NULL,
+        -- UDP packets
+        lost INTEGER NOT NULL
+    ) STRICT;
+",
+];
 
 /// Opens the file, and creates it first if there is none.
 pub(crate) fn open(path: &Path) -> anyhow::Result<Connection> {

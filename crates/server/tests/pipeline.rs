@@ -466,6 +466,19 @@ async fn the_panel_explains_queries() {
     );
     assert_eq!(statistics["top"]["clients"][0]["count"], 4);
 
+    // It takes a second until something is measured.
+    let machine = loop {
+        let response = get("system?hours=1").await;
+        if response.status() == 200 {
+            let text = response.text().await.unwrap();
+            break serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        }
+        assert_eq!(response.status(), 503);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(machine["now"]["memory"].as_f64() > Some(0.0), "{machine}");
+    assert!(machine["series"].as_array().unwrap().last().unwrap()["cpu"].is_number());
+
     let upstreams = get_json("upstreams").await;
     let upstream = &upstreams["upstreams"][0];
     assert_eq!(upstream["protocol"], "tcp");
