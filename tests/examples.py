@@ -112,6 +112,8 @@ class Example:
                 path = lab.path / f"{source['format']}.txt"
                 path.write_text(LISTS[source["format"]])
                 source["source"] = str(path)
+            if group["type"] == "bd-domain-list" and "lists" in group:
+                group["lists"] = [{"source": Pages(list=LISTS["domain"]).url + "/list"}]
         config.pop("connection-limits", None)  # all clients have the same address
         text = dump(config)
         for real, local in NETWORKS.items():
@@ -799,6 +801,96 @@ def admin_lists(lab, check):
     check("leaves no copies", lambda: list((lab.path / "panel-lists.copies").iterdir()), [])
 
 
+def bd_domains(lab, check):
+    """Not an example: the names that only tenants with a subscription get."""
+    site = Pages(bd=".bank.test\n*.pay.test\n", more="tv.test\n", ads="||bank.test^\n||ads.test^\n")
+    answers = {"first": "192.0.2.1", "second": "192.0.2.2", "other": "192.0.2.3"}
+    config = (
+        f'[listeners.admin]\nprotocol = "admin"\naddress = "127.0.0.1:5569"\napi = {{ key = "{"k" * 32}", read-key = "{"r" * 32}" }}\n'
+        '[listeners.valid]\nprotocol = "udp"\naddress = "127.0.0.1:5567"\nresolver = "bd"\n'
+        '[listeners.expired]\nprotocol = "udp"\naddress = "127.0.0.1:5568"\nresolver = "bd-expired"\n'
+        '[groups.bd]\ntype = "bd-domain-list"\nresolvers = ["lists"]\nroutes = ["first", "second"]\nfallback-names = ["fallback.test"]\n'
+        f'lists = [{{ name = "main", source = "{site.url}/bd" }}]\nlists-file = "{lab.path}/bd.json"\n'
+        '[groups.bd-expired]\ntype = "bd-domain-list"\nresolvers = ["lists"]\nsame-list-as = "bd"\n'
+        f'[groups.lists]\ntype = "blocklist-v2"\nresolvers = ["other"]\nlists-file = "{lab.path}/bd-ads.json"\n'
+    ) + "".join(f'[groups.{name}]\ntype = "static-responder"\nanswer = ["IN A {ip}"]\n' for name, ip in answers.items())
+
+    def call(method, path, key="k" * 32, **body):
+        data = json.dumps(body).encode() if body else None
+        request = urllib.request.Request(f"http://127.0.0.1:5569/api/v1/{path}", data, {"X-API-Key": key}, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    client = Example.__new__(Example)
+    client.upstream = type("Names", (), {"names": {ip: name for name, ip in answers.items()}})
+
+    def ask(name):
+        """What a tenant gets with a subscription, and without one."""
+        result = []
+        for client.port in (5567, 5568):
+            result.append(client.ask(name + ".test"))
+        return tuple(result)
+
+    def restart():
+        server = lab.processes.pop("bd-domains")
+        server.terminate()
+        server.wait(10)
+        lab.resolver("bd-domains", config)
+        lab.wait_for(5569)
+
+    ok, other, no = ("first", NXDOMAIN), ("other", "other"), (NXDOMAIN, NXDOMAIN)
+    pages, site.pages = site.pages, {}
+    lab.resolver("bd-domains", config)
+    lab.wait_for(5569)
+    check("before the list was ever loaded", lambda: ([ask(n) for n in ("fallback", "x")], call("GET", "bd")[1]),
+          ([ok, other], {"routes": ["first", "second"], "configured_names": 0, "fallback_names": 1, "fallback": True}))
+    site.pages = pages
+    main = call("GET", "bd/lists")[1]["lists"][0]
+    check("load the list", lambda: call("POST", f"bd/lists/{main['id']}/refresh")[1]["names"], 2)
+    check("only with a subscription", lambda: [ask(n) for n in ("bank", "a.b.bank", "WWW.Pay", "xbank", "tv", "fallback")], [ok, ok, ok, other, other, other])
+    check("other types as well", lambda: [ask_udp(5568, "bank.test", kind=kind)[0] for kind in (15, 16, 28, 65)], [NXDOMAIN] * 4)
+
+    call("POST", "lists", kind="block", source=f"{site.url}/ads", format="adblock")
+    check("no blocklist blocks them", lambda: [ask(n) for n in ("bank", "ads")], [ok, no])
+    more = call("POST", "bd/lists", source=f"{site.url}/more", name="more", route="second")[1]
+    check("add a list with a route", lambda: (more["route"], ask("www.tv")), ("second", ("second", NXDOMAIN)))
+    check("change the route", lambda: (call("PATCH", f"bd/lists/{more['id']}", route="first")[1]["route"], ask("tv")), ("first", ok))
+    check("disable and enable", lambda: [(call("PATCH", f"bd/lists/{more['id']}", enabled=on)[0], ask("tv")) for on in (False, True)], [(200, other), (200, ok)])
+    check("add a name", lambda: (call("POST", "bd/names", name="*.shop.test")[1]["route"], ask("a.b.shop")), ("first", ok))
+    check("with a route", lambda: (call("POST", "bd/names", name="https://App.Bank.test/x", route="second", note="x")[1]["name"], ask("x.app.bank"), ask("bank")),
+          ("*.app.bank.test", ("second", NXDOMAIN), ok))
+
+    def why(name):
+        found = call("GET", f"check?name={name}.test")[1]
+        return found["blocked"], found["by"], found["bd"] and tuple(found["bd"][key] for key in ("by", "list", "rule", "route"))
+
+    check("why", lambda: [why(n) for n in ("x.app.bank", "bank", "ads", "x")], [
+        (False, "bd", ("names", None, "*.app.bank.test", "second")), (False, "bd", ("list", "main", "*.bank.test", "first")),
+        (True, "blocklist", None), (False, None, None),
+    ])
+    call("POST", "names", name="pay.test", kind="block")
+    call("POST", "names", name="bank.test", kind="allow")
+    check("names that are blocked by hand", lambda: (ask("x.pay"), ask("bank"), why("pay")), (no, ok, (True, "names", ("list", "main", "*.pay.test", "first"))))
+    call("DELETE", "names/pay.test")
+
+    check("wrong requests", lambda: [
+        call("POST", "bd/lists", source=f"{site.url}/none")[0], call("POST", "bd/lists", source=f"{site.url}/more")[0],
+        call("POST", "bd/lists", source="http://a.test/")[0], call("POST", "bd/names", name="a.test", route="other")[0],
+        call("POST", "bd/names", name="bd")[0], call("DELETE", "bd/names/none.test")[0], call("DELETE", f"bd/lists/{main['id']}")[0],
+        call("POST", "bd/names", key="r" * 32, name="a.test")[0], call("GET", "bd/lists", key="r" * 32)[0], call("PUT", "bd")[0], call("GET", "bd/x")[0],
+    ], [502, 409, 400, 400, 400, 404, 409, 403, 200, 405, 404])
+
+    site.pages = {}
+    restart()
+    check("the same after a restart without the site", lambda: [ask(n) for n in ("bank", "tv", "shop", "app.bank", "x", "fallback")],
+          [ok, ok, ok, ("second", NXDOMAIN), other, other])
+    check("remove", lambda: (call("DELETE", f"bd/lists/{more['id']}")[0], call("DELETE", "bd/names/*.shop.test")[0], ask("tv"), ask("shop"), ask("bank")),
+          (200, 200, other, other, ok))
+
+
 def protocols(lab, check):
     """Asks each example with its own protocol, and lets it ask a server with
     the protocol that it uses for that."""
@@ -853,7 +945,7 @@ def main():
         command = [binary(), "--check", str(path)]
         report.check(f"{path.name} is valid", lambda: subprocess.run(command, env=environment).returncode, NOERROR)
     with Lab() as lab:
-        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists):
+        for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists, bd_domains):
             name = example.__name__.replace("_", "-")
             example(lab, lambda what, action, expected: report.check(f"{name}: {what}", action, expected))
         report.finish()

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -24,12 +24,12 @@ const VERSION: u32 = 1;
 /// How soon to try again after a list couldn't be loaded.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often to look for lists that have to be loaded.
-const CHECK: Duration = Duration::from_secs(5);
+pub(crate) const CHECK: Duration = Duration::from_secs(5);
 /// More would be too much for a point in time.
-const MAX_REFRESH: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-const MAX_LISTS: usize = 100;
+pub(crate) const MAX_REFRESH: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub(crate) const MAX_LISTS: usize = 100;
 const MAX_NAME: usize = 100;
-const MAX_OWN_NAMES: usize = 10_000;
+pub(crate) const MAX_OWN_NAMES: usize = 10_000;
 const MAX_NOTE: usize = 200;
 const MAX_URL: usize = 2000;
 
@@ -63,10 +63,7 @@ struct Saved {
 impl Saved {
     /// The same on all servers.
     fn id(&self) -> String {
-        let text = format!("{:?} {}", self.kind, self.source);
-        let hash = digest(&SHA256, text.as_bytes());
-        let bytes = hash.as_ref().iter().take(8);
-        bytes.map(|byte| format!("{byte:02x}")).collect()
+        short_hash(&format!("{:?} {}", self.kind, self.source))
     }
 
     fn format(&self) -> Format {
@@ -161,7 +158,7 @@ pub(crate) struct ShownName {
 }
 
 /// What happens to a name, and why.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct Checked {
     pub name: String,
     pub blocked: bool,
@@ -171,12 +168,27 @@ pub(crate) struct Checked {
     pub rule: Option<String>,
 }
 
+impl Checked {
+    /// For a name on no list.
+    pub(crate) fn nowhere(name: &str) -> Result<Self, ListError> {
+        Ok(Self {
+            name: domain(name)?,
+            blocked: false,
+            by: None,
+            list: None,
+            rule: None,
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ListError {
     #[error("not found")]
     Missing,
     #[error("this list was added already")]
     Exists,
+    #[error("this list is in the configuration, so it can only be disabled")]
+    Configured,
     #[error("{0}")]
     Invalid(String),
     /// The server with the list is the problem.
@@ -421,10 +433,7 @@ impl ManagedLists {
     /// Blocks or allows a name, also if it was the other way around.
     pub(crate) async fn set_name(&self, new: NewName) -> Result<ShownName, ListError> {
         let name = domain(&new.name)?;
-        let note = new.note.trim().to_owned();
-        if note.chars().count() > MAX_NOTE || note.chars().any(char::is_control) {
-            return Err(ListError::Invalid("the note is invalid".into()));
-        }
+        let note = checked_note(&new.note)?;
         let own = OwnName {
             kind: new.kind,
             name,
@@ -612,17 +621,7 @@ impl ManagedLists {
     async fn clean_up(&self) {
         let Ok(saved) = self.saved() else { return };
         let used = saved.iter().filter_map(|saved| self.location(saved).copy());
-        let used: HashSet<_> = used.collect();
-        let Ok(mut files) = tokio::fs::read_dir(&self.copies).await else {
-            return;
-        };
-        while let Ok(Some(file)) = files.next_entry().await {
-            // Others can be copies that are being written.
-            let is_copy = file.file_name().len() == 64;
-            if is_copy && !used.contains(&file.path()) {
-                let _ = tokio::fs::remove_file(file.path()).await;
-            }
-        }
+        remove_unused(&self.copies, used.collect()).await;
     }
 
     async fn read(&self) -> anyhow::Result<(Vec<Entry>, Vec<OwnName>)> {
@@ -738,7 +737,7 @@ fn name(format: Format) -> &'static str {
     }
 }
 
-fn checked_name(name: &str) -> Result<String, ListError> {
+pub(crate) fn checked_name(name: &str) -> Result<String, ListError> {
     let name = name.trim();
     let invalid = |text: &str| Err(ListError::Invalid(text.into()));
     if name.is_empty() || name.chars().any(char::is_control) {
@@ -750,9 +749,37 @@ fn checked_name(name: &str) -> Result<String, ListError> {
     Ok(name.to_owned())
 }
 
+pub(crate) fn checked_note(note: &str) -> Result<String, ListError> {
+    let note = note.trim();
+    if note.chars().count() > MAX_NOTE || note.chars().any(char::is_control) {
+        return Err(ListError::Invalid("the note is invalid".into()));
+    }
+    Ok(note.to_owned())
+}
+
+pub(crate) fn short_hash(text: &str) -> String {
+    let hash = digest(&SHA256, text.as_bytes());
+    let bytes = hash.as_ref().iter().take(8);
+    bytes.map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Removes all copies in this directory besides those.
+pub(crate) async fn remove_unused(copies: &Path, used: HashSet<PathBuf>) {
+    let Ok(mut files) = tokio::fs::read_dir(copies).await else {
+        return;
+    };
+    while let Ok(Some(file)) = files.next_entry().await {
+        // Others can be copies that are being written.
+        let is_copy = file.file_name().len() == 64;
+        if is_copy && !used.contains(&file.path()) {
+            let _ = tokio::fs::remove_file(file.path()).await;
+        }
+    }
+}
+
 /// The name in something like `*.a.example`, `a.example` or
 /// `https://a.example/b`, in the form in which names are stored.
-fn domain(text: &str) -> Result<String, ListError> {
+pub(crate) fn domain(text: &str) -> Result<String, ListError> {
     let invalid = |text: &str| ListError::Invalid(text.into());
     let text = text.trim();
     let text = text.split_once("://").map_or(text, |(_, rest)| rest);
@@ -777,7 +804,7 @@ fn domain(text: &str) -> Result<String, ListError> {
 }
 
 /// Nobody on the way may change a list, unless it is from this machine.
-fn web_address(text: &str) -> Result<String, ListError> {
+pub(crate) fn web_address(text: &str) -> Result<String, ListError> {
     let invalid = |text: &str| ListError::Invalid(text.into());
     let mut url = Url::parse(text.trim()).map_err(|_| invalid("the source isn't a URL"))?;
     let is_local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -793,16 +820,14 @@ fn web_address(text: &str) -> Result<String, ListError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
+pub(crate) mod testing {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
 
     /// Serves what is in `body` now, or an error.
-    async fn web(body: Arc<RwLock<Option<String>>>) -> String {
+    pub(crate) async fn web(body: Arc<RwLock<Option<String>>>) -> String {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", socket.local_addr().unwrap());
         tokio::spawn(async move {
@@ -822,16 +847,42 @@ mod tests {
         url
     }
 
-    struct Directory(PathBuf);
+    pub(crate) struct Directory(pub PathBuf);
 
     impl Directory {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let name = format!("rdns-managed-{name}-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
+    }
 
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Waits for the background task.
+    pub(crate) async fn until(condition: impl Fn() -> bool) {
+        let wait = async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{Directory, until, web};
+    use super::*;
+
+    impl Directory {
         async fn start(&self, refresh: Duration) -> Arc<ManagedLists> {
             let lists = || Arc::new(NameLists::new("b", Vec::new(), None));
             let file = self.0.join("lists.json");
@@ -847,12 +898,6 @@ mod tests {
         }
     }
 
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn new(kind: &str, source: &str) -> NewList {
         let text = format!(r#"{{"kind": "{kind}", "source": "{source}", "format": "domain"}}"#);
         serde_json::from_str(&text).unwrap()
@@ -863,18 +908,6 @@ mod tests {
             name: None,
             enabled: Some(enabled),
         }
-    }
-
-    /// Waits for the background task.
-    async fn until(condition: impl Fn() -> bool) {
-        let wait = async {
-            while !condition() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), wait)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

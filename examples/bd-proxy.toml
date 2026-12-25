@@ -1,0 +1,106 @@
+# For servers that only carry the traffic for Bangladeshi names. Other DNS
+# servers send their queries for these names here, over TCP. The answer is the
+# address of this server, and when clients connect to it, it forwards them
+# through a SOCKS5 proxy, through an HTTP proxy, or to the site itself. Nothing
+# is decrypted, so clients see the certificate of the real site.
+#
+# The names come from the web. Changes there work for DNS and for the traffic,
+# without a restart. With an admin listener, the API can add names and choose
+# how each of them is forwarded, see "Bangladeshi names" in the README.
+#
+# Change: 203.0.113.5 (the DNS server that may ask), 198.51.100.1 (the public
+# address of this server) and the addresses of the proxies. The ports of the
+# second listener have to be reachable.
+
+[connection-limits]
+total = 10000
+address = { open = 100, new = 300, window = 30 }
+
+
+# --- DNS ---
+
+# Everyone who may ask gets these names, also without a subscription. So only
+# let your own DNS servers in, which know the tenants.
+[listeners.dns]
+address = ":53"
+protocol = "tcp"
+resolver = "bd"
+allowed-net = ["127.0.0.0/8", "203.0.113.5"]
+
+[groups.bd]
+type = "bd-domain-list"
+# All other names get their real address.
+resolvers = ["cache"]
+# How names can be forwarded. The first is for all that say nothing else.
+routes = ["through-socks", "through-http", "direct"]
+lists = [
+  { name = "bd-domains", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" },
+]
+list-refresh = 3600
+# Copies of the lists for a restart without the web, and what the API changes.
+# In the image, /data is meant for it.
+lists-file = "/data/bd.json"
+
+# For DNS, all three are the same: the address of this server. There are no IPv6
+# addresses or HTTPS records, or clients would go around it.
+[routers.through-socks]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.through-http]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[routers.direct]
+routes = [{ type = "A", resolver = "this-server" }, { resolver = "no-records" }]
+
+[groups.this-server]
+type = "static-responder"
+answer = ["IN 60 A 198.51.100.1"]
+
+[groups.no-records]
+type = "static-responder"
+rcode = 0
+
+[groups.cache]
+type = "cache"
+resolvers = ["upstream"]
+backend = { type = "memory", size = 100000 }
+
+[groups.upstream]
+type = "fail-back"
+resolvers = ["cloudflare", "google"]
+reset-after = 60
+
+[resolvers.cloudflare]
+address = "1.1.1.1:53"
+protocol = "tcp"
+query-timeout = 3
+
+[resolvers.google]
+address = "8.8.8.8:53"
+protocol = "tcp"
+query-timeout = 3
+
+
+# --- Traffic ---
+
+# Who used which site, one line for each connection, on the standard output
+[proxy-log]
+output-format = "json"
+
+[listeners.https]
+address = ":443"
+# Apps can use other ports as well. The site is asked on the same one.
+additional-ports = [20002]
+protocol = "sni-proxy"
+# Names that aren't on the list are turned away, or anyone could use this server
+# for any site.
+routes = [
+  # Both kinds of proxies get the name, and look it up themselves. With a login,
+  # it is "socks5://user:password@ip:port". "${NAME}" is replaced with that
+  # environment variable, to keep the password out of this file. The second one
+  # is used while the first one fails: servers = ["socks5://…", "socks5://…"]
+  { bd-route = "through-socks", servers = ["socks5://127.0.0.1:1080"] },
+  { bd-route = "through-http", servers = ["http://127.0.0.1:1088"] },
+  # The site itself. "cache" finds its address, not ours.
+  { bd-route = "direct", resolver = "cache" },
+]

@@ -10,12 +10,14 @@ import os
 import resource
 import socket
 import ssl
+import struct
 import subprocess
 import threading
 import time
+import urllib.request
 from base64 import b64encode
 
-from common import ROOT, Lab, Report, tool
+from common import A, ROOT, Lab, Report, make_query, tool
 
 SITE = "8.8.4.4"
 PORTS = (443, 20002)
@@ -64,6 +66,95 @@ def serve(port, context=None):
 
     server = socket.create_server((SITE, port))
     threading.Thread(target=accept, daemon=True).start()
+
+
+def addresses(host, name, kind=A):
+    """The addresses that DNS over TCP gives."""
+    query = make_query(name, kind=kind)
+    with socket.create_connection((host, 53), 5) as stream:
+        stream.sendall(struct.pack("!H", len(query)) + query)
+        file = stream.makefile("rb")
+        response = file.read(struct.unpack("!H", file.read(2))[0])
+    count, position, found = struct.unpack("!H", response[6:8])[0], 12 + len(name) + 2 + 4, []
+    for _ in range(count):
+        # The name is a reference to that of the question.
+        kind, _, _, size = struct.unpack("!2HIH", response[position + 2 : position + 12])
+        position += 12 + size
+        if kind == A:
+            found.append(socket.inet_ntoa(response[position - size : position]))
+    return found
+
+
+def bd_proxy(lab, report, ask):
+    """The example with the names from the web, which DNS and the traffic follow."""
+    here, key = "127.0.0.3", "k" * 32
+    names = lab.path / "names"
+    names.mkdir()
+    (names / "bd.txt").write_text("# comment\n.bank.example\n")
+    lab.start("names", "python3", "-m", "http.server", "8000", "--bind", "127.0.0.1", "--directory", str(names))
+    lab.wait_for(8000)
+    config = (ROOT / "examples/bd-proxy.toml").read_text()
+    start, end = config.index("[groups.cache]"), config.index("# --- Traffic ---")
+    config = config[:start] + f'[groups.cache]\ntype = "static-responder"\nanswer = ["IN A {SITE}"]\n' + config[end:]
+    for old, new in (
+        ("https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", "http://127.0.0.1:8000/bd.txt"),
+        ("/data/", f"{lab.path}/"),
+        ('resolvers = ["cache"]\n# How', 'resolvers = ["lists"]\n# How'),
+        ("198.51.100.1", here),
+        ('":53"', f'"{here}:53"'),
+        ('":443"', f'"{here}:443"'),
+        ("http://127.0.0.1:1088", f"http://{LOGIN}@127.0.0.1:3128"),
+    ):
+        assert old in config, old
+        config = config.replace(old, new)
+    config += f'\n[groups.lists]\ntype = "blocklist-v2"\nresolvers = ["cache"]\nlists-file = "{lab.path}/lists.json"\n'
+    config += f'\n[listeners.admin]\nprotocol = "admin"\naddress = "{here}:8080"\napi = {{ key = "{key}" }}\n'
+    lab.resolver("bd-proxy", config)
+    lab.wait_for(53, 443, 20002, 8080, host=here)
+
+    def call(method, path, **body):
+        data = json.dumps(body).encode() if body else None
+        request = urllib.request.Request(f"http://{here}:8080/api/v1/{path}", data, {"X-API-Key": key}, method=method)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+            return json.load(response)
+
+    def path_of(name, port=443):
+        """The address from DNS, what the site sends, and which server the proxy has used."""
+        address = addresses(here, name)
+        log = lab.path / "bd-proxy.log"
+        before = log.stat().st_size
+        there = address[0] if address else here
+        answer = ask(f"https://{name}:{port}/x", "--connect-to", f"::{there}:")
+        for _ in range(100):
+            lines = [json.loads(line) for line in log.read_text()[before:].splitlines() if line.startswith("{")]
+            if lines:
+                return address, answer, lines[0]["server"] or lines[0]["status"]
+            time.sleep(0.02)
+        return address, answer, None
+
+    def check(what, name, expected, port=443):
+        report.check(f"BD list: {what}", lambda: path_of(name, port), expected)
+
+    def through(server, port=443):
+        return [here], f"{port} /x", server
+
+    # 35 is how curl fails if the connection is closed.
+    away = (35, "000"), "no-route"
+    socks, http = "127.0.0.1:1080", "127.0.0.1:3128"
+    check("a name on it, through SOCKS5", "app.bank.example", through(socks))
+    check("another port", "app.bank.example", through(socks, 20002), 20002)
+    report.check("BD list: others get their real address", lambda: addresses(here, "news.example"), [SITE])
+    report.check("BD list: others aren't forwarded", lambda: ask("https://news.example/x", "--connect-to", f"::{here}:")[0], 35)
+    report.check("BD list: no IPv6 address", lambda: addresses(here, "app.bank.example", 28), [])
+    call("POST", "bd/names", name="*.news.example", route="through-http")
+    check("a new name, through the HTTP proxy", "news.example", through(http))
+    call("POST", "bd/names", name="*.app.bank.example", route="direct")
+    check("one name of a list, directly", "app.bank.example", through(f"{SITE}:443"))
+    check("the rest of it stays", "bank.example", through(socks))
+    call("PATCH", f"bd/lists/{call('GET', 'bd/lists')['lists'][0]['id']}", route="through-http")
+    check("another route for the list", "bank.example", through(http))
+    call("POST", "names", name="news.example", kind="block")
+    check("a name blocked by hand isn't forwarded", "news.example", ([], *away))
 
 
 def tunnels(count):
@@ -164,6 +255,8 @@ routes = [
         ):
             report.check(f"logs {' '.join(map(str, line))}", lambda: line in seen, True)
         report.check("logs the size", lambda: max(line["received"] for line in log) > BIG, True)
+
+        bd_proxy(lab, report, ask)
 
         # This program needs two files for each as well.
         _, most = resource.getrlimit(resource.RLIMIT_NOFILE)

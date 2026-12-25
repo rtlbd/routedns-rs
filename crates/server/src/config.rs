@@ -372,10 +372,14 @@ pub struct SniRoute {
     /// As in lists of domains: `.example.com` is the domain and everything
     /// below it. Without any, the route is for all names.
     pub names: Option<Vec<String>>,
+    /// Instead of names: those that the bd-domain-list sends to this one of its
+    /// routes, whatever is on the list at the moment.
+    pub bd_route: Option<String>,
     /// Connect to the site itself, at the address that this resolver finds.
     pub resolver: Option<String>,
     /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
-    /// or `http://user:password@ip:port` for an HTTP proxy.
+    /// or `http://user:password@ip:port` for an HTTP proxy, and the same with
+    /// `socks5://` for a SOCKS5 proxy.
     pub servers: Option<Vec<String>>,
     pub balance: Option<Balance>,
     /// Tell the servers the address of the client with the PROXY protocol.
@@ -595,6 +599,29 @@ pub enum Group {
         /// Where to keep the lists that the admin API adds to these.
         lists_file: Option<PathBuf>,
         edns0_ede: Option<ExtendedError>,
+    },
+    /// The names that only tenants with a subscription get.
+    BdDomainList {
+        /// Where all other names go.
+        resolvers: Next,
+        /// Which resolvers these names can go to. The first is the default.
+        #[serde(default)]
+        routes: Vec<String>,
+        #[serde(default)]
+        lists: Vec<BdList>,
+        #[serde(default = "default_bd_refresh")]
+        list_refresh: u64,
+        /// These are always on the list.
+        #[serde(default)]
+        names: Vec<String>,
+        /// These are, as long as one of the lists couldn't be loaded.
+        #[serde(default)]
+        fallback_names: Vec<String>,
+        /// Where to keep what the admin API changes, and copies of the lists.
+        lists_file: Option<PathBuf>,
+        /// Another group with the list, instead of all the above besides
+        /// `resolvers`. Clients of this one don't get the names.
+        same_list_as: Option<String>,
     },
     /// An older form of it, with a single list.
     #[serde(rename = "blocklist")]
@@ -868,6 +895,10 @@ fn default_lua_concurrency() -> usize {
 fn default_tag() -> String {
     "routedns-rs".into()
 }
+fn default_bd_refresh() -> u64 {
+    3600
+}
+
 fn default_ip_window() -> u64 {
     60
 }
@@ -946,6 +977,15 @@ pub struct List {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_failure: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BdList {
+    pub source: String,
+    /// Without it, the source is the name.
+    pub name: Option<String>,
+    pub route: Option<String>,
 }
 
 /// Which formats a list of names can have.

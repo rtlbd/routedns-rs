@@ -1,6 +1,7 @@
 pub mod admin;
 mod api;
 pub mod bans;
+pub mod bd_lists;
 pub mod certificate;
 pub mod config;
 pub mod connections;
@@ -19,6 +20,7 @@ mod quic;
 mod reload;
 pub mod sessions;
 pub mod sni_proxy;
+mod socks;
 pub mod tcp;
 pub mod tenant_source;
 pub mod tenants;

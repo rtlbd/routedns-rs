@@ -14,17 +14,14 @@ protocol = "tcp"
 resolver = "split"
 allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
-# Here, the "blocklist" is a list of names that go to another resolver.
+# All names with .bd, and those on the list, go to the first of the routes.
 [groups.split]
-type = "blocklist-v2"
+type = "bd-domain-list"
 resolvers = ["global-cache"]
-blocklist-resolver = "bd-cache"
-blocklist-format = "domain"
-blocklist = [".bd"]
-blocklist-refresh = 3600
-blocklist-source = [
-  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
-]
+routes = ["bd-cache"]
+names = [".bd"]
+lists = [{ source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" }]
+list-refresh = 3600
 
 [groups.bd-cache]
 type = "cache"

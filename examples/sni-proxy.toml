@@ -35,7 +35,8 @@ routes = [
   { names = [".shop.example"], servers = ["192.0.2.10", "192.0.2.11:443"] },
   # An HTTP proxy, which is asked with CONNECT. With a login, it is
   # "http://user:password@192.0.2.20:3128". "${NAME}" is replaced with that
-  # environment variable, to keep the password out of this file.
+  # environment variable, to keep the password out of this file. For a SOCKS5
+  # proxy, it is "socks5://192.0.2.20:1080".
   { names = [".news.example"], servers = ["http://192.0.2.20:3128", "http://192.0.2.21:3128"] },
   # All others get DNS over HTTPS from the listener below.
   { servers = ["127.0.0.1:8443"], proxy-protocol = true, log = false },

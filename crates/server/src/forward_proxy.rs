@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::proxy::{Activity, Bound, Closed, NamePattern, Protocol, ProxyListener, Visit, relay};
+use crate::socks;
 
 /// The one for sending mail, which spammers would use.
 const SMTP: u16 = 25;
@@ -225,30 +226,6 @@ impl Socks5 {
         client.write_all(&socks::reply(socks::SUCCEEDED)).await?;
         relay(client, server, timeouts.idle, visit).await?;
         Ok(())
-    }
-}
-
-/// The numbers of RFC 1928 and RFC 1929.
-mod socks {
-    pub const VERSION: u8 = 5;
-    pub const NO_LOGIN: u8 = 0;
-    pub const PASSWORD: u8 = 2;
-    pub const NO_METHOD: u8 = 0xff;
-    pub const PASSWORD_VERSION: u8 = 1;
-    pub const CONNECT: u8 = 1;
-    pub const IPV4: u8 = 1;
-    pub const NAME: u8 = 3;
-    pub const IPV6: u8 = 4;
-
-    pub const SUCCEEDED: u8 = 0;
-    pub const NOT_ALLOWED: u8 = 2;
-    pub const UNREACHABLE: u8 = 4;
-    pub const UNKNOWN_COMMAND: u8 = 7;
-    pub const UNKNOWN_ADDRESS: u8 = 8;
-
-    /// Clients don't need the address that it ends with.
-    pub fn reply(code: u8) -> [u8; 10] {
-        [VERSION, code, 0, IPV4, 0, 0, 0, 0, 0, 0]
     }
 }
 
