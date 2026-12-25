@@ -1,13 +1,14 @@
-//! Serves the metrics, where RouteDNS has them: `/routedns/vars`, and the API.
-//! It can also reset the device lock, like the control port of HAProxy.
+//! Serves the metrics, where RouteDNS has them: `/routedns/vars`. It can also
+//! reset the device lock, like the control port of HAProxy, and serve the API
+//! of the admin panel.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::Incoming;
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -22,9 +23,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::api::{self, Api, Body};
+use crate::control::{Control, PREFIX};
 use crate::device_lock::DeviceLock;
 use crate::listener::accept_stream;
+use crate::panel::{self, Body, Panel};
 use crate::tls::TlsFiles;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,7 +40,8 @@ pub struct AdminListener {
     pub tls: Option<TlsFiles>,
     pub metrics: Arc<Metrics>,
     pub reset: Option<DeviceReset>,
-    pub api: Option<Arc<Api>>,
+    pub control: Option<Control>,
+    pub panel: Option<Arc<Panel>>,
 }
 
 /// Lets those who know the token free the devices of a tenant.
@@ -80,13 +83,15 @@ impl Bound {
             allowed_net,
             metrics,
             reset,
-            api,
+            control,
+            panel,
             ..
         } = self.listener;
         let state = Arc::new(State {
             metrics,
             reset,
-            api,
+            control,
+            panel,
         });
         info!(listener = %id, %address, tls = self.tls.is_some(), "serving metrics");
         while let Some((stream, peer)) = accept_stream(&id, &self.socket, &shutdown).await {
@@ -97,7 +102,7 @@ impl Bound {
             }
             let (tls, state) = (self.tls.clone(), state.clone());
             tokio::spawn(async move {
-                if let Err(error) = connection(stream, tls, state).await {
+                if let Err(error) = connection(stream, tls, ip, state).await {
                     debug!(%peer, "admin connection failed: {error:#}");
                 }
             });
@@ -108,30 +113,33 @@ impl Bound {
 struct State {
     metrics: Arc<Metrics>,
     reset: Option<DeviceReset>,
-    api: Option<Arc<Api>>,
+    control: Option<Control>,
+    panel: Option<Arc<Panel>>,
 }
 
 async fn connection(
     stream: TcpStream,
     tls: Option<TlsAcceptor>,
+    peer: IpAddr,
     state: Arc<State>,
 ) -> anyhow::Result<()> {
     match tls {
-        None => http(stream, state).await,
+        None => http(stream, peer, state).await,
         Some(tls) => {
             let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await??;
-            http(stream, state).await
+            http(stream, peer, state).await
         }
     }
 }
 
 async fn http(
     stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
+    peer: IpAddr,
     state: Arc<State>,
 ) -> anyhow::Result<()> {
     let service = service_fn(|request| {
         let state = state.clone();
-        async move { Ok::<_, Infallible>(respond(&request, &state).await) }
+        async move { Ok::<_, Infallible>(respond(request, peer, &state).await) }
     });
     hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -141,20 +149,32 @@ async fn http(
     Ok(())
 }
 
-async fn respond(request: &Request<Incoming>, state: &State) -> Response<Body> {
-    if let Some(api) = &state.api {
+async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Response<Body> {
+    let has_key = request.headers().contains_key("x-api-key");
+    if let Some(panel) = &state.panel
+        && (state.control.is_none() || !has_key)
+    {
         let (method, uri) = (request.method(), request.uri());
-        if let Some(response) = api.respond(method, uri, request.headers()).await {
+        if let Some(response) = panel.respond(method, uri, request.headers()).await {
             return response;
         }
+    }
+    if let Some(control) = &state.control
+        && request.uri().path().starts_with(PREFIX)
+    {
+        let (status, body) = control.respond(request, peer).await;
+        let mut response = json(status, &body);
+        let no_store = hyper::header::HeaderValue::from_static("no-store");
+        response.headers_mut().insert(CACHE_CONTROL, no_store);
+        return response;
     }
     if let Some(reset) = &state.reset
         && let Some(tenant) = reset_path(request.uri().path())
     {
-        return reset.respond(request, tenant);
+        return reset.respond(&request, tenant);
     }
     let error = |status| {
-        let mut response = Response::new(api::full(String::new()));
+        let mut response = Response::new(panel::full(String::new()));
         *response.status_mut() = status;
         response
     };
@@ -168,7 +188,7 @@ async fn respond(request: &Request<Incoming>, state: &State) -> Response<Body> {
 }
 
 pub(crate) fn json(status: StatusCode, body: &Value) -> Response<Body> {
-    let mut response = Response::new(api::full(body.to_string()));
+    let mut response = Response::new(panel::full(body.to_string()));
     let json = hyper::header::HeaderValue::from_static("application/json; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, json);
     *response.status_mut() = status;

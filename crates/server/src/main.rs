@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use routedns_rs::VERSION;
 use routedns_rs::config::Config;
-use routedns_rs::{VERSION, pipeline};
+use routedns_rs::pipeline;
+use routedns_rs::proxy::ProxyListener;
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -72,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!(version = VERSION, "starting");
+    allow_many_files(pipeline.max_files);
     let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = CancellationToken::new();
     // Bind everything first: starting with only some listeners is worse than
@@ -99,12 +103,37 @@ async fn main() -> anyhow::Result<()> {
         let context = format!("listener {:?} on {}", listener.id, listener.address);
         listeners.push(listener.bind().await.context(context)?);
     }
+    let place = |proxy: &ProxyListener| format!("listener {:?} on {}", proxy.id, proxy.address);
+    let mut sni_proxies = Vec::new();
+    for proxy in pipeline.sni_proxies {
+        let context = place(&proxy.listener);
+        sni_proxies.push(proxy.bind().await.context(context)?);
+    }
+    let mut http_proxies = Vec::new();
+    for proxy in pipeline.http_proxies {
+        let context = place(&proxy.0.listener);
+        http_proxies.push(proxy.bind().await.context(context)?);
+    }
+    let mut socks_proxies = Vec::new();
+    for proxy in pipeline.socks_proxies {
+        let context = place(&proxy.0.listener);
+        socks_proxies.push(proxy.bind().await.context(context)?);
+    }
     let mut running = JoinSet::new();
     for listener in admin {
         running.spawn(listener.serve(shutdown.clone()));
     }
     for listener in listeners {
         running.spawn(listener.serve(shutdown.clone()));
+    }
+    for proxy in sni_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
+    }
+    for proxy in http_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
+    }
+    for proxy in socks_proxies {
+        running.spawn(proxy.serve(shutdown.clone()));
     }
 
     tokio::select! {
@@ -120,4 +149,21 @@ async fn main() -> anyhow::Result<()> {
         service.stop().await;
     }
     Ok(())
+}
+
+/// Every connection is a file. Programs often start with a limit of 1024, for
+/// the sake of old ones, but may raise it themselves.
+fn allow_many_files(needed: Option<u64>) {
+    let raised = getrlimit(Resource::RLIMIT_NOFILE).and_then(|(_, most)| {
+        setrlimit(Resource::RLIMIT_NOFILE, most, most)?;
+        Ok(most)
+    });
+    match (raised, needed) {
+        (Err(error), _) => warn!(%error, "can't raise the limit of open files"),
+        (Ok(limit), Some(needed)) if limit < needed => warn!(
+            limit,
+            needed, "the limit of open files is too low for [connection-limits]"
+        ),
+        _ => {}
+    }
 }

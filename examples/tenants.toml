@@ -47,7 +47,7 @@ prefix6 = 128
 
 [groups.tenant-rate-limit]
 type = "tenant-rate-limiter"
-resolvers = ["adblock"]
+resolvers = ["bd"]
 limit-resolver = "refused"
 requests = 400
 window = 60
@@ -55,6 +55,24 @@ window = 60
 [groups.refused]
 type = "static-responder"
 rcode = 5
+
+# The names that only active tenants get. This comes before the blocklist, so
+# that a mistake there can't block a bank. The list is only here: expired tenants
+# use the same one below.
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["adblock"]
+routes = ["bd-router"]
+lists = [{ source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt" }]
+list-refresh = 3600
+# Used until the list was loaded for the first time.
+fallback-names = [".bd"]
+
+[routers.bd-router]
+routes = [
+  { types = ["MX", "TXT"], resolver = "google-dot" },
+  { resolver = "bd-cache" },
+]
 
 [groups.adblock]
 type = "blocklist-v2"
@@ -68,16 +86,7 @@ blocklist-source = [
 routes = [
   { type = "MX", resolver = "google-dot" },
   { type = "TXT", resolver = "google-dot" },
-  { resolver = "bd-split" },
-]
-
-[groups.bd-split]
-type = "blocklist-v2"
-resolvers = ["nextdns-race"]
-blocklist-resolver = "bd-cache"
-blocklist-refresh = 3600
-blocklist-source = [
-  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
+  { resolver = "nextdns-race" },
 ]
 
 
@@ -99,29 +108,22 @@ prefix6 = 128
 
 [groups.tenant-rate-limit-inactive]
 type = "tenant-rate-limiter"
-resolvers = ["main-router-inactive"]
+resolvers = ["bd-inactive"]
 limit-resolver = "refused"
 requests = 400
 window = 60
 
+# Without routes, names on the list don't exist.
+[groups.bd-inactive]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["main-router-inactive"]
+
 [routers.main-router-inactive]
 routes = [
   { types = ["MX", "TXT"], resolver = "google-dot" },
-  { resolver = "bd-split-inactive" },
+  { resolver = "nextdns-race" },
 ]
-
-[groups.bd-split-inactive]
-type = "blocklist-v2"
-resolvers = ["nextdns-race"]
-blocklist-resolver = "nxdomain"
-blocklist-refresh = 3600
-blocklist-source = [
-  { format = "domain", source = "https://raw.githubusercontent.com/routedns/bd-domains/main/domains.txt", allow-failure = true },
-]
-
-[groups.nxdomain]
-type = "static-responder"
-rcode = 3
 
 
 # --- Global names: NextDNS, or Google while NextDNS fails ---

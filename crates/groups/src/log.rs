@@ -63,7 +63,8 @@ impl LogWriter {
         })
     }
 
-    pub(crate) fn write(&self, line: String) {
+    /// `line` has no line break. It is lost if too many are waiting.
+    pub fn write(&self, line: String) {
         if let Some(queue) = &self.queue
             && queue.try_send(line).is_err()
         {

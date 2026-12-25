@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+use crate::passes::Mode;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +22,10 @@ pub struct Config {
     pub bans: Option<Bans>,
     #[serde(rename = "connection-limits")]
     pub connection_limits: Option<ConnectionLimits>,
+    #[serde(rename = "proxy-log")]
+    pub proxy_log: Option<ProxyLog>,
+    /// For SNI proxies with `subscribers`.
+    pub passes: Option<Passes>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
     pub api: Option<Api>,
@@ -30,6 +37,40 @@ pub struct Config {
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub routers: BTreeMap<String, Router>,
+}
+
+/// A line for each connection through a proxy.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyLog {
+    #[serde(default)]
+    pub output_format: LogFormat,
+    /// Or else the standard output.
+    pub output_file: Option<PathBuf>,
+}
+
+/// Which addresses have used DNS with a subscription.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Passes {
+    /// How long after the last connection for DNS, in seconds.
+    #[serde(default = "default_pass_ttl")]
+    pub ttl: u32,
+    /// Where to keep them for a restart, and what the admin API changes.
+    pub file: Option<PathBuf>,
+}
+
+impl Default for Passes {
+    fn default() -> Self {
+        Self {
+            ttl: default_pass_ttl(),
+            file: None,
+        }
+    }
+}
+
+fn default_pass_ttl() -> u32 {
+    3600
 }
 
 /// Where to find out about tenants that clients name in TLS.
@@ -44,6 +85,38 @@ pub struct Tenants {
     /// How often to read them, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+    /// Writes `map` with the tenants from there.
+    pub source: Option<TenantSource>,
+}
+
+/// The API of the customer database, which the tenant-updater asks as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TenantSource {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How often to ask it, in seconds.
+    #[serde(default = "default_source_interval")]
+    pub interval: u64,
+    /// The new list is refused if more tenants are missing, in percent.
+    #[serde(default = "default_max_shrink")]
+    pub max_shrink: u8,
+    /// Of expiry times that don't name one.
+    #[serde(default = "default_time_zone")]
+    pub time_zone: String,
+}
+
+fn default_source_interval() -> u64 {
+    60
+}
+
+fn default_max_shrink() -> u8 {
+    50
+}
+
+fn default_time_zone() -> String {
+    "Asia/Dhaka".into()
 }
 
 /// Addresses that don't get answers from any listener.
@@ -55,6 +128,10 @@ pub struct Bans {
     /// How often to read it, in seconds.
     #[serde(default = "default_file_refresh")]
     pub refresh: u64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_file_refresh() -> u64 {
@@ -102,6 +179,25 @@ pub struct DeviceLock {
     pub ttl: u32,
     /// With this token, the API can free the places through an admin listener.
     pub reset_token: Option<String>,
+    /// Lists the devices in the API.
+    pub report: Option<DeviceReport>,
+}
+
+/// The API of the customer database, which the device-binder uses as well.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DeviceReport {
+    /// This and `key` can be `${NAME}`, for a variable in the environment.
+    pub url: String,
+    pub key: String,
+    /// How soon to report a device again, in seconds. The API forgets those
+    /// that it doesn't hear of.
+    #[serde(default = "default_report_interval")]
+    pub interval: u64,
+}
+
+fn default_report_interval() -> u64 {
+    240
 }
 
 impl Default for DeviceLock {
@@ -110,6 +206,7 @@ impl Default for DeviceLock {
             devices: 3,
             ttl: 600,
             reset_token: None,
+            report: None,
         }
     }
 }
@@ -153,14 +250,14 @@ pub enum Listener {
     Udp {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
     },
     Tcp {
         address: ListenAddress,
         resolver: String,
         /// Clients that may send queries. Empty means everyone.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         /// Require a PROXY protocol header on every connection.
         #[serde(default)]
@@ -169,7 +266,7 @@ pub enum Listener {
     Dot {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         #[serde(default)]
         proxy_protocol: bool,
@@ -188,7 +285,7 @@ pub enum Listener {
     Doh {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         #[serde(default)]
         proxy_protocol: bool,
@@ -214,7 +311,7 @@ pub enum Listener {
     Dtls {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -225,7 +322,7 @@ pub enum Listener {
     Doq {
         address: ListenAddress,
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -243,7 +340,7 @@ pub enum Listener {
         address: ListenAddress,
         /// Answers the queries for the target.
         resolver: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: PathBuf,
         server_key: PathBuf,
@@ -261,14 +358,93 @@ pub enum Listener {
         /// The only targets that the proxy forwards to.
         odoh_targets: Option<Vec<String>>,
     },
+    /// Forwards TLS connections by server name, without decrypting them.
+    SniProxy {
+        address: ListenAddress,
+        /// More ports that are served in the same way.
+        #[serde(default)]
+        additional_ports: Vec<u16>,
+        /// Clients that may connect. Empty means everyone.
+        #[serde(default, deserialize_with = "networks")]
+        allowed_net: Vec<IpNet>,
+        /// The first one that matches is used.
+        routes: Vec<SniRoute>,
+        /// Whether clients need a subscription for the routes with names.
+        subscribers: Option<Mode>,
+    },
+    /// For clients that are set to use an HTTP proxy.
+    HttpProxy(ForwardProxy),
+    /// For clients that are set to use a SOCKS5 proxy.
+    Socks5(ForwardProxy),
     /// Metrics over HTTP, or HTTPS if there is a certificate.
     Admin {
         address: ListenAddress,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "networks")]
         allowed_net: Vec<IpNet>,
         server_crt: Option<PathBuf>,
         server_key: Option<PathBuf>,
+        /// Lets the admin panel see and change things.
+        api: Option<AdminApi>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AdminApi {
+    /// Clients send it as `X-API-Key`. It can be `${NAME}`, for a variable in
+    /// the environment.
+    pub key: String,
+    /// Another key, with which nothing can be changed.
+    pub read_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ForwardProxy {
+    pub address: ListenAddress,
+    /// Finds the addresses of the sites.
+    pub resolver: String,
+    /// Clients that may connect. Without it, there have to be `users`.
+    #[serde(default, deserialize_with = "some_networks")]
+    pub allowed_net: Option<Vec<IpNet>>,
+    /// `name:password` of those who may log in.
+    pub users: Option<Vec<String>>,
+    /// The only sites that clients may use, as in the routes of `sni-proxy`.
+    pub names: Option<Vec<String>>,
+    /// The only ports that clients may use.
+    pub ports: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SniRoute {
+    /// As in lists of domains: `.example.com` is the domain and everything
+    /// below it. Without any, the route is for all names.
+    pub names: Option<Vec<String>>,
+    /// Instead of names: those that the bd-domain-list sends to this one of its
+    /// routes, whatever is on the list at the moment.
+    pub bd_route: Option<String>,
+    /// Connect to the site itself, at the address that this resolver finds.
+    pub resolver: Option<String>,
+    /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
+    /// or `http://user:password@ip:port` for an HTTP proxy, and the same with
+    /// `socks5://` for a SOCKS5 proxy.
+    pub servers: Option<Vec<String>>,
+    pub balance: Option<Balance>,
+    /// Tell the servers the address of the client with the PROXY protocol.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// Whether its connections are in the log of the proxies.
+    #[serde(default = "yes")]
+    pub log: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Balance {
+    /// The first server that works. This is the default.
+    FailBack,
+    RoundRobin,
 }
 
 /// Such as `192.0.2.1:53`, `[2001:db8::1]:53`, or `:53` for every address of
@@ -483,7 +659,32 @@ pub enum Group {
         #[serde(default)]
         allowlist: Vec<String>,
         allowlist_format: Option<ListFormat>,
+        /// Where to keep the lists that the admin API adds to these.
+        lists_file: Option<PathBuf>,
         edns0_ede: Option<ExtendedError>,
+    },
+    /// The names that only tenants with a subscription get.
+    BdDomainList {
+        /// Where all other names go.
+        resolvers: Next,
+        /// Which resolvers these names can go to. The first is the default.
+        #[serde(default)]
+        routes: Vec<String>,
+        #[serde(default)]
+        lists: Vec<BdList>,
+        #[serde(default = "default_bd_refresh")]
+        list_refresh: u64,
+        /// These are always on the list.
+        #[serde(default)]
+        names: Vec<String>,
+        /// These are, as long as one of the lists couldn't be loaded.
+        #[serde(default)]
+        fallback_names: Vec<String>,
+        /// Where to keep what the admin API changes, and copies of the lists.
+        lists_file: Option<PathBuf>,
+        /// Another group with the list, instead of all the above besides
+        /// `resolvers`. Clients of this one don't get the names.
+        same_list_as: Option<String>,
     },
     /// An older form of it, with a single list.
     #[serde(rename = "blocklist")]
@@ -757,9 +958,56 @@ fn default_lua_concurrency() -> usize {
 fn default_tag() -> String {
     "routedns-rs".into()
 }
+fn default_bd_refresh() -> u64 {
+    3600
+}
+
 fn default_ip_window() -> u64 {
     60
 }
+/// Networks or addresses. An entry can be `${NAME}`, for a list with commas in
+/// the environment.
+fn networks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
+    let entries = Vec::<String>::deserialize(deserializer)?;
+    parse_networks(entries, |name| std::env::var(name).ok())
+        .map_err(|error| D::Error::custom(format!("{error:#}")))
+}
+
+fn some_networks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<IpNet>>, D::Error> {
+    networks(deserializer).map(Some)
+}
+
+/// An empty variable is an error, since without networks everyone is allowed.
+fn parse_networks(
+    entries: Vec<String>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<IpNet>> {
+    let mut networks = Vec::new();
+    for entry in entries {
+        for text in from_environment(entry, &variable)?.split(',') {
+            let text = text.trim();
+            let network = text.parse().or_else(|_| text.parse().map(IpAddr::into));
+            networks.push(network.with_context(|| format!("invalid network {text:?}"))?);
+        }
+    }
+    Ok(networks)
+}
+
+/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
+/// secrets don't have to be in the configuration.
+pub(crate) fn from_environment(
+    text: String,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    let Some(name) = name else { return Ok(text) };
+    variable(name)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("environment variable {name} is not set"))
+}
+
 fn default_ip_prefix4() -> u8 {
     24
 }
@@ -792,6 +1040,15 @@ pub struct List {
     pub cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub allow_failure: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BdList {
+    pub source: String,
+    /// Without it, the source is the name.
+    pub name: Option<String>,
+    pub route: Option<String>,
 }
 
 /// Which formats a list of names can have.
@@ -989,6 +1246,45 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn networks_from_the_environment() {
+        let parse = |entries: &[&str], value: &str| {
+            let entries = entries.iter().map(|&entry| entry.into()).collect();
+            let networks = parse_networks(entries, |name| {
+                assert_eq!(name, "NETS");
+                Some(value.into())
+            });
+            let networks = networks.map_err(|error| format!("{error:#}"))?;
+            Ok::<_, String>(networks.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(
+                &["127.0.0.0/8", "${NETS}"],
+                "192.0.2.1, 198.51.100.0/24,2001:db8::1"
+            ),
+            Ok(vec![
+                "127.0.0.0/8".into(),
+                "192.0.2.1/32".into(),
+                "198.51.100.0/24".into(),
+                "2001:db8::1/128".into(),
+            ])
+        );
+        // Without networks, everyone would be allowed.
+        for value in ["", " ", "192.0.2.1,", "192.0.2.1/33", "all"] {
+            let error = parse(&["${NETS}"], value).unwrap_err();
+            let expected = if value.is_empty() {
+                "is not set"
+            } else {
+                "invalid network"
+            };
+            assert!(error.contains(expected), "{value:?}: {error}");
+        }
+        let config =
+            "[listeners.a]\nprotocol = 'udp'\naddress = ':53'\nresolver = 'a'\nallowed-net = ['x']";
+        let error = format!("{:#}", Config::parse(config).unwrap_err());
+        assert!(error.contains("invalid network \"x\""), "{error}");
+    }
 
     #[test]
     fn rejects_unknown_keys_everywhere() {

@@ -1,21 +1,19 @@
 //! TLS for listeners.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 use rdns_dtls::Settings;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
 
+use crate::certificate::{Certificate, Loaded, certificates};
+
 #[derive(Debug, Clone)]
 pub struct TlsFiles {
-    pub certificate: PathBuf,
-    pub key: PathBuf,
+    pub certificate: Arc<Certificate>,
     /// Clients need a certificate signed by one of these.
     pub client_ca: Option<PathBuf>,
 }
@@ -24,9 +22,8 @@ impl TlsFiles {
     /// Reads the files. `protocols` are those that can run over the
     /// connection, or empty if clients needn't name one.
     pub fn load(&self, protocols: &[&[u8]]) -> anyhow::Result<ServerConfig> {
-        let certificates = certificates(&self.certificate)?;
-        let key = PrivateKeyDer::from_pem_file(&self.key)
-            .with_context(|| format!("reading {}", self.key.display()))?;
+        // Mistakes should stop the start, not the first client.
+        self.certificate.get()?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?;
@@ -34,7 +31,7 @@ impl TlsFiles {
             None => config.with_no_client_auth(),
             Some(path) => {
                 let mut roots = RootCertStore::empty();
-                for certificate in self::certificates(path)? {
+                for certificate in certificates(path)? {
                     roots.add(certificate)?;
                 }
                 let verifier =
@@ -44,17 +41,15 @@ impl TlsFiles {
                 config.with_client_cert_verifier(verifier)
             }
         };
-        let mut config = config.with_single_cert(certificates, key)?;
+        let mut config = config.with_cert_resolver(self.certificate.clone());
         config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
         Ok(config)
     }
 }
 
 impl TlsFiles {
-    pub(crate) fn load_dtls(&self) -> anyhow::Result<Settings> {
-        // Finds a key that doesn't belong to the certificate.
-        self.load(&[])?;
-        let key = PrivateKeyDer::from_pem_file(&self.key)?;
+    /// DTLS has another library, so this has to be done for each certificate.
+    pub(crate) fn load_dtls(&self, certificate: &Loaded) -> anyhow::Result<Settings> {
         let roots = self.client_ca.as_ref().map(|path| {
             let mut roots = RootCertStore::empty();
             for certificate in certificates(path)? {
@@ -62,13 +57,22 @@ impl TlsFiles {
             }
             anyhow::Ok(roots)
         });
-        Settings::server(certificates(&self.certificate)?, &key, roots.transpose()?)
+        Settings::server(
+            certificate.chain.clone(),
+            &certificate.key,
+            roots.transpose()?,
+        )
     }
 }
 
+/// How many cipher suites and groups count. Real clients have fewer.
+const MAX_VALUES: usize = 64;
+
 /// Tells TLS implementations apart, and so kinds of devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Fingerprint(pub(crate) u64);
+/// This is `<version>,<cipher suites>,<extensions>,<groups>,<formats>` as in JA3,
+/// with a `-` for what isn't used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Fingerprint(pub(crate) Arc<str>);
 
 impl Fingerprint {
     /// Only takes what a device always sends. Browsers change the order of
@@ -90,9 +94,16 @@ impl Fingerprint {
         if suites.iter().any(is_tls13) {
             suites.retain(is_tls13);
         }
-        let mut hasher = DefaultHasher::new();
-        (suites, groups).hash(&mut hasher);
-        Self(hasher.finish())
+        // Clients could send thousands.
+        let list = |values: Vec<u16>| {
+            let values = values.iter().take(MAX_VALUES);
+            values.map(u16::to_string).collect::<Vec<_>>().join("-")
+        };
+        Self(format!("-,{},-,{},-", list(suites), list(groups)).into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -102,7 +113,7 @@ pub(crate) struct Seen(Arc<OnceLock<Fingerprint>>);
 
 impl Seen {
     pub(crate) fn get(&self) -> Option<Fingerprint> {
-        self.0.get().copied()
+        self.0.get().cloned()
     }
 }
 
@@ -129,12 +140,6 @@ impl ResolvesServerCert for Observer {
         self.seen.0.get_or_init(|| Fingerprint::new(&hello));
         self.certificates.resolve(hello)
     }
-}
-
-fn certificates(path: &PathBuf) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .with_context(|| format!("reading {}", path.display()))
 }
 
 #[cfg(test)]

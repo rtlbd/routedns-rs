@@ -1,0 +1,46 @@
+# HTTP and SOCKS5 proxies, for browsers and apps that are set to use them. Sites
+# see the address of this server. Names are looked up here, so what is blocked
+# for DNS is also blocked for them.
+#
+# The login is in the environment, as PROXY_LOGIN=name:password. It isn't
+# encrypted on the way here, as with all such proxies, so don't use a password
+# that is also for something else. What is sent to https:// sites is encrypted.
+
+[connection-limits]
+total = 20000
+address = { open = 500, new = 1000, window = 30 }
+
+# Who used which site, one line for each connection, on the standard output. To
+# find out whom a complaint is about, keep it for as long as the law says, and
+# tell your users. Remove this if you don't need it.
+[proxy-log]
+output-format = "json"
+
+# In browsers and systems, this is often called "web proxy" or "secure web proxy".
+[listeners.http]
+address = ":3128"
+protocol = "http-proxy"
+resolver = "cache"
+# Add as many as you like, such as: "karim:another-password"
+users = ["${PROXY_LOGIN}"]
+
+# Without a login for those with a known address
+[listeners.socks]
+address = ":1080"
+protocol = "socks5"
+resolver = "cache"
+allowed-net = ["127.0.0.0/8", "10.0.0.0/8", "192.168.0.0/16"]
+# Only these sites and ports. Without them: all sites, and all ports but 25,
+# which spammers would use.
+names = [".bank.example", ".shop.example"]
+ports = [443, 20002]
+
+[groups.cache]
+type = "cache"
+resolvers = ["cloudflare"]
+backend = { type = "memory", size = 100000 }
+
+[resolvers.cloudflare]
+address = "one.one.one.one:853"
+protocol = "dot"
+bootstrap-address = "1.1.1.1"

@@ -96,11 +96,11 @@ jobs:
         run: |
           docker build \
             --build-arg VERSION="$VERSION" \
-            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
-            --label org.opencontainers.image.version="$VERSION" \
             --tag "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" .
           test "$(docker run --rm "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" --version)" = "routedns-rs $VERSION"
+      - name: Test without a configuration
+        run: deploy/test/default.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - name: Test behind HAProxy
         run: deploy/test/run.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

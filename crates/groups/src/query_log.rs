@@ -20,6 +20,16 @@ pub enum LogFormat {
     Json,
 }
 
+impl LogFormat {
+    /// A line for the log, without the line break.
+    pub fn line(self, event: Vec<(&'static str, Value)>) -> String {
+        match self {
+            Self::Json => Value::from_iter(event).to_string(),
+            Self::Text => text(event),
+        }
+    }
+}
+
 /// Logs every query with its answer as a line. The fields are those that the
 /// log pipeline and the API already read.
 pub struct QueryLog {
@@ -57,10 +67,7 @@ impl Resolver for QueryLog {
         let result = self.next.resolve(query, client).await;
         let elapsed = started.elapsed().as_micros() as f64 / 1000.0;
         let event = event(query, client, &result, time, elapsed);
-        self.writer.write(match self.format {
-            LogFormat::Json => Value::from_iter(event).to_string(),
-            LogFormat::Text => text(event),
-        });
+        self.writer.write(self.format.line(event));
         result
     }
 }

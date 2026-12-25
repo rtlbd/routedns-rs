@@ -11,8 +11,10 @@ use rdns_core::metrics::{Counter, Metrics};
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, policy_reply};
 use tracing::debug;
 
+use crate::bd_domains::BdDomains;
 use crate::lists::{Found, NameLists, NetworkLists};
 use crate::modify::client_subnet;
+use crate::own_names::{Action, OwnNames};
 use crate::rules::Match;
 use crate::static_answer::{ExtendedError, blocked};
 
@@ -37,6 +39,10 @@ pub struct BlocklistOptions {
     /// Where queries for those go, if not to the same as all others.
     pub on_allowed: Option<Arc<dyn Resolver>>,
     pub error: Option<ExtendedError>,
+    /// Names that count more than all lists.
+    pub names: Option<Arc<OwnNames>>,
+    /// Names that no list may block, only those above.
+    pub exempt: Option<Arc<BdDomains>>,
 }
 
 impl Blocklist {
@@ -69,19 +75,32 @@ impl Resolver for Blocklist {
         let Some(question) = query.queries.first() else {
             return self.next.resolve(query, client).await;
         };
-        if let Some(allowlist) = &self.options.allowlist
-            && allowlist.find_query(query).is_some()
+        let own = self.options.names.as_ref();
+        let own = own.and_then(|names| names.find(&question.name().to_ascii()));
+        if own.is_none()
+            && let Some(exempt) = &self.options.exempt
+            && exempt.find(&question.name().to_ascii()).is_some()
         {
+            self.allowed.inc();
+            return self.next.resolve(query, client).await;
+        }
+        let allowlist = self.options.allowlist.as_ref();
+        let is_allowed = match own {
+            Some((_, action)) => action == Action::Allow,
+            None => allowlist.is_some_and(|list| list.find_query(query).is_some()),
+        };
+        if is_allowed {
             self.allowed.inc();
             let resolver = self.options.on_allowed.as_ref().unwrap_or(&self.next);
             return resolver.resolve(query, client).await;
         }
-        let Some((list, (found, rule))) = self.blocklist.find_query(query) else {
+        let own = own.map(|(name, _)| ("own names".to_owned(), (Match::Blocked, name)));
+        let Some((list, (found, rule))) = own.or_else(|| self.blocklist.find_query(query)) else {
             self.allowed.inc();
             return self.next.resolve(query, client).await;
         };
         self.denied.inc();
-        client.trace.rule(&self.id, list, &rule);
+        client.trace.rule(&self.id, &list, &rule);
         let record = |data| Record::from_rdata(question.name().clone(), SPOOFED_TTL, data);
         let on_match = &self.options.on_match;
         let answers: Vec<Record> = match found {
@@ -108,7 +127,6 @@ impl Resolver for Blocklist {
         if let Some(resolver) = on_match {
             return resolver.resolve(query, client).await;
         }
-        let list = list.to_owned();
         let error = self.options.error.as_ref();
         let found = Found { list, rule };
         Ok(blocked(query, ResponseCode::NXDomain, error, Some(&found)))
@@ -164,7 +182,7 @@ impl Resolver for ClientBlocklist {
             return self.next.resolve(query, client).await;
         };
         self.denied.inc();
-        client.trace.rule(&self.id, list, &rule);
+        client.trace.rule(&self.id, &list, &rule);
         match &self.on_match {
             Some(resolver) => resolver.resolve(query, client).await,
             None => Ok(blocked(query, ResponseCode::Refused, None, None)),
@@ -195,10 +213,7 @@ impl ResponseLists {
             }
         }
         .unzip();
-        Some(list.zip(rule).map(|(list, rule)| Found {
-            list: list.to_owned(),
-            rule,
-        }))
+        Some(list.zip(rule).map(|(list, rule)| Found { list, rule }))
     }
 }
 

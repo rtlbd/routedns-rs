@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-ab"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-cache"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-core"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-dtls"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-groups"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "rdns-lua"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2541,14 +2541,14 @@ dependencies = [
 
 [[package]]
 name = "rdns-proxy-protocol"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "rdns-upstream"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2744,10 +2744,11 @@ dependencies = [
 
 [[package]]
 name = "routedns-rs"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "form_urlencoded",
@@ -2759,6 +2760,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jiff",
+ "nix",
  "odoh-rs",
  "quinn",
  "quinn-udp 0.6.3",
@@ -2776,12 +2778,14 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]

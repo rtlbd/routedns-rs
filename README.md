@@ -5,6 +5,36 @@ engine behind HAProxy, and then to support every RouteDNS listener and group.
 
 Proprietary: see [LICENSE](LICENSE).
 
+## Start
+
+A DNS server on port 53, UDP and TCP, for everyone:
+
+```sh
+docker run -d --name dns --restart unless-stopped \
+  -p 0.0.0.0:53:53/udp -p 0.0.0.0:53:53/tcp \
+  ghcr.io/rtlbd/routedns-rs:latest
+dig @127.0.0.1 example.com
+```
+
+It has a cache and asks Cloudflare over DoT, or Google if that doesn't work. The
+image is private, so run `docker login ghcr.io` before.
+
+- **Only for some clients:** add `-e ALLOWED_NET="192.0.2.10,198.51.100.0/24"`
+  before the name of the image. Do this if you can. Attackers search servers for
+  everyone, to flood others with their answers. The limits in
+  [public-dns.toml](examples/public-dns.toml), which is the configuration here,
+  only keep that small, and some providers don't allow such servers.
+- **Port 53 is in use:** on Ubuntu this is `systemd-resolved`. Replace `0.0.0.0`
+  by the address of the server.
+- **Keep the `0.0.0.0`** otherwise. Without it, Docker can give all IPv6 clients
+  the same address, which is one of its own. They would share the limits, and
+  the networks in `ALLOWED_NET` couldn't tell them apart.
+- **Everything else:** write a `config.toml`, starting from an
+  [example](#usage), and add `-v "$PWD/config.toml:/etc/routedns-rs/config.toml:ro"`
+  and its ports. If it has no TCP port 53, also add
+  `--health-cmd "/routedns-rs --probe 127.0.0.1:853"` with one that it has. Or use
+  [compose.standalone.yml](deploy/compose.standalone.yml).
+
 ## Status
 
 Phase 6. It has everything that the production pipeline needs, and the other
@@ -36,12 +66,18 @@ Complete configurations to start from:
 | Example | For |
 |---|---|
 | [private-dns](examples/private-dns.toml) | Port 53 on a server in the internet, for your own addresses only |
+| [public-dns](examples/public-dns.toml) | Port 53 for everyone. The image uses this by itself |
 | [home](examples/home.toml) | A home network: no ads, names for devices |
 | [family](examples/family.toml) | No adult sites, safe search, no social media at night |
 | [office](examples/office.toml) | Internal names, guests, logs |
 | [public-server](examples/public-server.toml) | DoT, DoH, DoH3 and DoQ for everyone |
 | [bangladesh](examples/bangladesh.toml) | Bangladeshi names from local servers, without tenants |
+| [tenant-server](examples/tenant-server.toml) | Customers with their own names, from the API of your database, without HAProxy |
+| [all-in-one](examples/all-in-one.toml) | The same, and the traffic for Bangladeshi names, only for customers with a subscription |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
+| [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
+| [bd-proxy](examples/bd-proxy.toml) | Carries the traffic for Bangladeshi names, through SOCKS5 and HTTP proxies |
+| [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
 
 One for each protocol, which takes queries with it and also asks the upstream
 server with it. To offer several, put their listeners into one file.
@@ -73,7 +109,7 @@ without either, the number of connections isn't limited. See
 
 An `admin` listener serves the metrics at `/routedns/vars` under the names that
 RouteDNS uses, so the expvar exporter, dashboards and alerts can stay as they
-are.
+are. It can also have an [API](#admin-api).
 
 ## Tenants
 
@@ -93,8 +129,31 @@ For the second way, `[tenants]` names the files that HAProxy uses as well:
   expired one (`0`) by `inactive-resolver`, and others can't connect.
 - `suspended-map` is `suspended.map`. Its tenants can't connect.
 
+With `[tenants.source]`, the server writes `map` itself, with the tenants from
+the API of the customer database. This replaces the `tenant-updater` of
+routedns-core, and asks the same API. See
+[examples/tenant-server.toml](examples/tenant-server.toml).
+
+- `url` and `key` are its `MAP_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- `interval`: how often to ask, 60 seconds by default. The new list is used at
+  once, and written to `map`. A tenant whose `expires_at` is over becomes
+  inactive in time, even if the API doesn't work.
+- If the API doesn't work, the previous list stays, also after a restart. Keep
+  `map` on a volume for that. In the image, `/data` is meant for it.
+- `max-shrink`: an empty list, or one with more than 50% fewer tenants, is
+  refused. 100 allows everything.
+- `time-zone`, for times without one, is `Asia/Dhaka` by default.
+- Metrics: `routedns.tenants.status` has the number of tenants,
+  `routedns.tenants.source.updated` the time when the list was last
+  up to date, and `routedns.tenants.source.failure` counts failures. Set an alert
+  for an old `updated`.
+- Don't use it for a file that `tenant-updater` writes as well. With HAProxy, use
+  that: it also changes the map in the memory of HAProxy, and removes the
+  addresses of expired tenants from RouteProxy. This server does neither.
+
 The files are read every 5 seconds (`refresh`). Changes also apply to open
-connections. If a file can't be read, the previous tenants stay, and at the
+connections, and those of suspended and removed tenants are closed. If a file
+can't be read, the previous tenants stay, and at the
 start there are none. A change that is only made in the memory of HAProxy, as
 `/api/v1/maps/tenants` does, isn't seen here.
 
@@ -102,15 +161,29 @@ An HTTPS request for another host than the server name gets status 421, so
 that a client doesn't use the connection of one tenant for another.
 
 Clients that don't come through HAProxy aren't added to the allowlist of
-RouteProxy, or reported to `device-binder`, so the API doesn't list their
-devices. The certificate is only read at the start, so restart the server when
-it is renewed.
+RouteProxy. The API only lists their devices with
+[`[device-lock.report]`](#device-lock).
+
+## Certificates
+
+The files in `server-crt` and `server-key` are read again every 5 seconds. A new
+certificate is used for new connections, without a restart, and open ones go on.
+If the files don't fit together, or the new certificate has expired, the
+previous one stays. There is a warning each day when it ends in less than 14
+days, and `routedns.certificate.days` says how many are left. `ca`, for
+certificates of clients, is only read at the start.
+
+If the server runs from this folder, put `fullchain.pem` and `privkey.pem` into
+`certs/`, whose content Git ignores, and mount it with `./certs:/certs:ro`. Mount
+the folder, not the files, or the container doesn't see new ones. They have to
+be readable for the user 1000. [deploy/copy-certs.sh](deploy/copy-certs.sh) does
+this for certbot.
 
 ## Bans and limits
 
 `[bans]` names the file in which `routedns-api` keeps banned addresses,
-`bans.json`. They get no answers from any listener, also on connections that
-are already open, and behind HAProxy as well. The file is read every 5 seconds
+`bans.json`. They get no answers from any listener, also behind HAProxy, and
+their open connections are closed. The file is read every 5 seconds
 (`refresh`). If it can't be read, the previous bans stay. As in HAProxy, a ban
 is for one address, also with IPv6, where clients can easily take another one.
 The volume with this file also has other data of the API, so mount it
@@ -165,7 +238,273 @@ X-Internal-Token: <token>
 ```
 
 This also closes the connections of the tenant. The API only knows one address
-for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet.
+for it (`HAPROXY_LUA_CTRL_URL`), so it doesn't reset the places here yet. The
+[admin API](#admin-api) can do that.
+
+`[device-lock.report]` tells the API which devices have a place, so that it can
+list them. This replaces the `device-binder` of routedns-core and `bind.lua`:
+
+- `url` and `key` are its `BIND_BASE_URL` and `API_KEY`, and can be `${NAME}`.
+- A device is reported when it connects, and again every 240 seconds
+  (`interval`) while it is connected, since the API forgets it after 10 minutes.
+- `ja3` has the form of JA3, but only contains the cipher suites and groups.
+  HAProxy sends something else, so a device that uses both servers counts twice
+  in the API.
+- Clients never wait for the API, and its answer doesn't change who may connect.
+  `routedns.device-lock.report.sent`, `.denied`, `.failure` and `.lost` count
+  what happened. `lost` means that too many were waiting.
+
+## Admin API
+
+An admin panel can see and change things while the server runs, with `api` in an
+`admin` listener:
+
+```toml
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+allowed-net = ["203.0.113.7/32"]
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+api = { key = "${ADMIN_KEY}", read-key = "${READ_KEY}" }
+```
+
+Requests need a key as `X-API-Key`. `read-key` is optional and can't change
+anything. Keys have at least 32 characters, such as from `openssl rand -hex 32`.
+Whoever has the key can lock out all customers, so the panel should ask the API
+from its server, not from the browser. Set `allowed-net`, which is also for the
+metrics.
+
+| Request to `/api/v1/` | |
+|---|---|
+| `GET status` | Version, start, connections, number of tenants and bans, days until certificates expire |
+| `GET metrics` | The same as `/routedns/vars` |
+| `GET tenants` | All tenants with status, connections and devices |
+| `GET tenants/<code>` | One, with the address of each connection and device |
+| `POST tenants/<code>/suspend`, `.../unsuspend` | Changes `suspended-map` |
+| `POST tenants/refresh` | Asks `[tenants.source]` for the list now |
+| `DELETE tenants/<code>/devices`, `.../devices/<id>` | Frees the places of all devices, or of one |
+| `GET bans` | Banned addresses |
+| `PUT bans/<ip>` | Bans an address. The body can be `{"reason": "...", "seconds": 3600}`. Without `seconds`, the ban doesn't end. |
+| `DELETE bans/<ip>` | Ends a ban |
+| `GET passes` | For [subscribers](#subscribers): the mode, the addresses that have a pass, and those that were turned away or would be |
+| `PATCH passes` | Changes the mode: `{"mode": "enforce"}`. It can also be `log` or `off`. |
+| `GET lists` | Blocklists and allowlists, with the number of rules, when they were loaded, and the last error |
+| `POST lists` | Adds a list from the web: `{"kind": "block", "source": "https://...", "name": "...", "format": "adblock"}`. `kind` can also be `allow`, and `format` also `hosts` or `domain`. |
+| `PATCH lists/<id>` | Changes `{"enabled": false}` or `{"name": "..."}` |
+| `POST lists/<id>/refresh` | Loads the list now |
+| `DELETE lists/<id>` | Removes the list |
+| `GET names` | Names that are blocked or allowed by hand |
+| `POST names` | Blocks or allows a name: `{"name": "*.example.com", "kind": "block", "note": "..."}`. `kind` can also be `allow`. |
+| `DELETE names/<name>` | Removes the name |
+| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so. `bd` is `null`, or why it is a Bangladeshi name, and its route. |
+| `GET bd` | The routes for [Bangladeshi names](#bangladeshi-names), and whether `fallback-names` are used now |
+| `GET bd/lists` | The lists of those names |
+| `POST bd/lists` | Adds one: `{"source": "https://...", "name": "...", "route": "..."}`. Only `source` is needed. |
+| `PATCH bd/lists/<id>` | Changes `{"enabled": false}`, `{"name": "..."}` or `{"route": "..."}` |
+| `POST bd/lists/<id>/refresh`, `DELETE bd/lists/<id>` | Loads the list now, or removes it |
+| `GET bd/names` | Single names that were added |
+| `POST bd/names` | Adds a name, or changes it: `{"name": "*.example.com", "route": "...", "note": "..."}` |
+| `DELETE bd/names/<name>` | Removes the name |
+
+```sh
+curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
+```
+
+- Changes apply at once, close the connections in question, and stay after a
+  restart. For that, the server has to be able to write to the directories of
+  `suspended-map` and the file of `[bans]`. The image has `/data` for it.
+- Don't change files here that `routedns-api` writes as well. Changes that both
+  make at the same time could get lost.
+- `expires_in` of a device are the seconds until its place is free. It is `null`
+  while the device is connected.
+- Lists are for the group of type `blocklist-v2` with a `lists-file`, such as
+  `/data/lists.json`, where they are kept, together with the names. Copies are in
+  `/data/lists.copies`, so a restart doesn't need the web. Only one group can
+  have it, and it has to be before the cache for changes to apply at once.
+- A list is only added if it can be loaded, with status 502 and the reason if
+  not. It is loaded again after `blocklist-refresh` seconds, or after a day
+  without it. If that fails, the previous one stays, and it is tried again after
+  5 minutes. The source has to be `https://`, except on the same machine.
+- With the format `domain`, a name also stands for all below it. Lists in the
+  configuration are shown with the `id` `null` and can't be changed.
+- `*.example.com` in `names` stands for `example.com` and everything below it, at
+  any depth. `example.com` and `https://example.com/page` mean the same there.
+  Names count more than all lists and the rules in the configuration of the
+  group. If two of them fit, the one further up counts: with `*.example.com`
+  blocked, allowing `*.a.example.com` has no effect. `covered_by` shows that.
+- Other groups that come before this one still decide first, and `check` doesn't
+  know them. An alias of a blocked name in another
+  domain isn't blocked.
+- Errors are `{"error": "..."}`, with status 404 also for parts that aren't
+  configured. Changes are in the log with the address of the panel.
+  `routedns.listener.<id>.denied` counts requests with a wrong key.
+
+## Bangladeshi names
+
+A group of type `bd-domain-list` has the names that only tenants with a
+subscription get. All other names work for everyone.
+
+```toml
+# For listeners: resolver = "bd", inactive-resolver = "bd-expired"
+[groups.bd]
+type = "bd-domain-list"
+resolvers = ["lists"]                 # all other names
+routes = ["bd-cache", "google"]       # names on the list, the first by default
+lists = [{ source = "https://lists.example.com/bd.txt", route = "bd-cache" }]
+list-refresh = 3600
+fallback-names = [".bd"]
+lists-file = "/data/bd.json"
+
+[groups.bd-expired]
+type = "bd-domain-list"
+same-list-as = "bd"
+resolvers = ["lists"]
+```
+
+- A group with `same-list-as` answers that the names don't exist, for queries of
+  every type. There is only one list, so both groups always agree.
+- `example.com`, `.example.com` and `*.example.com` all mean the name and
+  everything below it. A whole top-level domain needs the dot, as in `.bd`, and is
+  only possible in lists and in the configuration.
+- `routes` are resolvers, groups or routers. The API can choose one of them for
+  each list and name, but not add new ones. A single name counts more than lists,
+  and among lists the first one with the name. Of two single names that fit, the
+  one further up counts.
+- `names` in the configuration are always on the list. `fallback-names` only are
+  while a list that is enabled was never loaded and has no copy, so that expired
+  tenants don't get the names just because the web doesn't work.
+- `lists-file` keeps what the API changes. Copies of the lists are next to it, in
+  `/data/bd.copies`. Without it, the API can only show the list. Lists in the
+  configuration can be disabled with the API, but not removed.
+- A list that can't be loaded stays as it was, and is tried again after a minute.
+  At the start, the server waits up to 10 seconds for lists without a copy.
+- Blocklists of the group with the other `lists-file` don't block these names.
+  Names that someone has blocked by hand (`POST names`) are blocked for everyone.
+- `routedns.router.<id>.listed` and `.others` count the queries.
+- The [SNI proxy](#sni-proxy) can follow the list with `bd-route`.
+
+## SNI proxy
+
+A listener with `protocol = "sni-proxy"` forwards TLS connections to the site
+that the client asks for, or to another proxy. Sites see the address of this
+server, so clients elsewhere can use those that only allow some countries. It
+isn't in RouteDNS. Nothing is decrypted, so it needs no certificate, and clients
+see that of the real site. Let the names point to this server. See
+[examples/sni-proxy.toml](examples/sni-proxy.toml).
+
+The first of the `routes` that matches is used:
+
+- `names`: `a.example` is only this name, `.a.example` also all below it, and
+  `*.a.example` only those below it. A route without `names` is for all others,
+  also for clients that don't send a name. Without one, they are turned away.
+- `bd-route`, instead of `names`: one of the `routes` of the
+  [bd-domain-list](#bangladeshi-names). It gets the names that the list sends to
+  that route at the moment, so changes on the web and with the API work without a
+  restart. Names that someone has blocked by hand aren't forwarded. DNS has to
+  answer with the address of this server, as in
+  [examples/bd-proxy.toml](examples/bd-proxy.toml).
+- `resolver`: connect to the site itself, at the address that this resolver
+  finds. It must be public, and not that of this server. Only for given `names`,
+  or anyone could use this server for any site. That can be with `bd-route`, too.
+- `servers`, instead of `resolver`: `ip:port` or `ip` gets the connection as it
+  is, such as another SNI proxy. `http://ip:port` is an HTTP proxy, which is
+  asked with `CONNECT <name>:<port>`, also only for given `names`.
+  `socks5://ip:port` is a SOCKS5 proxy, which also gets the name and looks it up
+  itself. Both can have a login: `socks5://user:password@ip:port`.
+- `balance`: `fail-back` uses the first server that works, `round-robin` all in
+  turns. A server that can't be reached within 3 seconds, or a proxy that
+  refuses the login, is only used for lack of others for 30 seconds.
+- `log = false` keeps its connections out of the [log](#log-of-the-proxies).
+- `proxy-protocol = true` tells the servers the address of the client. This lets
+  a `doh` listener share port 443. It should listen on `127.0.0.1`, since others
+  could claim any address.
+
+`additional-ports` are served in the same way as that of `address`. Sites, other
+proxies and an `ip` without a port are asked on the port that the client uses.
+
+`[bans]`, `[connection-limits]` and `allowed-net` work as for DNS. Connections are
+closed after 5 minutes without data. HTTP/3
+isn't forwarded, browsers use HTTP/2 instead. The metrics are
+`routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
+`direct`, and `.error`.
+
+### Subscribers
+
+The SNI proxy doesn't see which tenant a client belongs to, so whoever knows the
+address of the server could use it without DNS. With `subscribers`, only those
+get through that also use DNS here, with a subscription:
+
+```toml
+[passes]
+ttl = 3600
+file = "/data/passes.json"
+
+[listeners.https]
+protocol = "sni-proxy"
+subscribers = "log"
+```
+
+- A connection to a listener with `tenant-from-sni` gives the address of the
+  client a pass, before the first answer. It lasts as long as the connection, and
+  `ttl` seconds after it. Tenants that don't exist, are suspended, or have too
+  many devices don't get one.
+- The subscription is checked for each connection through the proxy, so a pass is
+  worth nothing without one. When it ends, or the tenant is suspended, open
+  connections through the proxy are closed as well.
+- `log` lets everyone through, and the [API](#admin-api) lists who has no
+  subscription. `enforce` turns them away. `off` does nothing. Begin with `log`.
+- With `file`, passes are still there after a restart, and the API can change the
+  mode. That counts until `subscribers` in the configuration is changed.
+- This is only for routes with `names` or `bd-route`, and not for names of the
+  `zone` of the tenants, since clients need DNS over HTTPS to get a pass.
+- **An address can belong to many**, such as all customers of a mobile operator,
+  or a home. If one of them has a subscription, the proxy serves the others, too.
+  With IPv6, the /64 network counts.
+- Clients that use IPv6 for DNS and IPv4 for sites have no pass. So the server
+  should only have an IPv4 address in DNS.
+- `routedns.listener.<id>.pass` counts `ok`, `inactive`, `suspended` and
+  `no-pass`. The [log](#log-of-the-proxies) has the same in `pass`, and `tenant`.
+
+## HTTP and SOCKS5 proxies
+
+Listeners with `protocol = "http-proxy"` (port 3128) and `protocol = "socks5"`
+(port 1080) are for clients that are set to use a proxy, for any site. They
+aren't in RouteDNS. See [examples/proxies.toml](examples/proxies.toml).
+
+- `users`: `["name:password", "${NAME}"]`, where the second one is an environment
+  variable with both. The metrics count the connections of each user. A wrong
+  password is only answered after a second.
+- `allowed-net`: the addresses that may connect. Without `users`, these are all
+  that is needed to use the proxy, so one of the two has to be there. With both,
+  clients need both.
+- `resolver` finds the addresses of the sites, with its blocklists. Local
+  networks can't be reached.
+- `names` and `ports` are the only ones that clients can use. `names` are like
+  those of the SNI proxy, and then sites can't be asked for by address. Without
+  `ports`, it is all but 25, which spammers would use.
+
+The HTTP proxy takes `CONNECT` and requests for `http://` sites. SOCKS5 only has
+TCP, neither UDP nor `BIND`. The login isn't encrypted on the way to the proxy,
+which is how clients do it, so use passwords that are for nothing else. Limits,
+bans, idle connections and metrics are as for the SNI proxy, but `.forward`
+counts by user.
+
+## Log of the proxies
+
+`[proxy-log]` writes a line for each connection through the SNI, HTTP and SOCKS5
+proxies when it ends, with `output-format` and `output-file` as for `query-log`:
+
+```json
+{"time":"2026-01-01T10:00:00.000000Z","event":"proxy","listener":"http","protocol":"http-proxy","client_ip":"203.0.113.9","client_port":51234,"user":"rahim","tenant":"","pass":"","site":"www.shop.example","port":443,"server":"192.0.2.10:443","status":"ok","sent":1840,"received":52311,"duration_ms":4210}
+```
+
+`time` is when it started. If the client didn't get to the site, `status` is the
+reason, such as `login`, `forbidden` or `unavailable`. `tenant` and `pass` are only
+for SNI proxies with [subscribers](#subscribers). With `client_port`, a
+mobile operator can tell customers apart that share an address. Paths, contents
+and passwords aren't in it. Clients that are banned or over a limit are only
+counted, and so are those that never asked for a site.
 
 ## API
 
@@ -217,6 +556,7 @@ in the browser and talks to this API directly, so its address has to be in
 
 ```sh
 docker build -t routedns-rs .
+deploy/test/default.py routedns-rs # tests it without a configuration
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
 ```
 
@@ -279,8 +619,9 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   An answer is also cached when its client has left.
 - After a failure of Valkey, the cache does without it for a second at a time.
   In RouteDNS every query waits for the timeout.
-- `${NAME}` as `redis-password` is read from the environment. It isn't replaced
-  anywhere else.
+- `${NAME}` is read from the environment where a value can be secret:
+  `redis-password`, `reset-token`, `key-seed` and the `servers` of an SNI proxy.
+  It has to be the whole value, and isn't replaced anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty
@@ -449,6 +790,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `deploy/test/run.py IMAGE` | every push | The image behind HAProxy and with Valkey, on x86-64 and ARM64 |
 | `tests/examples.py` | every push | All examples are valid, and the complete ones do what they say |
 | `tests/interop.py` | pull requests | kdig, curl, dnsproxy and RouteDNS with our server, and our client with theirs |
+| `tests/proxies.py` | pull requests | The SNI, HTTP and SOCKS5 proxies with curl, through to sites. Needs root |
 | `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
 | `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |
 | `tests/load.py` | every night | Speed compared with RouteDNS, lost queries, memory. Needs a release build: `ROUTEDNS_RS=target/release/routedns-rs` |

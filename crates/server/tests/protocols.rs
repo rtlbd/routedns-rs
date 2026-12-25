@@ -21,16 +21,22 @@ use rdns_upstream::{
 use reqwest::StatusCode;
 use routedns_rs::admin::{AdminListener, DeviceReset};
 use routedns_rs::bans::Bans;
+use routedns_rs::certificate::Certificate;
 use routedns_rs::connections::{ConnectionLimits, Limit};
+use routedns_rs::control::Control;
 use routedns_rs::device_lock::DeviceLock;
+use routedns_rs::device_report::Report;
 use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::odoh::{Odoh, Target};
+use routedns_rs::passes::{Mode, Passes};
+use routedns_rs::sessions::Sessions;
 use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -42,6 +48,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// Certificates for the server `dns.test` and for a client.
 struct Files {
     directory: PathBuf,
+    certificate: Arc<Certificate>,
 }
 
 impl Files {
@@ -52,7 +59,13 @@ impl Files {
         let name = format!("rdns-protocols-{}-{number}", std::process::id());
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir(&directory).unwrap();
-        let files = Self { directory };
+        let path = |name: &str| directory.join(name);
+        let (chain, key) = (path("dns.test.pem"), path("dns.test.key"));
+        let certificate = Certificate::new(chain, key, &Metrics::default());
+        let files = Self {
+            directory,
+            certificate: certificate.into(),
+        };
 
         let ca_key = KeyPair::generate().unwrap();
         let mut ca = CertificateParams::new(vec![]).unwrap();
@@ -81,8 +94,7 @@ impl Files {
 
     fn server(&self, client_ca: bool) -> TlsFiles {
         TlsFiles {
-            certificate: self.path("dns.test.pem"),
-            key: self.path("dns.test.key"),
+            certificate: self.certificate.clone(),
             client_ca: client_ca.then(|| self.path("ca.pem")),
         }
     }
@@ -195,6 +207,7 @@ fn listener(
         bans: None,
         connections: None,
         device_lock: None,
+        sessions: Arc::default(),
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", metrics),
         history: None,
@@ -380,6 +393,36 @@ async fn answers_with_every_protocol() {
 }
 
 #[tokio::test]
+async fn uses_a_renewed_certificate_without_a_restart() {
+    for protocol in ENCRYPTED.map(Some).into_iter().chain([None]) {
+        // Another authority signs the new one, so clients know them apart.
+        let (files, new) = (Files::new(), Files::new());
+        let server = match protocol {
+            Some(protocol) => protocol.server(&files, false).await,
+            None => dtls_server(&files, false, |_| {}).await,
+        };
+        let client = |files: &Files| match protocol {
+            Some(protocol) => protocol.client(server.address, files.client(false)),
+            None => dtls_client(files, &server, "dns.test", false),
+        };
+        let connected = client(&files);
+        ask(&*connected, "a.").await.unwrap();
+        assert!(ask(&*client(&new), "a.").await.is_err(), "{protocol:?}");
+
+        for name in ["dns.test.pem", "dns.test.key"] {
+            std::fs::copy(new.path(name), files.path(name)).unwrap();
+        }
+        files.certificate.read().unwrap();
+        let answer = ask(&*client(&new), "a.").await;
+        assert!(answer.is_ok(), "{protocol:?}: {answer:?}");
+        assert!(ask(&*client(&files), "a.").await.is_err(), "{protocol:?}");
+        // This one keeps its connection.
+        let answer = ask(&*connected, "a.").await;
+        assert!(answer.is_ok(), "{protocol:?}: {answer:?}");
+    }
+}
+
+#[tokio::test]
 async fn finishes_queries_on_shutdown() {
     let files = Files::new();
     for protocol in ENCRYPTED.into_iter().chain([Protocol::Udp]) {
@@ -542,6 +585,7 @@ async fn closes_idle_http_connections() {
         bans: None,
         connections: None,
         device_lock: None,
+        sessions: Arc::default(),
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
         history: None,
@@ -604,20 +648,31 @@ async fn tenant_server_with(
     protocol: Protocol,
     edit: impl FnOnce(&mut Listener),
 ) -> (Server, Arc<Probe>) {
+    let sessions = Arc::<Sessions>::default();
     let (map, suspended) = (files.path("tenants.map"), files.path("suspended.map"));
     std::fs::write(&map, "acme 1\nold 0\nbad 1\n").unwrap();
     std::fs::write(&suspended, "bad 1\n").unwrap();
     let refresh = Duration::from_millis(20);
-    let tenants = Arc::new(Tenants::new("dns.test", map, suspended, refresh));
+    let tenants = Arc::new(Tenants::new(
+        "dns.test",
+        map,
+        suspended,
+        refresh,
+        None,
+        &Metrics::default(),
+        sessions.clone(),
+    ));
     tenants.clone().start().await.unwrap();
     let inactive = Arc::new(Probe::default());
     let access = TenantAccess {
         tenants,
         inactive: inactive.clone(),
+        passes: None,
     };
     let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
     let server = start_with(ANY, transport, |listener| {
         listener.tenants = Some(access);
+        listener.sessions = sessions;
         edit(listener);
     })
     .await;
@@ -805,7 +860,11 @@ async fn banned_addresses_get_no_answers() {
     };
     for protocol in [Protocol::Udp].into_iter().chain(ENCRYPTED) {
         write("192.0.2.1");
-        let bans = Arc::new(Bans::new(file.clone(), Duration::from_millis(20)));
+        let bans = Arc::new(Bans::new(
+            file.clone(),
+            Duration::from_millis(20),
+            Arc::default(),
+        ));
         bans.clone().start().await.unwrap();
         let transport = |metrics: &Metrics| protocol.transport(files.server(false), metrics);
         let server = start_with(ANY, transport, |l| l.bans = Some(bans)).await;
@@ -839,7 +898,7 @@ async fn bans_clients_behind_a_proxy() {
     let files = Files::new();
     let file = files.path("bans.json");
     std::fs::write(&file, r#"{"version": 1, "bans": [{"ip": "192.0.2.7"}]}"#).unwrap();
-    let bans = Arc::new(Bans::new(file, Duration::MAX));
+    let bans = Arc::new(Bans::new(file, Duration::MAX, Arc::default()));
     bans.clone().start().await.unwrap();
     let server = start_with(ANY, |_| tcp(None, None, true), |l| l.bans = Some(bans)).await;
     for (address, answered) in [("192.0.2.7:1", false), ("192.0.2.8:1", true)] {
@@ -850,6 +909,196 @@ async fn bans_clients_behind_a_proxy() {
         let mut stream = TcpStream::connect(server.address).await.unwrap();
         stream.write_all(&data).await.unwrap();
         assert_eq!(stream.read_u16().await.is_ok(), answered, "{address}");
+    }
+}
+
+/// An API that notes the bodies of requests, and answers when it may.
+async fn device_api() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let socket = tokio::net::TcpListener::bind(ANY).await.unwrap();
+    let url = format!("http://{}/bind", socket.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result = (url, seen.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                stream.read_buf(&mut request).await.unwrap();
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.contains("x-api-key: k\r\n"), "{request}");
+            let body = request.split("\r\n\r\n").nth(1).unwrap();
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            let answer = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 16\r\n\r\n{\"allowed\":true}";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    result
+}
+
+#[tokio::test]
+async fn reports_the_devices_of_a_tenant() {
+    for protocol in ENCRYPTED {
+        let files = Files::new();
+        let (url, seen) = device_api().await;
+        let interval = Duration::from_millis(500);
+        let report = Report::new(&url, "k", interval, &Metrics::default()).unwrap();
+        let lock = DeviceLock::new(2, Duration::from_secs(600)).with_report(report);
+        let lock = Arc::new(lock);
+        lock.clone().start().await.unwrap();
+        let edit = |listener: &mut Listener| listener.device_lock = Some(lock);
+        let (server, _) = tenant_server_with(&files, protocol, edit).await;
+        let client = |name, device| protocol.client_for(name, server.address, files.device(device));
+        let started = Instant::now();
+        let connected = client("ACME.dns.test", 0);
+        ask(&*connected, "a.").await.unwrap();
+        for device in [0, 1, 1] {
+            ask(&*client("acme.dns.test", device), "a.").await.unwrap();
+        }
+        assert!(ask(&*client("acme.dns.test", 2), "a.").await.is_err());
+        ask(&*client("old.dns.test", 2), "a.").await.unwrap();
+
+        // The first one is reported again while it is connected.
+        let devices = |code: &str| -> Vec<String> {
+            let seen = seen.lock().unwrap();
+            let bodies = seen.iter().filter(|body| body["code"] == code);
+            bodies
+                .map(|body| {
+                    assert_eq!(body["ip"], "127.0.0.1");
+                    body["ja3"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        };
+        while devices("acme").len() < 3 {
+            assert!(started.elapsed() < Duration::from_secs(10), "{protocol:?}");
+            ask(&*connected, "a.").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(started.elapsed() >= interval, "{protocol:?}");
+        let mut acme = devices("acme");
+        acme.sort();
+        acme.dedup();
+        assert_eq!(acme.len(), 2, "{protocol:?}: {acme:?}");
+        assert_eq!(devices("old").len(), 1, "{protocol:?}");
+        for device in acme {
+            assert!(device.starts_with("-,48"), "{device}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_admin_api_closes_connections() {
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    for protocol in ENCRYPTED {
+        let files = Files::new();
+        let mut control = None;
+        let edit = |listener: &mut Listener| {
+            let (file, sessions) = (files.path("bans.json"), listener.sessions.clone());
+            let bans = Arc::new(Bans::new(file, Duration::MAX, sessions.clone()));
+            let lock = Arc::new(DeviceLock::new(3, Duration::from_secs(600)));
+            listener.bans = Some(bans.clone());
+            listener.device_lock = Some(lock.clone());
+            control = Some(Control {
+                key: KEY.into(),
+                read_key: None,
+                tenants: listener.tenants.as_ref().map(|t| t.tenants.clone()),
+                bans: Some(bans),
+                lists: None,
+                bd: None,
+                device_lock: Some(lock),
+                passes: listener.tenants.as_mut().map(|access| {
+                    let (mode, hour) = (Mode::Log, Duration::from_secs(3600));
+                    let passes = Passes::new(access.tenants.clone(), mode, hour, None);
+                    access.passes.insert(Arc::new(passes)).clone()
+                }),
+                sessions,
+                metrics: Arc::default(),
+                started: jiff::Timestamp::now(),
+                denied: Metrics::default().counter("denied"),
+            });
+        };
+        let (server, _) = tenant_server_with(&files, protocol, edit).await;
+        let admin = AdminListener {
+            id: "admin".into(),
+            address: ANY.parse().unwrap(),
+            allowed_net: vec![],
+            tls: None,
+            metrics: Arc::default(),
+            reset: None,
+            control,
+            panel: None,
+        };
+        let admin = admin.bind().await.unwrap();
+        let url = format!("http://{}/api/v1/", admin.local_addr().unwrap());
+        tokio::spawn(admin.serve(CancellationToken::new()));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let call = async |method: &str, path: &str| {
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let request = http.request(method, format!("{url}{path}"));
+            let response = request.header("X-API-Key", KEY).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = response.text().await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let connections = async |code: &str| {
+            let tenant = call("GET", &format!("tenants/{code}")).await;
+            tenant["connections"].as_array().unwrap().len()
+        };
+        let client = |name| protocol.client_for(name, server.address, files.device(0));
+        let connect = async || {
+            let (acme, old) = (client("acme.dns.test"), client("old.dns.test"));
+            ask(&*acme, "a.").await.unwrap();
+            ask(&*old, "a.").await.unwrap();
+            let open = (connections("acme").await, connections("old").await);
+            assert!(open.0 >= 1 && open.1 >= 1, "{protocol:?} {open:?}");
+            (acme, old)
+        };
+        // Without another query.
+        let is_closed = async |code| {
+            let closed = async {
+                while connections(code).await > 0 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(TIMEOUT, closed).await.is_ok()
+        };
+
+        assert_eq!(call("GET", "passes").await["passes"], json!([]));
+        assert!(ask(&*client("nobody.dns.test"), "a.").await.is_err());
+        let (acme, _old) = connect().await;
+        // They have one before the first answer.
+        let list = call("GET", "passes").await["passes"].clone();
+        let list = list.as_array().unwrap().iter();
+        let list: Vec<_> = list
+            .map(|p| json!([p["ip"], p["tenant"], p["verdict"], p["connected"]]))
+            .collect();
+        let expected = [
+            json!(["127.0.0.1", "acme", "ok", true]),
+            json!(["127.0.0.1", "old", "inactive", true]),
+        ];
+        assert_eq!(list, expected, "{protocol:?}");
+        call("POST", "tenants/ACME/suspend").await;
+        assert!(is_closed("acme").await, "{protocol:?}");
+        assert!(connections("old").await >= 1, "{protocol:?}");
+        assert!(ask(&*acme, "a.").await.is_err(), "{protocol:?}");
+        call("POST", "tenants/acme/unsuspend").await;
+
+        let (_acme, _old) = connect().await;
+        let device = call("GET", "tenants/acme").await["devices"][0]["id"].clone();
+        let path = format!("tenants/acme/devices/{}", device.as_str().unwrap());
+        call("DELETE", &path).await;
+        assert!(is_closed("acme").await, "{protocol:?}");
+        assert!(connections("old").await >= 1, "{protocol:?}");
+
+        let (acme, _old) = connect().await;
+        call("PUT", "bans/127.0.0.1").await;
+        assert!(is_closed("acme").await, "{protocol:?}");
+        assert!(is_closed("old").await, "{protocol:?}");
+        assert!(ask(&*acme, "a.").await.is_err(), "{protocol:?}");
+        call("DELETE", "bans/127.0.0.1").await;
+        connect().await;
     }
 }
 
@@ -868,7 +1117,8 @@ async fn limits_the_devices_of_a_tenant() {
                 lock: lock.clone(),
                 token: "secret".into(),
             }),
-            api: None,
+            control: None,
+            panel: None,
         };
         let admin = admin.bind().await.unwrap();
         let url = format!(
@@ -1275,7 +1525,11 @@ async fn dtls_has_limits_and_bans() {
 
     let file = files.path("bans.json");
     std::fs::write(&file, r#"{"version": 1, "bans": []}"#).unwrap();
-    let bans = Arc::new(Bans::new(file.clone(), Duration::from_millis(20)));
+    let bans = Arc::new(Bans::new(
+        file.clone(),
+        Duration::from_millis(20),
+        Arc::default(),
+    ));
     bans.clone().start().await.unwrap();
     let server = dtls_server(&files, false, |l| l.bans = Some(bans)).await;
     let connected = dtls_client(&files, &server, "dns.test", false);

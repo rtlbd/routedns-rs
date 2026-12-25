@@ -2,6 +2,7 @@
 
 mod adblock;
 mod balance;
+mod bd_domains;
 mod blocklist;
 mod fail_back;
 mod failure;
@@ -11,6 +12,7 @@ mod lists;
 mod log;
 mod modify;
 mod networks;
+mod own_names;
 mod patterns;
 mod query_log;
 mod rate_limit;
@@ -22,6 +24,7 @@ mod syslog;
 mod template;
 
 pub use balance::{Fastest, Random, RoundRobin};
+pub use bd_domains::{BdDomainList, BdDomains, BdFound, BdList, BdNames, BdTable};
 pub use blocklist::{
     Blocklist, BlocklistOptions, ClientBlocklist, ResponseBlocklist, ResponseBlocklistOptions,
     ResponseLists,
@@ -36,6 +39,7 @@ pub use modify::{
     TruncateRetry, TtlModifier, TtlSelect,
 };
 pub use networks::{NetworkFormat, Networks};
+pub use own_names::{Action, OwnNames};
 pub use query_log::{LogFormat, QueryLog, answer_texts};
 pub use rate_limit::{IpRateLimiter, Limit, TenantRateLimiter};
 pub use records::class as parse_class;

@@ -5,3 +5,4 @@
 !THIRD_PARTY_NOTICES
 !crates
 !third-party
+!examples/public-dns.toml

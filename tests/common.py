@@ -37,7 +37,7 @@ class Lab:
     def __enter__(self):
         self.path = Path(tempfile.mkdtemp(prefix="routedns-rs-"))
         self.processes = {}
-        self._make_certificates()
+        self.make_certificates()
         return self
 
     def __exit__(self, kind, *_):
@@ -53,7 +53,7 @@ class Lab:
                 print(f"--- {log.name}", *log.read_text(errors="replace").splitlines()[-40:], sep="\n")
         shutil.rmtree(self.path)
 
-    def _make_certificates(self):
+    def make_certificates(self):
         key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
         names = "DNS:localhost,DNS:dns.test,DNS:*.dns.test,IP:127.0.0.1,IP:10.99.0.1"
         (self.path / "ext").write_text(f"subjectAltName={names}\nbasicConstraints=CA:FALSE\n")
@@ -180,8 +180,8 @@ def clients(lab, at, servers_at, host="127.0.0.1"):
     return config
 
 
-def make_query(name, number=7, payload=1232):
-    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!2H", A, 1)
+def make_query(name, number=7, payload=1232, kind=A):
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!2H", kind, 1)
     opt = b"\0" + struct.pack("!2HIH", 41, payload, 0, 0)
     return struct.pack("!6H", number, 0x0100, 1, 0, 0, 1) + question + opt
 
@@ -193,19 +193,19 @@ def parse(response, number=7):
     return (flags & 15, None if flags & 0x200 else answers)
 
 
-def ask_tcp(port, name, host="127.0.0.1", timeout=10):
+def ask_tcp(port, name, host="127.0.0.1", timeout=10, kind=A):
     with socket.create_connection((host, port), timeout) as stream:
-        query = make_query(name)
+        query = make_query(name, kind=kind)
         stream.sendall(struct.pack("!H", len(query)) + query)
         file = stream.makefile("rb")
         return parse(file.read(struct.unpack("!H", file.read(2))[0]))
 
 
-def ask_udp(port, name, host="127.0.0.1", timeout=10):
+def ask_udp(port, name, host="127.0.0.1", timeout=10, kind=A):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(timeout)
         client.connect((host, port))
-        client.send(make_query(name))
+        client.send(make_query(name, kind=kind))
         return parse(client.recv(4096))
 
 

@@ -4,7 +4,7 @@
 #   kdig @dns.example.com +tls-ca +tls-hostname=dns.example.com example.com
 #
 # The certificate, for example from Let's Encrypt, has to be readable for the
-# user with ID 1000, which the image uses. Restart the server when it is renewed.
+# user with ID 1000, which the image uses. A renewed one is used without a restart.
 
 # Without this, the number of connections isn't limited. "address" is for each
 # client. These are the defaults.

@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Name;
-use jiff::SignedDuration;
 use jiff::civil::{Time, Weekday};
+use jiff::{SignedDuration, Timestamp};
 use rdns_cache::{
     Backend, Cache, CacheFile, Prefetch, PrefetchOptions, RequestDedup, Shuffle, ValkeyOptions,
     ValkeyServer,
@@ -17,13 +17,13 @@ use rdns_cache::{
 use rdns_core::metrics::Metrics;
 use rdns_core::{Resolver, Service};
 use rdns_groups::{
-    Blocklist, BlocklistOptions, ClientBlocklist, Conditions, DropAll, EcsModifier, EcsOperation,
-    EdnsModifier, ExtendedError, FailBack, Failures, Fastest, FastestTcp, Format, IpRateLimiter,
-    Limit, List, Lists, Location, LogFormat, LogWriter, NameLists, NetworkFormat, NetworkLists,
-    QueryLog, Random, Replace, ResponseBlocklist, ResponseBlocklistOptions, ResponseCollapse,
-    ResponseLists, ResponseMinimize, RoundRobin, Route, Router, Source, StaticOptions,
-    StaticResponder, Syslog, SyslogOptions, SyslogServer, Template, TenantRateLimiter,
-    TruncateRetry, TtlModifier, TtlSelect,
+    BdDomainList, BdDomains, BdNames, Blocklist, BlocklistOptions, ClientBlocklist, Conditions,
+    DropAll, EcsModifier, EcsOperation, EdnsModifier, ExtendedError, FailBack, Failures, Fastest,
+    FastestTcp, Format, IpRateLimiter, Limit, List, Lists, Location, LogFormat, LogWriter,
+    NameLists, NetworkFormat, NetworkLists, OwnNames, QueryLog, Random, Replace, ResponseBlocklist,
+    ResponseBlocklistOptions, ResponseCollapse, ResponseLists, ResponseMinimize, RoundRobin, Route,
+    Router, Source, StaticOptions, StaticResponder, Syslog, SyslogOptions, SyslogServer, Template,
+    TenantRateLimiter, TruncateRetry, TtlModifier, TtlSelect,
 };
 use rdns_lua::{Script, ScriptOptions};
 use rdns_upstream::{
@@ -35,18 +35,29 @@ use rustls::pki_types::ServerName;
 use tracing::warn;
 
 use crate::admin::{AdminListener, DeviceReset};
-use crate::api::{Api, Endpoint, parse_origin};
 use crate::bans::Bans;
+use crate::bd_lists::{self, BdLists};
+use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
-    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol,
+    RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
+use crate::control::{self, Control};
 use crate::device_lock::DeviceLock;
+use crate::device_report::Report;
+use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
 use crate::history::History;
 use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
+use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
+use crate::panel::{Endpoint, Panel, parse_origin};
+use crate::passes::Passes;
+use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
+use crate::sessions::Sessions;
+use crate::sni_proxy::{self, Names, SniProxy};
+use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
 use crate::tls::TlsFiles;
 
@@ -55,11 +66,20 @@ const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
 const MIN_TOKEN_LENGTH: usize = 32;
 const MAX_HISTORY: usize = 100_000;
+/// Listeners, connections to upstream servers, and logs.
+const OTHER_FILES: u64 = 500;
+/// How often lists of the admin API are loaded, if the group doesn't say it.
+const LISTS_REFRESH: u64 = 24 * 60 * 60;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Pipeline {
+    /// How many files can be open at the same time with the connection limits.
+    pub max_files: Option<u64>,
     pub listeners: Vec<Listener>,
     pub admin: Vec<AdminListener>,
+    pub sni_proxies: Vec<SniProxy>,
+    pub http_proxies: Vec<HttpProxy>,
+    pub socks_proxies: Vec<Socks5>,
     /// They have to be started before queries are answered, and stopped at the
     /// end.
     pub services: Vec<Arc<dyn Service>>,
@@ -76,23 +96,43 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         services: Vec::new(),
         metrics: metrics.clone(),
         system_tls: None,
+        proxy_log: None,
+        certificates: HashMap::new(),
         tenants: None,
         bans: None,
+        managed_lists: None,
+        list_files: Vec::new(),
+        bd_lists: None,
+        bd_domains: Arc::default(),
+        own_names: Arc::default(),
         connections: None,
         device_lock: None,
+        passes: None,
+        sessions: Arc::default(),
         reset: None,
         history: None,
         upstreams: Vec::new(),
     };
     if let Some(bans) = config.bans {
         ensure!(bans.refresh > 0, "bans: refresh must not be 0");
-        let bans = Arc::new(Bans::new(bans.file, Duration::from_secs(bans.refresh)));
+        let refresh = Duration::from_secs(bans.refresh);
+        let sessions = builder.sessions.clone();
+        let bans = Arc::new(Bans::new(bans.file, refresh, sessions));
         builder.services.push(bans.clone());
         builder.bans = Some(bans);
     }
+    let connections = config.connection_limits.as_ref().map(|l| l.total);
     if let Some(limits) = config.connection_limits {
         let limits = connection_limits(limits).context("connection-limits")?;
         builder.connections = Some(Arc::new(limits));
+    }
+    let has_proxy_log = config.proxy_log.is_some();
+    if let Some(log) = config.proxy_log {
+        let writer = LogWriter::new("proxy-log", log.output_file.as_deref(), &metrics);
+        builder.proxy_log = Some(ProxyLog {
+            writer: Arc::new(writer.context("proxy-log: can't open output-file")?),
+            format: log_format(log.output_format),
+        });
     }
     if let Some(lock) = config.device_lock {
         ensure!(
@@ -100,7 +140,16 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             "device-lock: devices and ttl must not be 0"
         );
         let ttl = Duration::from_secs(lock.ttl.into());
-        let devices = Arc::new(DeviceLock::new(lock.devices, ttl));
+        let mut devices = DeviceLock::new(lock.devices, ttl);
+        let has_report = lock.report.is_some();
+        if let Some(report) = lock.report {
+            let report = device_report(report, &metrics).context("device-lock.report")?;
+            devices = devices.with_report(report);
+        }
+        let devices = Arc::new(devices);
+        if has_report {
+            builder.services.push(devices.clone());
+        }
         if let Some(token) = lock.reset_token {
             let token = from_environment(token, |name| std::env::var(name).ok())
                 .context("device-lock: reset-token")?;
@@ -142,7 +191,28 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         );
         let refresh = Duration::from_secs(tenants.refresh);
         let (map, suspended) = (tenants.map, tenants.suspended_map);
-        let tenants = Arc::new(Tenants::new(&tenants.zone, map, suspended, refresh));
+        let source = tenants.source.map(|source| {
+            let options = tenant_source::Options {
+                url: from_environment(source.url, |name| std::env::var(name).ok())?,
+                key: from_environment(source.key, |name| std::env::var(name).ok())?,
+                interval: Duration::from_secs(source.interval),
+                max_shrink: source.max_shrink,
+                time_zone: source.time_zone,
+            };
+            tenant_source::Source::new(options, &metrics)
+        });
+        let source = source.transpose().context("tenants.source")?;
+        let zone = &tenants.zone;
+        let tenants = Tenants::new(
+            zone,
+            map,
+            suspended,
+            refresh,
+            source,
+            &metrics,
+            builder.sessions.clone(),
+        );
+        let tenants = Arc::new(tenants);
         builder.services.push(tenants.clone());
         builder.tenants = Some(tenants);
     }
@@ -160,15 +230,58 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.resolver(&id)?;
     }
 
+    builder.passes = passes(config.passes, &config.listeners, &builder)?;
+    if let Some(passes) = &builder.passes {
+        builder.services.push(passes.clone());
+    }
+
     let mut listeners = Vec::new();
     let mut admin = Vec::new();
+    let mut sni_proxies = Vec::new();
+    let mut http_proxies = Vec::new();
+    let mut socks_proxies = Vec::new();
     for (id, listener) in config.listeners {
         let context = format!("listener {id:?}");
-        if let Err(error) = add_listener(id, listener, &mut builder, &mut listeners, &mut admin) {
-            return Err(error.context(context));
-        }
+        let result = match listener {
+            config::Listener::SniProxy {
+                address,
+                additional_ports,
+                allowed_net,
+                routes,
+                subscribers,
+            } => sni_routes(routes, &mut builder).and_then(|routes| {
+                let address = address.with_default(443);
+                let mut listener = builder.proxy(id, address, allowed_net);
+                listener.additional_ports = additional_ports;
+                let mut proxy = SniProxy::new(listener, routes);
+                if let (Some(_), Some(passes)) = (subscribers, &builder.passes) {
+                    ensure!(
+                        proxy.routes.iter().any(|r| !matches!(r.names, Names::All)),
+                        "subscribers has no effect without a route with names or bd-route"
+                    );
+                    proxy = proxy.with_passes(passes.clone(), &builder.metrics);
+                }
+                sni_proxies.push(proxy);
+                Ok(())
+            }),
+            config::Listener::HttpProxy(proxy) => forward_proxy(id, proxy, 3128, &mut builder)
+                .map(|options| http_proxies.push(HttpProxy(options))),
+            config::Listener::Socks5(proxy) => forward_proxy(id, proxy, 1080, &mut builder)
+                .map(|options| socks_proxies.push(Socks5(options))),
+            listener => add_listener(id, listener, &mut builder, &mut listeners, &mut admin),
+        };
+        result.context(context)?;
     }
-    ensure!(!listeners.is_empty(), "no DNS listeners are configured");
+    let has_proxies =
+        !sni_proxies.is_empty() || !http_proxies.is_empty() || !socks_proxies.is_empty();
+    ensure!(
+        !listeners.is_empty() || has_proxies,
+        "no listeners for DNS and no proxies are configured"
+    );
+    ensure!(
+        !has_proxy_log || has_proxies,
+        "[proxy-log] has no effect without a proxy"
+    );
     ensure!(
         builder.tenants.is_none() || listeners.iter().any(|l| l.tenants.is_some()),
         "[tenants] has no effect without a listener with tenant-from-sni"
@@ -192,11 +305,11 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             address: listener.address.to_string(),
         });
         let (listeners, upstreams) = (endpoints.collect(), builder.upstreams);
-        let api = Arc::new(Api::new(
+        let api = Arc::new(Panel::new(
             token, origins, history, metrics, listeners, upstreams,
         ));
         for listener in &mut admin {
-            listener.api = Some(api.clone());
+            listener.panel = Some(api.clone());
         }
     }
     let connects_directly = |transport: &Transport| match transport {
@@ -206,15 +319,84 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
     };
     ensure!(
         builder.connections.is_none()
+            || has_proxies
             || listeners
                 .iter()
                 .any(|l| l.tenants.is_some() || connects_directly(&l.transport)),
         "[connection-limits] has no effect: clients only come over UDP or through a proxy"
     );
+    // Those of proxies need another one for the site.
+    let files = if has_proxies { 2 } else { 1 };
     Ok(Pipeline {
+        max_files: connections.map(|total| files * u64::from(total) + OTHER_FILES),
         listeners,
         admin,
+        sni_proxies,
+        http_proxies,
+        socks_proxies,
         services: builder.services,
+    })
+}
+
+fn passes(
+    options: Option<config::Passes>,
+    listeners: &BTreeMap<String, config::Listener>,
+    builder: &Builder,
+) -> anyhow::Result<Option<Arc<Passes>>> {
+    let modes = listeners
+        .iter()
+        .filter_map(|(id, listener)| match listener {
+            config::Listener::SniProxy { subscribers, .. } => Some((id, (*subscribers)?)),
+            _ => None,
+        });
+    let modes: Vec<_> = modes.collect();
+    let Some((_, mode)) = modes.first().copied() else {
+        ensure!(
+            options.is_none(),
+            "[passes] has no effect without an SNI proxy with subscribers"
+        );
+        return Ok(None);
+    };
+    if let Some((id, _)) = modes.iter().find(|(_, other)| *other != mode) {
+        bail!("listener {id:?}: subscribers must be the same for all SNI proxies that have it");
+    }
+    let tenants = builder.tenants.clone();
+    let tenants = tenants.context("subscribers needs [tenants]")?;
+    let config::Passes { ttl, file } = options.unwrap_or_default();
+    ensure!(ttl > 0, "passes: ttl must not be 0");
+    let ttl = Duration::from_secs(ttl.into());
+    Ok(Some(Arc::new(Passes::new(tenants, mode, ttl, file))))
+}
+
+fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result<Control> {
+    let key = |key: String| {
+        let key = from_environment(key, |name| std::env::var(name).ok())?;
+        ensure!(
+            key.len() >= control::MIN_KEY,
+            "a key needs at least {} characters, such as those from: openssl rand -hex 32",
+            control::MIN_KEY
+        );
+        Ok(key)
+    };
+    let read_key = api.read_key.map(key).transpose().context("read-key")?;
+    let key = key(api.key).context("key")?;
+    ensure!(
+        read_key.as_ref() != Some(&key),
+        "key and read-key must be different"
+    );
+    Ok(Control {
+        key,
+        read_key,
+        tenants: builder.tenants.clone(),
+        bans: builder.bans.clone(),
+        lists: builder.managed_lists.clone(),
+        bd: builder.bd_lists.as_ref().map(|(_, lists)| lists.clone()),
+        device_lock: builder.device_lock.clone(),
+        passes: builder.passes.clone(),
+        sessions: builder.sessions.clone(),
+        metrics: builder.metrics.clone(),
+        started: Timestamp::now(),
+        denied: builder.metrics.counter(&format!("listener.{id}.denied")),
     })
 }
 
@@ -266,7 +448,7 @@ fn add_listener(
             sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Tcp {
                 proxy_protocol,
-                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                tls: Some(builder.tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: None,
             };
             (address.with_default(853), resolver, allowed_net, transport)
@@ -280,7 +462,8 @@ fn add_listener(
             mutual_tls,
             ca,
         } => {
-            let transport = Transport::Dtls(tls_files(server_crt, server_key, mutual_tls, ca)?);
+            let transport =
+                Transport::Dtls(builder.tls_files(server_crt, server_key, mutual_tls, ca)?);
             (address.with_default(853), resolver, allowed_net, transport)
         }
         config::Listener::Doq {
@@ -296,7 +479,7 @@ fn add_listener(
         } => {
             sni = (tenant_from_sni, inactive_resolver);
             let transport = Transport::Quic {
-                tls: tls_files(server_crt, server_key, mutual_tls, ca)?,
+                tls: builder.tls_files(server_crt, server_key, mutual_tls, ca)?,
                 http: None,
             };
             (address.with_default(853), resolver, allowed_net, transport)
@@ -319,7 +502,9 @@ fn add_listener(
             ensure!(!no_tls || !tenant_from_sni, "tenant-from-sni needs TLS");
             sni = (tenant_from_sni, inactive_resolver);
             let tls = match (no_tls, server_crt, server_key) {
-                (false, Some(cert), Some(key)) => Some(tls_files(cert, key, mutual_tls, ca)?),
+                (false, Some(cert), Some(key)) => {
+                    Some(builder.tls_files(cert, key, mutual_tls, ca)?)
+                }
                 (true, None, None) if !mutual_tls && ca.is_none() => None,
                 (true, ..) => bail!("no-tls can't be used with a certificate, ca or mutual-tls"),
                 (false, ..) => bail!("server-crt and server-key are needed, or no-tls"),
@@ -382,7 +567,7 @@ fn add_listener(
             let odoh = Odoh { target, proxy };
             let transport = Transport::Tcp {
                 proxy_protocol: false,
-                tls: Some(tls_files(server_crt, server_key, mutual_tls, ca)?),
+                tls: Some(builder.tls_files(server_crt, server_key, mutual_tls, ca)?),
                 http: Some(Http::oblivious(&id, odoh, &metrics)),
             };
             (address.with_default(443), resolver, allowed_net, transport)
@@ -392,23 +577,34 @@ fn add_listener(
             allowed_net,
             server_crt,
             server_key,
+            api,
         } => {
             let tls = match (server_crt, server_key) {
-                (Some(cert), Some(key)) => Some(tls_files(cert, key, false, None)?),
+                (Some(cert), Some(key)) => Some(builder.tls_files(cert, key, false, None)?),
                 (None, None) => None,
                 _ => bail!("both server-crt and server-key are needed, or neither"),
             };
+            let address = address.with_default(443);
+            let control = api.map(|api| control(&id, api, builder)).transpose();
+            let control = control.context("api")?;
+            if control.is_some() && tls.is_none() && !address.ip().is_loopback() {
+                warn!(listener = %id, "others may see the key of the API: there is no server-crt");
+            }
             admin.push(AdminListener {
                 id,
-                address: address.with_default(443),
+                address,
                 allowed_net,
                 tls,
                 metrics,
                 reset: builder.reset.clone(),
-                api: None,
+                control,
+                panel: None,
             });
             return Ok(());
         }
+        config::Listener::SniProxy { .. }
+        | config::Listener::HttpProxy(_)
+        | config::Listener::Socks5(_) => unreachable!("they don't answer queries"),
     };
     let tenants = match sni {
         (false, None) => None,
@@ -420,6 +616,7 @@ fn add_listener(
                 .clone()
                 .context("tenant-from-sni needs [tenants]")?,
             inactive: builder.resolver(&inactive)?,
+            passes: builder.passes.clone(),
         }),
     };
     listeners.push(Listener {
@@ -427,6 +624,7 @@ fn add_listener(
         bans: builder.bans.clone(),
         connections: builder.connections.clone(),
         device_lock: builder.device_lock.clone(),
+        sessions: builder.sessions.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
         history: builder.history.clone(),
@@ -437,6 +635,138 @@ fn add_listener(
         transport,
     });
     Ok(())
+}
+
+fn device_report(report: config::DeviceReport, metrics: &Metrics) -> anyhow::Result<Report> {
+    let url = from_environment(report.url, |name| std::env::var(name).ok())?;
+    let key = from_environment(report.key, |name| std::env::var(name).ok())?;
+    let interval = Duration::from_secs(report.interval);
+    Report::new(&url, &key, interval, metrics)
+}
+
+fn log_format(format: config::LogFormat) -> LogFormat {
+    match format {
+        config::LogFormat::Text => LogFormat::Text,
+        config::LogFormat::Json => LogFormat::Json,
+    }
+}
+
+fn forward_proxy(
+    id: String,
+    proxy: config::ForwardProxy,
+    default_port: u16,
+    builder: &mut Builder,
+) -> anyhow::Result<forward_proxy::Options> {
+    let mut users = Users::default();
+    for (user, number) in proxy.users.iter().flatten().zip(1..) {
+        let user = from_environment(user.clone(), |name| std::env::var(name).ok());
+        user.and_then(|user| users.add(&user))
+            .with_context(|| format!("user {number}"))?;
+    }
+    let is_empty = proxy.users.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "users is empty");
+    let networks = proxy.allowed_net.unwrap_or_default();
+    // Others would use it for attacks, which seem to come from this server.
+    let is_open = networks.is_empty() || networks.iter().any(|net| net.prefix_len() == 0);
+    ensure!(
+        proxy.users.is_some() || !is_open,
+        "users or an allowed-net are needed, or anyone could use this server for any site"
+    );
+    let is_empty = proxy.names.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "names is empty");
+    let names = proxy.names.iter().flatten().map(|n| NamePattern::parse(n));
+    let is_empty = proxy.ports.as_ref().is_some_and(Vec::is_empty);
+    ensure!(!is_empty, "ports is empty");
+    let address = proxy.address.with_default(default_port);
+    let mut listener = builder.proxy(id, address, networks);
+    listener.any_site = true;
+    Ok(forward_proxy::Options {
+        listener,
+        users,
+        names: names.collect::<anyhow::Result<_>>()?,
+        ports: proxy.ports.unwrap_or_default(),
+        resolver: builder.resolver(&proxy.resolver)?,
+    })
+}
+
+fn sni_routes(
+    routes: Vec<config::SniRoute>,
+    builder: &mut Builder,
+) -> anyhow::Result<Vec<sni_proxy::Route>> {
+    ensure!(!routes.is_empty(), "routes is empty");
+    let last = routes.len();
+    let routes = routes.into_iter().zip(1..).map(|(route, number)| {
+        let route = sni_route(route, builder).with_context(|| format!("route {number}"))?;
+        ensure!(
+            !matches!(route.names, Names::All) || number == last,
+            "route {number} has no names, so those after it have no effect"
+        );
+        Ok(route)
+    });
+    routes.collect()
+}
+
+fn sni_route(route: config::SniRoute, builder: &mut Builder) -> anyhow::Result<sni_proxy::Route> {
+    let log = route.log;
+    let names = match (route.names, route.bd_route) {
+        (Some(_), Some(_)) => bail!("either names or bd-route, not both"),
+        (None, None) => Names::All,
+        (Some(names), None) => {
+            ensure!(!names.is_empty(), "names is empty");
+            let names = names.iter().map(|name| NamePattern::parse(name));
+            Names::These(names.collect::<anyhow::Result<_>>()?)
+        }
+        (None, Some(name)) => {
+            let lists = builder.bd_lists.as_ref();
+            let (_, lists) = lists.context("bd-route: there is no bd-domain-list with routes")?;
+            Names::Bd {
+                domains: builder.bd_domains.clone(),
+                route: lists
+                    .find_route(&name)
+                    .with_context(|| format!("bd-route: {name:?}"))?,
+                own_names: builder.own_names.clone(),
+            }
+        }
+    };
+    let has_names = !matches!(names, Names::All);
+    let servers = match (route.resolver, route.servers) {
+        (Some(resolver), None) => {
+            // Clients choose where it connects to.
+            ensure!(has_names, "names or bd-route are needed with a resolver");
+            ensure!(
+                route.balance.is_none() && !route.proxy_protocol,
+                "balance and proxy-protocol only work with servers"
+            );
+            let target = sni_proxy::Target::Site(builder.resolver(&resolver)?);
+            return Ok(sni_proxy::Route { names, target, log });
+        }
+        (None, Some(servers)) => servers,
+        _ => bail!("either a resolver or servers are needed"),
+    };
+    ensure!(!servers.is_empty(), "servers is empty");
+    let servers = servers.into_iter().zip(1..).map(|(server, number)| {
+        let server = from_environment(server, |name| std::env::var(name).ok());
+        let server = server.and_then(|server| sni_proxy::Server::parse(&server));
+        server.with_context(|| format!("server {number}"))
+    });
+    let servers: Vec<_> = servers.collect::<anyhow::Result<_>>()?;
+    if servers.iter().any(|server| server.is_proxy()) {
+        ensure!(
+            has_names,
+            "names or bd-route are needed for an HTTP or SOCKS5 proxy"
+        );
+        ensure!(
+            !route.proxy_protocol,
+            "proxy-protocol doesn't work with an HTTP or SOCKS5 proxy"
+        );
+    }
+    let balance = match route.balance {
+        None | Some(config::Balance::FailBack) => sni_proxy::Balance::FailBack,
+        Some(config::Balance::RoundRobin) => sni_proxy::Balance::RoundRobin,
+    };
+    let servers = sni_proxy::Servers::new(servers, balance, route.proxy_protocol);
+    let target = sni_proxy::Target::Servers(servers);
+    Ok(sni_proxy::Route { names, target, log })
 }
 
 /// Reads a seed that is written in hexadecimal.
@@ -476,23 +806,6 @@ fn connection_limits(limits: config::ConnectionLimits) -> anyhow::Result<Connect
     Ok(ConnectionLimits::new(limits.total, address, tenant))
 }
 
-fn tls_files(
-    certificate: PathBuf,
-    key: PathBuf,
-    mutual_tls: bool,
-    ca: Option<PathBuf>,
-) -> anyhow::Result<TlsFiles> {
-    ensure!(
-        mutual_tls == ca.is_some(),
-        "mutual-tls and ca only work together"
-    );
-    Ok(TlsFiles {
-        certificate,
-        key,
-        client_ca: ca,
-    })
-}
-
 enum Node {
     Upstream(Box<Upstream>),
     Group(Box<Group>),
@@ -526,8 +839,17 @@ struct Builder {
     services: Vec<Arc<dyn Service>>,
     tenants: Option<Arc<Tenants>>,
     bans: Option<Arc<Bans>>,
+    managed_lists: Option<Arc<ManagedLists>>,
+    list_files: Vec<PathBuf>,
+    /// With the ID of the group that has them.
+    bd_lists: Option<(String, Arc<BdLists>)>,
+    bd_domains: Arc<BdDomains>,
+    /// Those of the managed lists. They count more than Bangladeshi names.
+    own_names: Arc<OwnNames>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
+    passes: Option<Arc<Passes>>,
+    sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
     history: Option<Arc<History>>,
     /// For the API.
@@ -535,10 +857,63 @@ struct Builder {
     metrics: Arc<Metrics>,
     /// Loading the certificates of the system takes a while, so only once.
     system_tls: Option<Arc<rustls::ClientConfig>>,
+    proxy_log: Option<ProxyLog>,
+    /// By their files, since listeners can share them.
+    certificates: HashMap<(PathBuf, PathBuf), Arc<Certificate>>,
 }
 
 impl Builder {
     /// The resolver with this ID, after building it and all that it uses.
+    fn tls_files(
+        &mut self,
+        certificate: PathBuf,
+        key: PathBuf,
+        mutual_tls: bool,
+        ca: Option<PathBuf>,
+    ) -> anyhow::Result<TlsFiles> {
+        ensure!(
+            mutual_tls == ca.is_some(),
+            "mutual-tls and ca only work together"
+        );
+        let files = (certificate, key);
+        let certificate = match self.certificates.get(&files) {
+            Some(certificate) => certificate.clone(),
+            None => {
+                let (chain, key) = files.clone();
+                let certificate = Arc::new(Certificate::new(chain, key, &self.metrics));
+                self.services.push(certificate.clone());
+                self.certificates.insert(files, certificate.clone());
+                certificate
+            }
+        };
+        Ok(TlsFiles {
+            certificate,
+            client_ca: ca,
+        })
+    }
+
+    fn proxy(
+        &self,
+        id: String,
+        address: std::net::SocketAddr,
+        allowed_net: Vec<ipnet::IpNet>,
+    ) -> ProxyListener {
+        ProxyListener {
+            address,
+            additional_ports: Vec::new(),
+            allowed_net,
+            bans: self.bans.clone(),
+            connections: self.connections.clone(),
+            sessions: self.sessions.clone(),
+            timeouts: Timeouts::default(),
+            allow_private: false,
+            any_site: false,
+            metrics: ProxyMetrics::new(&id, &self.metrics),
+            log: self.proxy_log.clone(),
+            id,
+        }
+    }
+
     fn resolver(&mut self, id: &str) -> anyhow::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.built.get(id) {
             return Ok(resolver.clone());
@@ -815,6 +1190,7 @@ impl Builder {
                 allowlist_source,
                 allowlist,
                 allowlist_format,
+                lists_file,
                 edns0_ede,
             } => {
                 let sources =
@@ -828,21 +1204,108 @@ impl Builder {
                     true,
                 )
                 .context("allowlist")?;
+                let is_managed = lists_file.is_some();
+                ensure!(is_managed || !sources.is_empty(), "there is no blocklist");
+                let has_allowlist = is_managed || !allowed.is_empty();
                 ensure!(
-                    !allowed.is_empty() || allowlist_resolver.is_none() && allowlist_refresh == 0,
+                    has_allowlist || allowlist_resolver.is_none() && allowlist_refresh == 0,
                     "there is no allowlist"
                 );
-                let mut allowlist = None;
-                if !allowed.is_empty() {
-                    allowlist = Some(self.lists(id, allowed, allowlist_refresh)?);
+                let blocklist = self.lists(id, sources, blocklist_refresh);
+                let allowlist = has_allowlist.then(|| self.lists(id, allowed, allowlist_refresh));
+                if let (Some(file), Some(allowlist)) = (lists_file, &allowlist) {
+                    self.list_file(&file)?;
+                    let refresh = match blocklist_refresh {
+                        0 => LISTS_REFRESH,
+                        refresh => refresh,
+                    };
+                    let refresh = Duration::from_secs(refresh);
+                    let (block, allow) = (blocklist.clone(), allowlist.clone());
+                    let own = self.own_names.clone();
+                    let lists = ManagedLists::new(file, refresh, block, allow, own);
+                    let lists = Arc::new(lists);
+                    self.services.push(lists.clone());
+                    ensure!(
+                        self.managed_lists.replace(lists).is_none(),
+                        "only one group can have a lists-file"
+                    );
                 }
                 let options = BlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
                     allowlist,
                     on_allowed: self.optional(allowlist_resolver)?,
                     error: extended_error(edns0_ede)?,
+                    names: is_managed.then(|| self.own_names.clone()),
+                    exempt: is_managed.then(|| self.bd_domains.clone()),
                 };
-                self.blocklist(id, &resolvers, sources, blocklist_refresh, options)?
+                self.blocklist(id, &resolvers, blocklist, options)?
+            }
+            Group::BdDomainList {
+                resolvers,
+                routes,
+                lists,
+                list_refresh,
+                names,
+                fallback_names,
+                lists_file,
+                same_list_as,
+            } => {
+                let next = self.resolver(&resolvers.0)?;
+                let mut targets = Vec::new();
+                if let Some(other) = same_list_as {
+                    ensure!(
+                        routes.is_empty()
+                            && lists.is_empty()
+                            && names.is_empty()
+                            && fallback_names.is_empty()
+                            && lists_file.is_none(),
+                        "with same-list-as, only resolvers can be set"
+                    );
+                    self.resolver(&other)?;
+                    let owner = self.bd_lists.as_ref().map(|(id, _)| id);
+                    ensure!(
+                        owner == Some(&other),
+                        "same-list-as: {other:?} isn't a bd-domain-list with routes"
+                    );
+                } else {
+                    ensure!(!routes.is_empty(), "routes or same-list-as is missing");
+                    ensure!(list_refresh > 0, "list-refresh must not be 0");
+                    for route in &routes {
+                        targets.push(self.resolver(route)?);
+                    }
+                    if let Some(file) = &lists_file {
+                        self.list_file(file)?;
+                    }
+                    let names = bd_names(names).context("names")?;
+                    let fallback = bd_names(fallback_names).context("fallback-names")?;
+                    let lists = lists.into_iter().map(|list| bd_lists::Configured {
+                        source: list.source,
+                        name: list.name,
+                        route: list.route,
+                    });
+                    let options = bd_lists::Options {
+                        file: lists_file,
+                        refresh: Duration::from_secs(list_refresh),
+                        routes,
+                        lists: lists.collect(),
+                        names,
+                        fallback,
+                    };
+                    let lists = Arc::new(BdLists::new(options, self.bd_domains.clone())?);
+                    self.services.push(lists.clone());
+                    ensure!(
+                        self.bd_lists.replace((id.to_owned(), lists)).is_none(),
+                        "only one bd-domain-list can have routes, others need same-list-as"
+                    );
+                }
+                Arc::new(BdDomainList::new(
+                    id,
+                    next,
+                    self.bd_domains.clone(),
+                    targets,
+                    self.own_names.clone(),
+                    &self.metrics,
+                ))
             }
             Group::OldBlocklist {
                 resolvers,
@@ -863,7 +1326,9 @@ impl Builder {
                 let source = source.into_iter().collect();
                 let sources = name_sources(id, blocklist, Some(format), source, false)?;
                 let options = BlocklistOptions::default();
-                self.blocklist(id, &resolvers, sources, refresh, options)?
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists = self.lists(id, sources, refresh);
+                self.blocklist(id, &resolvers, lists, options)?
             }
             Group::ResponseBlocklistIp {
                 resolvers,
@@ -884,7 +1349,8 @@ impl Builder {
                     blocklist_source,
                     location_db,
                 )?;
-                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh)?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists: Arc<NetworkLists> = self.lists(id, sources, blocklist_refresh);
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
                     filter,
@@ -914,7 +1380,8 @@ impl Builder {
                     sources.iter().all(|source| source.format != Format::Mac),
                     "answers have no hardware addresses to look for"
                 );
-                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh)?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
+                let lists: Arc<NameLists> = self.lists(id, sources, blocklist_refresh);
                 let options = ResponseBlocklistOptions {
                     on_match: self.optional(blocklist_resolver)?,
                     filter: false,
@@ -945,11 +1412,12 @@ impl Builder {
                     blocklist_source,
                     location_db,
                 )?;
+                ensure!(!sources.is_empty(), "there is no blocklist");
                 Arc::new(ClientBlocklist::new(
                     id,
                     self.resolver(&resolvers.0)?,
                     self.optional(blocklist_resolver)?,
-                    self.lists(id, sources, blocklist_refresh)?,
+                    self.lists(id, sources, blocklist_refresh),
                     use_ecs,
                     &self.metrics,
                 ))
@@ -1189,10 +1657,7 @@ impl Builder {
                 output_file,
             } => {
                 let next = self.resolver(&resolvers.0)?;
-                let format = match output_format {
-                    config::LogFormat::Text => LogFormat::Text,
-                    config::LogFormat::Json => LogFormat::Json,
-                };
+                let format = log_format(output_format);
                 let writer = LogWriter::new(id, output_file.as_deref(), &self.metrics)
                     .context("can't open output-file")?;
                 Arc::new(QueryLog::new(id, next, format, writer))
@@ -1270,28 +1735,34 @@ impl Builder {
     }
 
     /// Lists for this group, which are loaded when the server starts.
+    fn list_file(&mut self, file: &Path) -> anyhow::Result<()> {
+        ensure!(
+            self.list_files.iter().all(|other| other != file),
+            "each group needs a lists-file of its own"
+        );
+        self.list_files.push(file.to_owned());
+        Ok(())
+    }
+
     fn lists<T: List>(
         &mut self,
         id: &str,
         sources: Vec<Source<T::Format>>,
         refresh: u64,
-    ) -> anyhow::Result<Arc<Lists<T>>> {
-        ensure!(!sources.is_empty(), "there is no blocklist");
+    ) -> Arc<Lists<T>> {
         let refresh = (refresh > 0).then(|| Duration::from_secs(refresh));
         let lists = Arc::new(Lists::new(id, sources, refresh));
         self.services.push(lists.clone());
-        Ok(lists)
+        lists
     }
 
     fn blocklist(
         &mut self,
         id: &str,
         next: &Next,
-        sources: Vec<Source<Format>>,
-        refresh: u64,
+        lists: Arc<NameLists>,
         options: BlocklistOptions,
     ) -> anyhow::Result<Arc<dyn Resolver>> {
-        let lists = self.lists(id, sources, refresh)?;
         let next = self.resolver(&next.0)?;
         Ok(Arc::new(Blocklist::new(
             id,
@@ -1403,6 +1874,12 @@ fn inline<F>(id: &str, rules: Vec<String>, format: F) -> Source<F> {
         format,
         allow_failure: false,
     }
+}
+
+fn bd_names(names: Vec<String>) -> anyhow::Result<BdNames> {
+    let (names, invalid) = BdNames::parse(&(), names.iter().map(String::as_str))?;
+    ensure!(invalid == 0, "{invalid} of the names are invalid");
+    Ok(names)
 }
 
 fn name_sources(
@@ -1521,19 +1998,6 @@ fn cache_backend(backend: CacheBackend) -> anyhow::Result<Backend> {
     })
 }
 
-/// Replaces `${NAME}` by the value of that variable, and nothing else, so that
-/// secrets don't have to be in the configuration.
-fn from_environment(
-    text: String,
-    variable: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<String> {
-    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
-    let Some(name) = name else { return Ok(text) };
-    variable(name)
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("environment variable {name} is not set"))
-}
-
 fn response_code(number: u8) -> anyhow::Result<ResponseCode> {
     // Higher codes only exist in EDNS, which isn't used here.
     ensure!(number <= 15, "rcode {number} is not between 0 and 15");
@@ -1597,6 +2061,7 @@ mod tests {
         let pipeline = build(Config::parse(&text).unwrap()).unwrap();
         assert_eq!(pipeline.listeners.len(), 2);
         assert_eq!(pipeline.admin.len(), 1);
+        // One of them is the certificate. Both groups share the Bangladeshi names.
         assert_eq!(pipeline.services.len(), 7);
     }
 
@@ -1624,7 +2089,196 @@ mod tests {
         assert!(pipeline.listeners.iter().all(|l| l.bans.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.connections.is_some()));
         assert!(pipeline.listeners.iter().all(|l| l.device_lock.is_some()));
-        assert_eq!(pipeline.services.len(), 3);
+        // One of them is the certificate.
+        assert_eq!(pipeline.services.len(), 4);
+    }
+
+    #[test]
+    fn sni_proxy_example_is_valid() {
+        let text = include_str!("../../../examples/sni-proxy.toml");
+        let pipeline = build(Config::parse(text).unwrap()).unwrap();
+        assert_eq!(pipeline.sni_proxies.len(), 1);
+        assert_eq!(pipeline.sni_proxies[0].routes.len(), 4);
+        assert_eq!(pipeline.sni_proxies[0].listener.additional_ports, [20002]);
+    }
+
+    #[test]
+    fn listeners_share_certificates() {
+        let listener = |name: &str, files: &str| {
+            format!(
+                "[listeners.{name}]\nprotocol = 'dot'\naddress = ':0'\nresolver = 'b'\n\
+                 server-crt = '{files}.pem'\nserver-key = '{files}.key'\n"
+            )
+        };
+        let listeners = [listener("a", "x"), listener("b", "x"), listener("c", "y")];
+        let text = format!("{}[groups.b]\ntype = 'drop'", listeners.concat());
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
+        assert_eq!((pipeline.listeners.len(), pipeline.services.len()), (3, 2));
+        assert_eq!(pipeline.max_files, None);
+        let error = error(&format!("{text}\n[proxy-log]"));
+        assert!(error.contains("no effect without a proxy"), "{error}");
+        let text = format!("{text}\n[connection-limits]\ntotal = 1000");
+        let pipeline = build(Config::parse(&text).unwrap()).unwrap();
+        assert_eq!(pipeline.max_files, Some(1500));
+    }
+
+    #[test]
+    fn forward_proxies() {
+        let config = |options: &str| {
+            format!(
+                "[groups.b]\ntype = 'drop'\n\
+                 [listeners.p]\nprotocol = 'socks5'\naddress = ':0'\nresolver = 'b'\n{options}"
+            )
+        };
+        for options in [
+            "users = ['a:b']",
+            "allowed-net = ['192.0.2.0/24']",
+            "users = ['a:b', 'c:d']\nallowed-net = ['0.0.0.0/0']\nnames = ['.a.example']\nports = [443]",
+        ] {
+            let pipeline = build(Config::parse(&config(options)).unwrap()).unwrap();
+            assert_eq!(pipeline.socks_proxies.len(), 1);
+        }
+        for (options, expected) in [
+            ("", "users or an allowed-net are needed"),
+            ("allowed-net = []", "users or an allowed-net are needed"),
+            (
+                "allowed-net = ['::/0']",
+                "users or an allowed-net are needed",
+            ),
+            ("users = []", "users is empty"),
+            ("users = ['a:b', 'secret']", "user 2: must be"),
+            ("users = ['a:secret', 'a:b']", "there are two users \"a\""),
+            ("users = ['${NOT_SET_HERE}']", "NOT_SET_HERE is not set"),
+            ("users = ['a:b']\nnames = []", "names is empty"),
+            ("users = ['a:b']\nnames = ['a b']", "invalid name"),
+            ("users = ['a:b']\nports = []", "ports is empty"),
+        ] {
+            let error = error(&config(options));
+            assert!(error.contains(expected), "{options}: {error}");
+            assert!(!error.contains("secret"), "{options}: {error}");
+        }
+    }
+
+    #[test]
+    fn routes_of_sni_proxies() {
+        let config = |routes: &str| {
+            format!(
+                "{LISTENER}\n[groups.b]\ntype = 'drop'\n\
+                 [listeners.p]\naddress = ':0'\nprotocol = 'sni-proxy'\nroutes = [{routes}]"
+            )
+        };
+        let plain = "servers = ['192.0.2.1:443']";
+        let http = "servers = ['http://192.0.2.1:3128']";
+        let socks = "servers = ['socks5://192.0.2.1:1080']";
+        for (routes, expected) in [
+            (String::new(), "routes is empty"),
+            (format!("{{ names = [], {plain} }}"), "names is empty"),
+            (format!("{{ names = ['a b'], {plain} }}"), "invalid name"),
+            ("{ servers = [] }".into(), "servers is empty"),
+            (
+                "{ names = ['a.example'] }".into(),
+                "either a resolver or servers",
+            ),
+            (
+                format!("{{ resolver = 'b', {plain} }}"),
+                "either a resolver or servers",
+            ),
+            (
+                "{ resolver = 'b' }".into(),
+                "names or bd-route are needed with a resolver",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'x' }".into(),
+                "doesn't exist",
+            ),
+            (
+                "{ names = ['a.example'], resolver = 'b', proxy-protocol = true }".into(),
+                "only work with servers",
+            ),
+            (
+                "{ servers = ['a.example:443'] }".into(),
+                "server 1: must be",
+            ),
+            (
+                format!("{{ {plain} }}, {{ {plain} }}"),
+                "route 1 has no names",
+            ),
+            (
+                format!("{{ {http} }}"),
+                "names or bd-route are needed for an HTTP or SOCKS5 proxy",
+            ),
+            (
+                format!("{{ names = ['a.example'], proxy-protocol = true, {http} }}"),
+                "proxy-protocol doesn't work",
+            ),
+            (format!("{{ {socks} }}"), "needed for an HTTP or SOCKS5"),
+            (
+                format!("{{ names = ['a.example'], proxy-protocol = true, {socks} }}"),
+                "proxy-protocol doesn't work",
+            ),
+            (
+                format!("{{ names = ['a.example'], bd-route = 'b', {plain} }}"),
+                "not both",
+            ),
+            (
+                format!("{{ bd-route = 'b', {plain} }}"),
+                "there is no bd-domain-list",
+            ),
+        ] {
+            let error = error(&config(&routes));
+            assert!(error.contains(expected), "{routes}: {error}");
+        }
+        let bd = "[groups.bd]\ntype = 'bd-domain-list'\nresolvers = ['b']\nroutes = ['b', 'c']\n\
+                  [groups.c]\ntype = 'drop'\n";
+        let routes = |last: &str| {
+            let route = "{ bd-route = 'b', resolver = 'b' }";
+            format!("{bd}{}", config(&format!("{route}, {{ {last}, {socks} }}")))
+        };
+        assert!(build(Config::parse(&routes("bd-route = 'c'")).unwrap()).is_ok());
+        let error = error(&routes("bd-route = 'bd'"));
+        assert!(error.contains("isn't one of the routes: b, c"), "{error}");
+        let limits = "[connection-limits]\ntotal = 1\n";
+        let text = format!("{}\n{limits}", config(&format!("{{ {plain} }}")));
+        assert!(build(Config::parse(&text).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn rejects_subscribers_without_effect() {
+        const TENANTS: &str = "[tenants]\nzone = 'dns.test'\nmap = 'm'\nsuspended-map = 's'\n\
+            [listeners.dot]\naddress = ':0'\nprotocol = 'dot'\nresolver = 'b'\n\
+            tenant-from-sni = true\ninactive-resolver = 'b'\n\
+            server-crt = 'c'\nserver-key = 'k'\n[groups.b]\ntype = 'drop'\n";
+        let proxy = |id: &str, options: &str| {
+            format!("[listeners.{id}]\naddress = ':0'\nprotocol = 'sni-proxy'\n{options}\n")
+        };
+        let routes = "routes = [{ names = ['.a.example'], servers = ['192.0.2.1'] }]\n";
+        let log = proxy("p", &format!("{routes}subscribers = 'log'"));
+        let valid = format!("{TENANTS}{log}[passes]\nttl = 60\nfile = 'f'");
+        assert!(build(Config::parse(&valid).unwrap()).is_ok());
+        let everything = "routes = [{ servers = ['192.0.2.1'] }]\nsubscribers = 'log'";
+        let enforce = proxy("q", &format!("{routes}subscribers = 'enforce'"));
+        for (text, expected) in [
+            (
+                format!("{TENANTS}{}[passes]", proxy("p", routes)),
+                "[passes] has no effect",
+            ),
+            (
+                format!("{TENANTS}{log}[passes]\nttl = 0"),
+                "ttl must not be 0",
+            ),
+            (
+                format!("{TENANTS}{}", proxy("p", everything)),
+                "without a route with names",
+            ),
+            (format!("{TENANTS}{log}{enforce}"), "must be the same"),
+            (
+                format!("{LISTENER}\n[groups.b]\ntype = 'drop'\n{log}"),
+                "needs [tenants]",
+            ),
+        ] {
+            let error = error(&text);
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 
     #[test]
@@ -1757,6 +2411,92 @@ mod tests {
             ("[bans]\nfile = 'f'", "protocol = 'udp'"),
         ] {
             build(Config::parse(&config(tables, listener)).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_bd_lists() {
+        const BD: &str = "[groups.bd]\ntype = 'bd-domain-list'\nresolvers = ['b']\n";
+        const OTHER: &str = "[groups.a]\ntype = 'bd-domain-list'\nresolvers = ['b']\n";
+        let build = |groups: &str| {
+            let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
+            let group = "[groups.b]\ntype = 'drop'\n";
+            Config::parse(&format!("{listener}{group}{groups}")).and_then(super::build)
+        };
+        let valid = format!("{BD}routes = ['b']\n{OTHER}same-list-as = 'bd'");
+        assert!(build(&valid).is_ok());
+        let web = "https://a.example/";
+        for (groups, expected) in [
+            (BD.to_owned(), "routes or same-list-as"),
+            (format!("{BD}routes = ['x']"), "\"x\" doesn't exist"),
+            (
+                format!("{BD}routes = ['b']\nnames = ['bd']"),
+                "1 of the names",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlist-refresh = 0"),
+                "list-refresh",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlists = [{{ source = 'http://a.example' }}]"),
+                "https://",
+            ),
+            (
+                format!("{BD}routes = ['b']\nlists = [{{ source = '{web}', route = 'c' }}]"),
+                "isn't in routes",
+            ),
+            (
+                format!(
+                    "{BD}routes = ['b']\nlists = [{{ source = '{web}' }}, {{ source = '{web}' }}]"
+                ),
+                "twice",
+            ),
+            (format!("{BD}same-list-as = 'b'"), "isn't a bd-domain-list"),
+            (format!("{BD}same-list-as = 'bd'"), "loop"),
+            (
+                format!("{BD}same-list-as = 'a'\nnames = ['.bd']\n{OTHER}routes = ['b']"),
+                "only resolvers",
+            ),
+            (
+                format!("{BD}routes = ['b']\n{OTHER}routes = ['b']"),
+                "only one",
+            ),
+            (
+                format!(
+                    "{BD}routes = ['b']\nlists-file = 'f'\n[groups.c]\ntype = 'blocklist-v2'\n\
+                     resolvers = ['b']\nlists-file = 'f'"
+                ),
+                "of its own",
+            ),
+        ] {
+            let error = format!("{:#}", build(&groups).err().unwrap());
+            assert!(error.contains(expected), "{groups}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_weak_keys_of_the_admin_api() {
+        let build = |api: &str| {
+            let listener = "[listeners.a]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n";
+            let group = "[groups.b]\ntype = 'drop'\n";
+            let admin = "[listeners.c]\naddress = '127.0.0.1:0'\nprotocol = 'admin'\napi = ";
+            Config::parse(&format!("{listener}{group}{admin}{{ {api} }}")).and_then(super::build)
+        };
+        let (first, second) = ("a".repeat(32), "b".repeat(32));
+        assert!(build(&format!("key = '{first}', read-key = '{second}'")).is_ok());
+        for (api, expected) in [
+            ("key = ''".to_owned(), "at least 32"),
+            (format!("key = '{}'", "a".repeat(31)), "at least 32"),
+            (format!("key = '{first}', read-key = 'b'"), "read-key"),
+            (
+                format!("key = '{first}', read-key = '{first}'"),
+                "different",
+            ),
+            ("key = '${RDNS_NOT_SET}'".to_owned(), "RDNS_NOT_SET"),
+            (format!("read-key = '{first}'"), "key"),
+        ] {
+            let error = format!("{:#}", build(&api).err().unwrap());
+            assert!(error.contains(expected), "{api}: {error}");
         }
     }
 
@@ -1896,7 +2636,7 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_configuration() {
-        assert!(error("").contains("no DNS listeners"));
+        assert!(error("").contains("no listeners"));
         assert!(error(LISTENER).contains("doesn't exist"));
         for (group, expected) in [
             ("type = 'static-responder'\nrcode = 16", "rcode 16"),
@@ -1989,6 +2729,11 @@ mod tests {
             let error = error(&text);
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let lists = "type = 'blocklist-v2'\nresolvers = ['c']\nlists-file = '/data/lists.json'";
+        let other = lists.replace("lists.json", "other.json");
+        let both = format!("[groups.b]\n{lists}\n[groups.d]\n{other}");
+        let end = "[groups.c]\ntype = 'static-responder'";
+        assert!(error(&format!("{LISTENER}\n{both}\n{end}")).contains("only one group"));
         let twice = "[groups.b]\ntype = 'static-responder'\n[routers.b]\nroutes = []";
         assert!(error(&format!("{LISTENER}\n{twice}")).contains("more than once"));
     }
