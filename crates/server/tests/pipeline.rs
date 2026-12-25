@@ -11,6 +11,7 @@ use rdns_core::reply;
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use routedns_rs::config::Config;
 use routedns_rs::pipeline::{self, Pipeline};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -290,20 +291,20 @@ async fn combines_groups() {
     assert_eq!(after, before, "it came from the file");
 }
 
-/// What a dashboard sees of the queries.
+/// What the panel sees after someone has signed in.
 #[tokio::test]
-async fn api_explains_queries() {
+async fn the_panel_explains_queries() {
     let up = upstream(1).await;
-    let token = "0123456789abcdef0123456789abcdef";
+    let file = std::env::temp_dir().join(format!("rdns-test-panel-{}.db", std::process::id()));
     let text = format!(
         r#"
-        [api]
-        token = "{token}"
+        [panel]
+        file = {file:?}
         origins = ["https://panel.example.com"]
 
         [listeners]
         tcp = {{ protocol = "tcp", address = "127.0.0.1:0", resolver = "limit", proxy-protocol = true }}
-        admin = {{ protocol = "admin", address = "127.0.0.1:0" }}
+        admin = {{ protocol = "admin", address = "127.0.0.1:0", panel = true }}
 
         [resolvers]
         up = {{ protocol = "tcp", address = "{}" }}
@@ -322,11 +323,32 @@ async fn api_explains_queries() {
     let url = format!("http://{}/api/v1/", admin.local_addr().unwrap());
     tokio::spawn(admin.serve(shutdown.clone()));
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = async |path: &str, body: serde_json::Value| {
+        let request = http.post(format!("{url}{path}")).body(body.to_string());
+        let text = request.send().await.unwrap().text().await.unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let code = routedns_rs::accounts::reset(&file).unwrap();
+    let account = json!({ "name": "me", "password": "correct horse", "setup_code": code });
+    assert_eq!(
+        post("login/setup", account.clone()).await["token"]
+            .as_str()
+            .unwrap()
+            .len(),
+        43
+    );
+    assert!(
+        post("login/setup", account).await["error"].is_string(),
+        "only once"
+    );
+    let login = json!({ "name": "me", "password": "correct horse" });
+    let session = post("login", login).await["token"].clone();
+    let token = session.as_str().unwrap();
     let get = async |path: &str| {
         let request = http.get(format!("{url}{path}")).bearer_auth(token);
         request.send().await.unwrap()
     };
-    let json = async |path: &str| -> serde_json::Value {
+    let get_json = async |path: &str| -> serde_json::Value {
         let text = get(path).await.text().await.unwrap();
         serde_json::from_str(&text).unwrap()
     };
@@ -335,6 +357,10 @@ async fn api_explains_queries() {
         (http.get(format!("{url}status")), 401),
         (http.get(format!("{url}status")).bearer_auth("wrong"), 401),
         (http.get(format!("{url}other")), 401),
+        (http.get(format!("{url}login")), 200),
+        (http.get(format!("{url}account")), 401),
+        (http.get(format!("{url}account")).bearer_auth(token), 200),
+        (http.get(format!("{url}account/a")).bearer_auth(token), 404),
         (http.get(format!("{url}other")).bearer_auth(token), 404),
         (http.post(format!("{url}stats")).bearer_auth(token), 405),
         (http.get(format!("{url}stats?a=b")).bearer_auth(token), 400),
@@ -357,7 +383,7 @@ async fn api_explains_queries() {
         let origin = allowed.then_some(origin.as_bytes());
         let header = |name| headers.get(name).map(|value| value.as_bytes());
         assert_eq!(header("access-control-allow-origin"), origin);
-        let expected = (status == 204).then_some(&b"authorization"[..]);
+        let expected = (status == 204).then_some(&b"authorization, content-type"[..]);
         assert_eq!(header("access-control-allow-headers"), expected);
         assert_eq!(header("vary"), Some(&b"origin"[..]));
     }
@@ -383,7 +409,7 @@ async fn api_explains_queries() {
     )
     .await;
 
-    let queries = json("queries").await;
+    let queries = get_json("queries").await;
     let queries = queries["queries"].as_array().unwrap();
     let seen: Vec<_> = queries
         .iter()
@@ -418,13 +444,13 @@ async fn api_explains_queries() {
     let data: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(data, queries[2]);
 
-    let page = json("queries?limit=2").await;
+    let page = get_json("queries?limit=2").await;
     assert_eq!(page["next"], 4);
-    let page = json("queries?limit=3&before=4").await;
+    let page = get_json("queries?limit=3&before=4").await;
     assert_eq!(page["queries"].as_array().unwrap().len(), 3);
     assert_eq!(page["next"], serde_json::Value::Null);
 
-    let statistics = json("stats?hours=1&top=1").await;
+    let statistics = get_json("stats?hours=1&top=1").await;
     let total = &statistics["total"];
     for (field, expected) in [
         ("queries", 5),
@@ -440,12 +466,22 @@ async fn api_explains_queries() {
     );
     assert_eq!(statistics["top"]["clients"][0]["count"], 4);
 
-    let upstreams = json("upstreams").await;
+    let upstreams = get_json("upstreams").await;
     let upstream = &upstreams["upstreams"][0];
     assert_eq!(upstream["protocol"], "tcp");
     assert_eq!(upstream["queries"], 2);
     assert_eq!(upstream["responses"]["NXDOMAIN"], 1);
-    let status = json("status").await;
+    let status = get_json("status").await;
     assert_eq!(status["listeners"][0]["id"], "tcp");
-    assert_eq!(status["history"], 10_000);
+    let kept = json!({ "queries": 1_000_000, "days": 30 });
+    assert_eq!(status["history"], kept);
+
+    let request = http
+        .delete(format!("{url}account/session"))
+        .bearer_auth(token);
+    assert_eq!(request.send().await.unwrap().status(), 200);
+    assert_eq!(get("status").await.status(), 401);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+    }
 }

@@ -1,304 +1,245 @@
-//! The API for a dashboard. It only reads.
+//! Lets people use the admin API from the website of the panel: who may sign
+//! in, and what browsers need for it.
 
-use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
-use http_body_util::channel::{Channel, Sender};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use anyhow::ensure;
+use async_trait::async_trait;
+use hyper::body::Incoming;
 use hyper::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN, VARY,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, HeaderMap, HeaderValue, ORIGIN, VARY,
 };
-use hyper::{HeaderMap, Method, Response, StatusCode, Uri};
-use jiff::Timestamp;
-use rdns_core::Status;
-use rdns_core::metrics::Metrics;
+use hyper::{Method, Response, StatusCode, Uri};
+use rdns_core::Service;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
 
-use crate::VERSION;
-use crate::admin::{is_same, json as json_response};
-use crate::history::{Entry, Filter, History, MAX_HOURS};
-
-const PREFIX: &str = "/api/v1/";
-const MAX_QUERIES: usize = 1000;
-const MAX_TOP: usize = 100;
-/// Proxies close a connection when nothing comes for a while.
-const HEARTBEAT: Duration = Duration::from_secs(15);
-
-pub(crate) type Body = BoxBody<Bytes, Infallible>;
+use crate::accounts::{Accounts, Refusal};
+use crate::admin::{Body, full};
+use crate::control::{error, read};
 
 pub struct Panel {
-    token: String,
+    /// Its websites
     origins: Vec<HeaderValue>,
-    pub(crate) history: Arc<History>,
-    metrics: Arc<Metrics>,
-    listeners: Vec<Endpoint>,
-    upstreams: Vec<Endpoint>,
-    started: (Timestamp, Instant),
+    accounts: Arc<Accounts>,
+    /// Hashing a password takes a lot of memory, so only one at a time.
+    turn: Semaphore,
 }
 
-/// Where this server takes queries, or sends them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    pub id: String,
-    pub protocol: &'static str,
-    pub address: String,
+/// Someone who is signed in.
+#[derive(Clone)]
+pub(crate) struct Session {
+    panel: Arc<Panel>,
+    token: Arc<str>,
 }
+
+impl Session {
+    pub(crate) async fn is_valid(&self) -> bool {
+        let (accounts, token) = (self.panel.accounts.clone(), self.token.clone());
+        let check = tokio::task::spawn_blocking(move || accounts.is_session(&token)).await;
+        let result = check.map_err(anyhow::Error::from).flatten();
+        result.unwrap_or_else(|error| {
+            warn!("can't check who is signed in: {error:#}");
+            false
+        })
+    }
+}
+
+type Answer = Result<Value, (StatusCode, String)>;
 
 impl Panel {
-    pub fn new(
-        token: String,
-        origins: Vec<HeaderValue>,
-        history: Arc<History>,
-        metrics: Arc<Metrics>,
-        listeners: Vec<Endpoint>,
-        upstreams: Vec<Endpoint>,
-    ) -> Self {
+    pub fn new(origins: Vec<HeaderValue>, accounts: Accounts) -> Self {
         Self {
-            token,
             origins,
-            history,
-            metrics,
-            listeners,
-            upstreams,
-            started: (Timestamp::now(), Instant::now()),
+            accounts: Arc::new(accounts),
+            turn: Semaphore::new(1),
         }
     }
 
-    /// `None` if this path isn't one of the API.
-    pub(crate) async fn respond(
-        self: &Arc<Self>,
-        method: &Method,
-        uri: &Uri,
-        headers: &HeaderMap,
-    ) -> Option<Response<Body>> {
-        let path = uri.path().strip_prefix(PREFIX)?;
-        let origin = headers.get(ORIGIN);
-        let origin = origin.filter(|origin| self.origins.contains(origin));
-        // Browsers ask without the token whether they may send it.
-        let is_preflight = method == Method::OPTIONS && origin.is_some();
-        let mut response = if is_preflight {
-            let mut response = Response::new(full(String::new()));
-            *response.status_mut() = StatusCode::NO_CONTENT;
-            let headers = response.headers_mut();
-            let allowed = HeaderValue::from_static("authorization");
-            headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, allowed);
-            headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("7200"));
-            response
-        } else {
-            self.authorized(method, path, uri, headers).await
-        };
-        if !self.origins.is_empty() {
-            let headers = response.headers_mut();
-            headers.insert(VARY, HeaderValue::from_static("origin"));
-            if let Some(origin) = origin {
-                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
-            }
+    pub(crate) fn session(self: &Arc<Self>, token: &str) -> Session {
+        Session {
+            panel: self.clone(),
+            token: token.into(),
+        }
+    }
+
+    /// The answer if a browser asks whether it may send a request.
+    pub(crate) fn preflight(&self, method: &Method, headers: &HeaderMap) -> Option<Response<Body>> {
+        self.origin(headers).filter(|_| method == Method::OPTIONS)?;
+        let mut response = Response::new(full(String::new()));
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        for (name, value) in [
+            (ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type"),
+            (
+                ACCESS_CONTROL_ALLOW_METHODS,
+                "GET, POST, PUT, PATCH, DELETE",
+            ),
+            (ACCESS_CONTROL_MAX_AGE, "7200"),
+        ] {
+            let value = HeaderValue::from_static(value);
+            response.headers_mut().insert(name, value);
         }
         Some(response)
     }
 
-    async fn authorized(
-        self: &Arc<Self>,
-        method: &Method,
-        path: &str,
-        uri: &Uri,
-        headers: &HeaderMap,
-    ) -> Response<Body> {
-        let error = |status, text: &str| json_response(status, &json!({ "error": text }));
-        let token = headers.get(AUTHORIZATION).map(HeaderValue::as_bytes);
-        let token = token.and_then(|value| value.strip_prefix(b"Bearer "));
-        if !token.is_some_and(|token| is_same(token, self.token.as_bytes())) {
-            error(StatusCode::UNAUTHORIZED, "wrong or missing token")
-        } else if !matches!(
-            path,
-            "status" | "stats" | "queries" | "queries/live" | "upstreams"
-        ) {
-            error(StatusCode::NOT_FOUND, "not found")
-        } else if method != Method::GET {
-            error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
-        } else {
-            match self.answer(path, uri.query().unwrap_or_default()).await {
-                Ok(response) => response,
-                Err(problem) => error(StatusCode::BAD_REQUEST, &format!("{problem:#}")),
-            }
-        }
-    }
-
-    async fn answer(self: &Arc<Self>, path: &str, query: &str) -> anyhow::Result<Response<Body>> {
-        let parameters = Parameters::parse(path, query)?;
-        if path == "queries/live" {
-            return Ok(self.live(parameters.filter));
-        }
-        let (api, path) = (self.clone(), path.to_owned());
-        // Looking through everything can take a while.
-        let work = move || match path.as_str() {
-            "status" => api.status(),
-            "stats" => api.history.statistics(parameters.hours, parameters.top),
-            "upstreams" => api.upstreams(),
-            _ => api.queries(&parameters),
-        };
-        let body = tokio::task::spawn_blocking(work).await?;
-        Ok(json_response(StatusCode::OK, &body))
-    }
-
-    fn status(&self) -> Value {
-        let (since, started) = self.started;
-        let listeners = self.listeners.iter().map(Endpoint::to_json);
-        json!({
-            "version": VERSION,
-            "started": format!("{since:.0}"),
-            "uptime_seconds": started.elapsed().as_secs(),
-            "history": self.history.size(),
-            "listeners": listeners.collect::<Vec<_>>(),
-        })
-    }
-
-    fn queries(&self, parameters: &Parameters) -> Value {
-        let Parameters {
-            filter,
-            before,
-            limit,
-            ..
-        } = parameters;
-        let mut found = self.history.queries(filter, *before, limit + 1);
-        let has_more = found.len() > *limit;
-        found.truncate(*limit);
-        json!({
-            "queries": found.iter().map(|entry| entry.to_json()).collect::<Vec<_>>(),
-            // For the parameter `before`
-            "next": found.last().filter(|_| has_more).map(|entry| entry.id()),
-        })
-    }
-
-    fn upstreams(&self) -> Value {
-        let metrics = self.metrics.to_json();
-        let upstreams = self.upstreams.iter().map(|upstream| {
-            let metric = |name| metrics[format!("routedns.client.{}.{name}", upstream.id)].clone();
-            let mut upstream = upstream.to_json();
-            upstream["queries"] = metric("query");
-            upstream["responses"] = metric("response");
-            upstream["errors"] = metric("error");
-            upstream
-        });
-        json!({ "upstreams": upstreams.collect::<Vec<_>>() })
-    }
-
-    /// Sends queries as they are answered, as server-sent events.
-    fn live(&self, filter: Filter) -> Response<Body> {
-        let (sender, body) = Channel::new(16);
-        let entries = self.history.live();
-        // Ends when the client leaves, or with the server.
-        tokio::spawn(send_live(sender, entries, filter));
-        let mut response = Response::new(body.boxed());
+    /// Lets the pages of the panel see the response.
+    pub(crate) fn allow(&self, request: &HeaderMap, response: &mut Response<Body>) {
         let headers = response.headers_mut();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
-    }
-}
-
-async fn send_live(
-    mut sender: Sender<Bytes, Infallible>,
-    mut entries: tokio::sync::broadcast::Receiver<Arc<Entry>>,
-    filter: Filter,
-) {
-    // At once, so that the client knows that it is connected.
-    let mut event = ": connected\n\n".to_owned();
-    loop {
-        if sender.send_data(event.into()).await.is_err() {
-            return;
+        headers.insert(VARY, HeaderValue::from_static("origin"));
+        if let Some(origin) = self.origin(request) {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         }
-        // Not only between events, or else a filter could keep it quiet.
-        let next = async {
-            loop {
-                match entries.recv().await {
-                    Ok(entry) if filter.matches(&entry) => {
-                        let (id, data) = (entry.id(), entry.to_json());
-                        return Some(format!("id: {id}\ndata: {data}\n\n"));
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(count)) => {
-                        return Some(format!("event: lost\ndata: {count}\n\n"));
-                    }
-                    Err(RecvError::Closed) => return None,
-                }
-            }
-        };
-        event = match tokio::time::timeout(HEARTBEAT, next).await {
-            Ok(Some(event)) => event,
-            Ok(None) => return,
-            Err(_) => ": nothing new\n\n".to_owned(),
-        };
     }
-}
 
-impl Endpoint {
-    fn to_json(&self) -> Value {
-        json!({ "id": self.id, "protocol": self.protocol, "address": self.address })
+    fn origin<'a>(&self, headers: &'a HeaderMap) -> Option<&'a HeaderValue> {
+        let origin = headers.get(ORIGIN)?;
+        self.origins.contains(origin).then_some(origin)
     }
-}
 
-#[derive(Debug, PartialEq, Eq)]
-struct Parameters {
-    filter: Filter,
-    before: Option<u64>,
-    limit: usize,
-    hours: usize,
-    top: usize,
-}
-
-impl Parameters {
-    /// Parameters that would be ignored are errors.
-    fn parse(path: &str, query: &str) -> anyhow::Result<Self> {
-        let mut parameters = Self {
-            filter: Filter::default(),
-            before: None,
-            limit: 100,
-            hours: MAX_HOURS,
-            top: 10,
-        };
-        let filter = &mut parameters.filter;
-        for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-            let context = || format!("invalid {name}: {value:?}");
-            let number = |max| {
-                let number = value.parse().with_context(context)?;
-                ensure!((1..=max).contains(&number), "{name} must be 1 to {max}");
-                anyhow::Ok(number)
-            };
-            match (path, &*name) {
-                ("stats", "hours") => parameters.hours = number(MAX_HOURS)?,
-                ("stats", "top") => parameters.top = number(MAX_TOP)?,
-                ("queries", "limit") => parameters.limit = number(MAX_QUERIES)?,
-                ("queries", "before") => {
-                    parameters.before = Some(value.parse().with_context(context)?);
-                }
-                ("queries" | "queries/live", "name") => filter.name = Some(value.into()),
-                ("queries" | "queries/live", "tenant") => filter.tenant = Some(value.into()),
-                ("queries" | "queries/live", "type") => filter.record_type = Some(value.into()),
-                ("queries" | "queries/live", "client") => {
-                    filter.client = Some(value.parse().with_context(context)?);
-                }
-                ("queries" | "queries/live", "status") => {
-                    use Status::{Allowed, Blocked, Error, RateLimited};
-                    let all = [Allowed, Blocked, RateLimited, Error];
-                    let status = all.into_iter().find(|status| status.as_str() == value);
-                    filter.status = Some(status.with_context(context)?);
-                }
-                _ => bail!("unknown parameter {name:?}"),
+    /// The paths that begin with `login`, for those who aren't signed in.
+    pub(crate) async fn login(
+        &self,
+        method: &str,
+        path: &[&str],
+        body: Incoming,
+        peer: IpAddr,
+    ) -> Answer {
+        match (method, path) {
+            ("GET", []) => self.work(|accounts| accounts.overview()).await,
+            ("POST", []) => {
+                let login = read(body).await?;
+                self.work(move |accounts| accounts.sign_in(peer, &login))
+                    .await
             }
+            ("POST", ["setup"]) => {
+                let setup = read(body).await?;
+                self.work(move |accounts| accounts.set_up(peer, &setup))
+                    .await
+            }
+            ("POST", ["challenge"]) => Ok(json!({ "challenge": self.accounts.login_challenge() })),
+            ("POST", ["passkey"]) => {
+                let login = read(body).await?;
+                self.work(move |accounts| accounts.sign_in_with_passkey(peer, &login))
+                    .await
+            }
+            (_, [] | ["setup" | "challenge" | "passkey"]) => Err(not_allowed()),
+            _ => Err(not_found()),
         }
-        Ok(parameters)
+    }
+
+    /// The paths that begin with `account`.
+    pub(crate) async fn account(
+        &self,
+        method: &str,
+        path: &[&str],
+        body: Incoming,
+        peer: IpAddr,
+        session: &Session,
+    ) -> Answer {
+        let token = session.token.clone();
+        let change = |what: &str| info!(%peer, "account of the panel: {what}");
+        match (method, path) {
+            ("GET", []) => self.work(|accounts| accounts.account()).await,
+            ("DELETE", ["session"]) => self.work(move |accounts| accounts.sign_out(&token)).await,
+            ("DELETE", ["sessions"]) => {
+                let work = move |accounts: &Accounts| accounts.sign_out_others(&token);
+                self.work(work)
+                    .await
+                    .inspect(|_| change("sign out all others"))
+            }
+            ("PUT", ["password"]) => {
+                let new = read(body).await?;
+                let work = move |accounts: &Accounts| accounts.change_password(&token, &new);
+                self.work(work).await.inspect(|_| change("new password"))
+            }
+            ("PUT", ["totp"]) => {
+                let new = read(body).await?;
+                let work = move |accounts: &Accounts| accounts.change_totp(&new);
+                let what = |now: &Value| match now["totp"].as_bool() {
+                    Some(true) => change("signing in needs a code now"),
+                    _ => change("signing in needs no code any more"),
+                };
+                self.work(work).await.inspect(what)
+            }
+            ("POST", ["challenge"]) => {
+                let request = read(body).await?;
+                self.work(move |accounts| accounts.passkey_options(&request))
+                    .await
+            }
+            ("POST", ["passkeys"]) => {
+                let new = read(body).await?;
+                let work = move |accounts: &Accounts| accounts.add_passkey(&new);
+                self.work(work).await.inspect(|_| change("new passkey"))
+            }
+            ("DELETE", ["passkeys", id]) => {
+                let id = (*id).to_owned();
+                let work = move |accounts: &Accounts| accounts.remove_passkey(&id);
+                self.work(work)
+                    .await
+                    .inspect(|_| change("remove a passkey"))
+            }
+            (
+                _,
+                []
+                | ["session" | "sessions" | "password" | "totp" | "challenge" | "passkeys"]
+                | ["passkeys", _],
+            ) => Err(not_allowed()),
+            _ => Err(not_found()),
+        }
+    }
+
+    async fn work(
+        &self,
+        work: impl FnOnce(&Accounts) -> Result<Value, Refusal> + Send + 'static,
+    ) -> Answer {
+        let turn = self.turn.acquire().await;
+        let accounts = self.accounts.clone();
+        let result = tokio::task::spawn_blocking(move || work(&accounts)).await;
+        drop(turn);
+        let result = result.unwrap_or_else(|error| Err(Refusal::Failed(error.into())));
+        result.map_err(|refusal| match refusal {
+            Refusal::Wrong(text) => error(StatusCode::UNAUTHORIZED, text),
+            Refusal::CodeNeeded => error(StatusCode::UNAUTHORIZED, CODE_NEEDED),
+            Refusal::TooMany => error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many wrong attempts, wait 15 minutes",
+            ),
+            Refusal::Invalid(text) => (StatusCode::BAD_REQUEST, text),
+            Refusal::Missing => not_found(),
+            Refusal::Failed(cause) => {
+                warn!("the account of the panel doesn't work: {cause:#}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "see the log of the server",
+                )
+            }
+        })
+    }
+}
+
+/// The panel looks for this text.
+const CODE_NEEDED: &str = "code needed";
+
+fn not_allowed() -> (StatusCode, String) {
+    error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+}
+
+fn not_found() -> (StatusCode, String) {
+    error(StatusCode::NOT_FOUND, "not found")
+}
+
+#[async_trait]
+impl Service for Panel {
+    async fn start(self: Arc<Self>) -> anyhow::Result<()> {
+        self.accounts.announce_setup()
     }
 }
 
 /// What browsers send as `Origin` for the pages of a website.
-pub(crate) fn parse_origin(text: &str) -> anyhow::Result<HeaderValue> {
+pub fn parse_origin(text: &str) -> anyhow::Result<HeaderValue> {
     let is_exact = |uri: &Uri| {
         let (scheme, authority) = (uri.scheme_str(), uri.authority());
         matches!(scheme, Some("http" | "https"))
@@ -313,10 +254,6 @@ pub(crate) fn parse_origin(text: &str) -> anyhow::Result<HeaderValue> {
         "{text:?} is not like \"https://panel.example.com\""
     );
     Ok(HeaderValue::from_str(text)?)
-}
-
-pub(crate) fn full(body: String) -> Body {
-    Full::new(Bytes::from(body)).boxed()
 }
 
 #[cfg(test)]
@@ -341,39 +278,6 @@ mod tests {
             "ftp://panel.example.com",
         ] {
             assert!(parse_origin(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn parses_parameters() {
-        let parse = |path, query| Parameters::parse(path, query);
-        let all = "name=a%2Eb&client=2001:db8::1&tenant=t&type=AAAA&status=rate_limited";
-        let query = format!("{all}&limit=5&before=7");
-        let parameters = parse("queries", &query).unwrap();
-        assert_eq!((parameters.limit, parameters.before), (5, Some(7)));
-        let filter = Filter {
-            name: Some("a.b".into()),
-            client: Some("2001:db8::1".parse().unwrap()),
-            tenant: Some("t".into()),
-            record_type: Some("AAAA".into()),
-            status: Some(Status::RateLimited),
-        };
-        assert_eq!(parameters.filter, filter);
-        assert_eq!(parse("queries/live", all).unwrap().filter, filter);
-        let parameters = parse("stats", "hours=1&top=100").unwrap();
-        assert_eq!((parameters.hours, parameters.top), (1, 100));
-        for (path, query) in [
-            ("queries", "limit=0"),
-            ("queries", "limit=1001"),
-            ("queries", "client=a"),
-            ("queries", "status=ok"),
-            ("queries", "hours=1"),
-            ("queries/live", "limit=1"),
-            ("stats", "hours=25"),
-            ("stats", "hours=-1"),
-            ("status", "a=b"),
-        ] {
-            assert!(parse(path, query).is_err(), "{path}?{query}");
         }
     }
 }

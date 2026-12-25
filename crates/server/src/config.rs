@@ -28,7 +28,7 @@ pub struct Config {
     pub passes: Option<Passes>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
-    pub api: Option<Api>,
+    pub panel: Option<Panel>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
     #[serde(default)]
@@ -138,22 +138,22 @@ fn default_file_refresh() -> u64 {
     5
 }
 
-/// Lets a dashboard see queries and statistics through the admin listeners.
+/// Lets people sign in on the website of the panel, with listeners that have
+/// `panel = true`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Api {
-    /// What clients have to know.
-    pub token: String,
-    /// How many of the last queries to keep in memory.
-    #[serde(default = "default_history")]
-    pub history: usize,
-    /// Websites whose pages may use the API, such as `https://panel.example.com`.
-    #[serde(default)]
+pub struct Panel {
+    /// Where the panel is, such as `https://panel.example.com`.
     pub origins: Vec<String>,
+    /// Has the account, the last queries, and statistics.
+    pub file: PathBuf,
+    /// How many of the last queries to keep.
+    #[serde(default = "default_queries")]
+    pub queries: u64,
 }
 
-fn default_history() -> usize {
-    10_000
+fn default_queries() -> u64 {
+    1_000_000
 }
 
 /// For clients that connect directly, over all listeners together. The
@@ -385,6 +385,9 @@ pub enum Listener {
         server_key: Option<PathBuf>,
         /// Lets the admin panel see and change things.
         api: Option<AdminApi>,
+        /// Lets people do the same after they signed in.
+        #[serde(default)]
+        panel: bool,
     },
 }
 

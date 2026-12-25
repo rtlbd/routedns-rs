@@ -34,6 +34,7 @@ use regex::Regex;
 use rustls::pki_types::ServerName;
 use tracing::warn;
 
+use crate::accounts::Accounts;
 use crate::admin::{AdminListener, DeviceReset};
 use crate::bans::Bans;
 use crate::bd_lists::{self, BdLists};
@@ -52,9 +53,10 @@ use crate::http::Http;
 use crate::listener::{Limits, Listener, ListenerMetrics, Transport};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
-use crate::panel::{Endpoint, Panel, parse_origin};
+use crate::panel::{Panel, parse_origin};
 use crate::passes::Passes;
 use crate::proxy::{NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
+use crate::reports::{Endpoint, Reports};
 use crate::sessions::Sessions;
 use crate::sni_proxy::{self, Names, SniProxy};
 use crate::tenant_source;
@@ -64,8 +66,8 @@ use crate::tls::TlsFiles;
 /// Like RouteDNS.
 const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
-const MIN_TOKEN_LENGTH: usize = 32;
-const MAX_HISTORY: usize = 100_000;
+/// Searching through more would take too long.
+const MAX_QUERIES: u64 = 10_000_000;
 /// Listeners, connections to upstream servers, and logs.
 const OTHER_FILES: u64 = 500;
 /// How often lists of the admin API are loaded, if the group doesn't say it.
@@ -111,6 +113,7 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         sessions: Arc::default(),
         reset: None,
         history: None,
+        panel: None,
         upstreams: Vec::new(),
     };
     if let Some(bans) = config.bans {
@@ -161,27 +164,12 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         }
         builder.device_lock = Some(devices);
     }
-    let mut api = None;
-    if let Some(config::Api {
-        token,
-        history,
-        origins,
-    }) = config.api
-    {
-        let text =
-            from_environment(token, |name| std::env::var(name).ok()).context("api: token")?;
-        ensure!(
-            text.len() >= MIN_TOKEN_LENGTH,
-            "api: token has less than {MIN_TOKEN_LENGTH} characters"
-        );
-        ensure!(
-            (1..=MAX_HISTORY).contains(&history),
-            "api: history must be 1 to {MAX_HISTORY}"
-        );
-        let origins = origins.iter().map(|origin| parse_origin(origin));
-        let origins: Vec<_> = origins.collect::<Result<_, _>>().context("api: origins")?;
-        api = Some((text, origins));
-        builder.history = Some(Arc::new(History::new(history)));
+    if let Some(panel) = config.panel {
+        let (panel, history) = build_panel(panel, &metrics).context("panel")?;
+        builder.services.push(history.clone());
+        builder.services.push(panel.clone());
+        builder.panel = Some(panel);
+        builder.history = Some(history);
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
@@ -294,23 +282,26 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.reset.is_none() || !admin.is_empty(),
         "device-lock: reset-token has no effect without an admin listener"
     );
-    if let (Some((token, origins)), Some(history)) = (api, builder.history) {
-        ensure!(
-            !admin.is_empty(),
-            "[api] has no effect without an admin listener"
-        );
-        let endpoints = listeners.iter().map(|listener| Endpoint {
-            id: listener.id.to_string(),
-            protocol: listener.transport.name(),
-            address: listener.address.to_string(),
-        });
-        let (listeners, upstreams) = (endpoints.collect(), builder.upstreams);
-        let api = Arc::new(Panel::new(
-            token, origins, history, metrics, listeners, upstreams,
-        ));
-        for listener in &mut admin {
-            listener.panel = Some(api.clone());
-        }
+    let endpoints = listeners.iter().map(|listener| Endpoint {
+        id: listener.id.to_string(),
+        protocol: listener.transport.name(),
+        address: listener.address.to_string(),
+    });
+    let reports = Reports {
+        history: builder.history,
+        listeners: endpoints.collect(),
+        upstreams: builder.upstreams.into(),
+    };
+    let mut controls: Vec<_> = admin
+        .iter_mut()
+        .filter_map(|a| a.control.as_mut())
+        .collect();
+    ensure!(
+        builder.panel.is_none() || controls.iter().any(|control| control.panel.is_some()),
+        "[panel] has no effect without an admin listener with panel = true"
+    );
+    for control in &mut controls {
+        control.reports = reports.clone();
     }
     let connects_directly = |transport: &Transport| match transport {
         Transport::Udp => false,
@@ -368,7 +359,35 @@ fn passes(
     Ok(Some(Arc::new(Passes::new(tenants, mode, ttl, file))))
 }
 
-fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result<Control> {
+fn build_panel(
+    panel: config::Panel,
+    metrics: &Metrics,
+) -> anyhow::Result<(Arc<Panel>, Arc<History>)> {
+    let config::Panel {
+        origins,
+        file,
+        queries,
+    } = panel;
+    ensure!(!origins.is_empty(), "origins is empty");
+    ensure!(
+        (1..=MAX_QUERIES).contains(&queries),
+        "queries must be 1 to {MAX_QUERIES}"
+    );
+    let headers = origins.iter().map(|origin| parse_origin(origin));
+    let headers = headers.collect::<Result<_, _>>().context("origins")?;
+    let lost = metrics.counter("panel.queries.lost");
+    let history = History::open(&file, queries, lost).context("file")?;
+    let accounts = Accounts::open(&file, origins).context("file")?;
+    Ok((Arc::new(Panel::new(headers, accounts)), Arc::new(history)))
+}
+
+/// For a listener with one of them.
+fn control(
+    id: &str,
+    api: Option<config::AdminApi>,
+    has_panel: bool,
+    builder: &Builder,
+) -> anyhow::Result<Control> {
     let key = |key: String| {
         let key = from_environment(key, |name| std::env::var(name).ok())?;
         ensure!(
@@ -378,15 +397,20 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         );
         Ok(key)
     };
-    let read_key = api.read_key.map(key).transpose().context("read-key")?;
-    let key = key(api.key).context("key")?;
+    let (all, read) = api.map_or((None, None), |api| (Some(api.key), api.read_key));
+    let read_key = read.map(key).transpose().context("api: read-key")?;
+    let key = all.map(key).transpose().context("api: key")?;
     ensure!(
-        read_key.as_ref() != Some(&key),
-        "key and read-key must be different"
+        read_key.is_none() || read_key != key,
+        "api: key and read-key must be different"
     );
+    let panel = has_panel.then(|| builder.panel.clone().context("panel = true needs [panel]"));
     Ok(Control {
         key,
         read_key,
+        panel: panel.transpose()?,
+        // The listeners aren't known yet.
+        reports: Reports::default(),
         tenants: builder.tenants.clone(),
         bans: builder.bans.clone(),
         lists: builder.managed_lists.clone(),
@@ -578,6 +602,7 @@ fn add_listener(
             server_crt,
             server_key,
             api,
+            panel,
         } => {
             let tls = match (server_crt, server_key) {
                 (Some(cert), Some(key)) => Some(builder.tls_files(cert, key, false, None)?),
@@ -585,10 +610,11 @@ fn add_listener(
                 _ => bail!("both server-crt and server-key are needed, or neither"),
             };
             let address = address.with_default(443);
-            let control = api.map(|api| control(&id, api, builder)).transpose();
-            let control = control.context("api")?;
+            let has_control = api.is_some() || panel;
+            let control = has_control.then(|| control(&id, api, panel, builder));
+            let control = control.transpose()?;
             if control.is_some() && tls.is_none() && !address.ip().is_loopback() {
-                warn!(listener = %id, "others may see the key of the API: there is no server-crt");
+                warn!(listener = %id, "others may see the keys and passwords: there is no server-crt");
             }
             admin.push(AdminListener {
                 id,
@@ -598,7 +624,6 @@ fn add_listener(
                 metrics,
                 reset: builder.reset.clone(),
                 control,
-                panel: None,
             });
             return Ok(());
         }
@@ -852,6 +877,7 @@ struct Builder {
     sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
     history: Option<Arc<History>>,
+    panel: Option<Arc<Panel>>,
     /// For the API.
     upstreams: Vec<Endpoint>,
     metrics: Arc<Metrics>,
@@ -2390,18 +2416,24 @@ mod tests {
             let error = error(&config(&format!("[device-lock]\n{table}"), TCP));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
-        let token = "token = '0123456789abcdef0123456789abcdef'";
+        let file = std::env::temp_dir().join(format!("rdns-panel-{}.db", std::process::id()));
+        let file = format!("file = {:?}", file.to_str().unwrap());
+        let origins = "origins = ['https://panel.example.com']";
         for (table, expected) in [
-            ("token = 'short'", "less than 32"),
-            ("token = '${SURELY_NOT_SET}'", "SURELY_NOT_SET"),
-            (&format!("{token}\nhistory = 0"), "history"),
-            (&format!("{token}\nhistory = 1000000"), "history"),
-            (&format!("{token}\norigins = ['*']"), "origins"),
-            (token, "without an admin listener"),
+            (format!("{file}\norigins = []"), "origins is empty"),
+            (format!("{file}\norigins = ['*']"), "origins"),
+            (format!("{file}\n{origins}\nqueries = 0"), "queries"),
+            (
+                format!("{origins}\nfile = '/missing/a.db'"),
+                "/missing/a.db",
+            ),
+            (format!("{file}\n{origins}"), "panel = true"),
         ] {
-            let error = error(&config(&format!("[api]\n{table}"), TCP));
+            let error = error(&config(&format!("[panel]\n{table}"), TCP));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let admin = "[listeners.c]\naddress = '127.0.0.1:0'\nprotocol = 'admin'\npanel = true";
+        assert!(error(&config(admin, TCP)).contains("needs [panel]"));
         let example = include_str!("../../../examples/sni.toml");
         let text = example.replace("[device-lock]", "[device-lock]\nreset-token = 'x'");
         assert!(error(&text).contains("without an admin listener"));

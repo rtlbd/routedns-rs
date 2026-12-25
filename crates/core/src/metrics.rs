@@ -12,7 +12,11 @@ pub struct Counter(Arc<AtomicI64>);
 
 impl Counter {
     pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.add(1);
+    }
+
+    pub fn add(&self, count: u64) {
+        self.0.fetch_add(count as _, Ordering::Relaxed);
     }
 
     pub fn set(&self, value: i64) {

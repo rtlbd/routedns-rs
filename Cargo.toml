@@ -23,11 +23,13 @@ rdns-upstream = { path = "crates/upstream" }
 rdns-dtls = { path = "crates/dtls" }
 rdns-lua = { path = "crates/lua" }
 anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 async-trait = "0.1"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+data-encoding = "2"
 dtls = "0.17.4"
 form_urlencoded = "1"
 h3 = "0.0.9"
@@ -53,6 +55,7 @@ regex = "1"
 redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "system-proxy"] }
 ring = "0.17"
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }

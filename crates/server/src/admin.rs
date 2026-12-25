@@ -7,7 +7,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::body::Incoming;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -26,8 +28,9 @@ use tracing::{debug, info};
 use crate::control::{Control, PREFIX};
 use crate::device_lock::DeviceLock;
 use crate::listener::accept_stream;
-use crate::panel::{self, Body, Panel};
 use crate::tls::TlsFiles;
+
+pub(crate) type Body = BoxBody<Bytes, Infallible>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Also ends connections that are kept open without requests.
@@ -41,7 +44,6 @@ pub struct AdminListener {
     pub metrics: Arc<Metrics>,
     pub reset: Option<DeviceReset>,
     pub control: Option<Control>,
-    pub panel: Option<Arc<Panel>>,
 }
 
 /// Lets those who know the token free the devices of a tenant.
@@ -84,14 +86,12 @@ impl Bound {
             metrics,
             reset,
             control,
-            panel,
             ..
         } = self.listener;
         let state = Arc::new(State {
             metrics,
             reset,
             control,
-            panel,
         });
         info!(listener = %id, %address, tls = self.tls.is_some(), "serving metrics");
         while let Some((stream, peer)) = accept_stream(&id, &self.socket, &shutdown).await {
@@ -114,7 +114,6 @@ struct State {
     metrics: Arc<Metrics>,
     reset: Option<DeviceReset>,
     control: Option<Control>,
-    panel: Option<Arc<Panel>>,
 }
 
 async fn connection(
@@ -150,20 +149,10 @@ async fn http(
 }
 
 async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Response<Body> {
-    let has_key = request.headers().contains_key("x-api-key");
-    if let Some(panel) = &state.panel
-        && (state.control.is_none() || !has_key)
-    {
-        let (method, uri) = (request.method(), request.uri());
-        if let Some(response) = panel.respond(method, uri, request.headers()).await {
-            return response;
-        }
-    }
     if let Some(control) = &state.control
         && request.uri().path().starts_with(PREFIX)
     {
-        let (status, body) = control.respond(request, peer).await;
-        let mut response = json(status, &body);
+        let mut response = control.respond(request, peer).await;
         let no_store = hyper::header::HeaderValue::from_static("no-store");
         response.headers_mut().insert(CACHE_CONTROL, no_store);
         return response;
@@ -174,7 +163,7 @@ async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Res
         return reset.respond(&request, tenant);
     }
     let error = |status| {
-        let mut response = Response::new(panel::full(String::new()));
+        let mut response = Response::new(full(String::new()));
         *response.status_mut() = status;
         response
     };
@@ -187,8 +176,12 @@ async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Res
     json(StatusCode::OK, &state.metrics.to_json())
 }
 
+pub(crate) fn full(body: String) -> Body {
+    Full::new(Bytes::from(body)).boxed()
+}
+
 pub(crate) fn json(status: StatusCode, body: &Value) -> Response<Body> {
-    let mut response = Response::new(panel::full(body.to_string()));
+    let mut response = Response::new(full(body.to_string()));
     let json = hyper::header::HeaderValue::from_static("application/json; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, json);
     *response.status_mut() = status;

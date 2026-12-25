@@ -30,6 +30,7 @@ use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::odoh::{Odoh, Target};
 use routedns_rs::passes::{Mode, Passes};
+use routedns_rs::reports::Reports;
 use routedns_rs::sessions::Sessions;
 use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
@@ -1001,8 +1002,10 @@ async fn the_admin_api_closes_connections() {
             listener.bans = Some(bans.clone());
             listener.device_lock = Some(lock.clone());
             control = Some(Control {
-                key: KEY.into(),
+                key: Some(KEY.into()),
                 read_key: None,
+                panel: None,
+                reports: Reports::default(),
                 tenants: listener.tenants.as_ref().map(|t| t.tenants.clone()),
                 bans: Some(bans),
                 lists: None,
@@ -1028,7 +1031,6 @@ async fn the_admin_api_closes_connections() {
             metrics: Arc::default(),
             reset: None,
             control,
-            panel: None,
         };
         let admin = admin.bind().await.unwrap();
         let url = format!("http://{}/api/v1/", admin.local_addr().unwrap());
@@ -1118,7 +1120,6 @@ async fn limits_the_devices_of_a_tenant() {
                 token: "secret".into(),
             }),
             control: None,
-            panel: None,
         };
         let admin = admin.bind().await.unwrap();
         let url = format!(

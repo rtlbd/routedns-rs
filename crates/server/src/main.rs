@@ -8,8 +8,8 @@ use clap::Parser;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use routedns_rs::VERSION;
 use routedns_rs::config::Config;
-use routedns_rs::pipeline;
 use routedns_rs::proxy::ProxyListener;
+use routedns_rs::{accounts, pipeline};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -31,6 +31,11 @@ struct Args {
     /// Validate the configuration and exit.
     #[arg(long)]
     check: bool,
+    /// Print a code with which the panel lets you create its account again, and
+    /// exit. This ends all sessions and removes the previous account with its
+    /// passkeys, but only once the code is used. It works for an hour.
+    #[arg(long)]
+    reset_panel: bool,
     /// Check that a server accepts connections at this address, and exit.
     #[arg(long, value_name = "ADDRESS", exclusive = true)]
     probe: Option<SocketAddr>,
@@ -66,9 +71,13 @@ async fn main() -> anyhow::Result<()> {
     let config = args.config.context("no configuration file")?;
     let path = config.display();
     let text = std::fs::read_to_string(&config).with_context(|| format!("reading {path}"))?;
-    let pipeline = Config::parse(&text)
-        .and_then(pipeline::build)
-        .with_context(|| path.to_string())?;
+    let parsed = Config::parse(&text).with_context(|| path.to_string())?;
+    if args.reset_panel {
+        let panel = parsed.panel.context("there is no [panel]")?;
+        println!("{}", accounts::reset(&panel.file)?);
+        return Ok(());
+    }
+    let pipeline = pipeline::build(parsed).with_context(|| path.to_string())?;
     if args.check {
         println!("{path}: configuration is valid");
         return Ok(());

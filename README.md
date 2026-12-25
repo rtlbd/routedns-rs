@@ -271,13 +271,13 @@ api = { key = "${ADMIN_KEY}", read-key = "${READ_KEY}" }
 
 Requests need a key as `X-API-Key`. `read-key` is optional and can't change
 anything. Keys have at least 32 characters, such as from `openssl rand -hex 32`.
-Whoever has the key can lock out all customers, so the panel should ask the API
-from its server, not from the browser. Set `allowed-net`, which is also for the
-metrics.
+Whoever has the key can lock out all customers, so it doesn't belong in a
+browser. People use the [panel](#panel) instead. Set `allowed-net`, which is also
+for the metrics.
 
 | Request to `/api/v1/` | |
 |---|---|
-| `GET status` | Version, start, connections, number of tenants and bans, days until certificates expire |
+| `GET status` | Version, start, listeners, connections, number of tenants and bans, days until certificates expire |
 | `GET metrics` | The same as `/routedns/vars` |
 | `GET tenants` | All tenants with status, connections and devices |
 | `GET tenants/<code>` | One, with the address of each connection and device |
@@ -339,6 +339,77 @@ curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tena
 - Errors are `{"error": "..."}`, with status 404 also for parts that aren't
   configured. Changes are in the log with the address of the panel.
   `routedns.listener.<id>.denied` counts requests with a wrong key.
+
+## Panel
+
+[rdns-panel](https://github.com/rtlbd/rdns-panel) is a website for the
+administrator. It has no server of its own: the browser uses the
+[admin API](#admin-api) directly, after signing in here.
+
+```toml
+[panel]
+file = "/data/panel.db"                   # the account, queries and statistics
+origins = ["https://panel.example.com"]   # where the panel is
+queries = 1000000                         # how many to keep, the default
+
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+panel = true
+```
+
+- The first time, the log has a setup code. The panel asks for it to create the
+  account. There is only one, and it can do everything.
+- To get in without the password, passkey or app, get a new code. It works for an
+  hour, and creating the account again with it ends all sessions:
+
+  ```sh
+  docker exec routedns /routedns-rs --reset-panel /etc/routedns-rs/config.toml
+  ```
+
+- People sign in with the name and password, and also a code of an app
+  (TOTP) if they turn that on, or with a passkey. Passkeys always need a PIN, a
+  fingerprint or such, so they need no code. They belong to the address of the
+  panel, and don't work any more if it changes.
+- After 10 wrong passwords from an address, or 10 wrong codes, it takes 15 minutes
+  until the next attempt. Behind a tunnel or a reverse proxy everybody has the
+  same address, so others can cause this. Passkeys still work then.
+- A session ends after 12 hours without use, or 30 days if someone chose to stay
+  signed in. The file only has hashes of the password, sessions and setup codes.
+- Without a certificate, others can see the password. A tunnel or a reverse proxy
+  on the same machine can do this instead. It should only let `/api/` through,
+  because the [metrics](#usage) need no password.
+- The file has all queries with addresses and names. Only the user of the
+  server can read it. A million queries take about 200 MB.
+
+These are for the panel, but also work with a key of the admin API:
+
+| `GET /api/v1/...` | Answer | Parameters |
+|---|---|---|
+| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 720, default 24), `top` (up to 100, default 10) |
+| `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
+| `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
+| `upstreams` | Queries, response codes and errors of each upstream server since the start | |
+
+- `status` of a query is `allowed`, `blocked`, `rate_limited` or `error`. A name
+  is blocked if this server says that it doesn't exist or refuses it, or if the
+  only addresses are `0.0.0.0` or `::`, also when an upstream server says so. A
+  name that doesn't exist according to an upstream server is `allowed`.
+- `rule` has the group, list and rule that decided last. For an allowed query it
+  is the one that sent it to another resolver, or gave the answer.
+- `cached` is `null` if the query didn't get to a cache.
+- Queries and statistics are kept for 30 days. If there were more `queries` than
+  that number, the oldest are gone earlier, but the statistics still count them.
+- Statistics start with a whole period of 10 minutes, an hour or 6 hours,
+  depending on `hours`. If there were more than 500 different values in 10
+  minutes, rare ones may be missing or counted too low.
+- Statistics get into the file every 10 minutes and at the end. If the server is
+  killed, the last ones are lost. `routedns.panel.queries.lost` counts queries
+  that couldn't be written, such as with a full disk.
+- Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
+  in there. The metrics count them.
 
 ## Bangladeshi names
 
@@ -505,52 +576,6 @@ for SNI proxies with [subscribers](#subscribers). With `client_port`, a
 mobile operator can tell customers apart that share an address. Paths, contents
 and passwords aren't in it. Clients that are banned or over a limit are only
 counted, and so are those that never asked for a site.
-
-## API
-
-With `[api]`, admin listeners also tell a dashboard what the server does. It can
-only read.
-
-```toml
-[api]
-token = "${ROUTEDNS_API_TOKEN}"   # at least 32 characters: openssl rand -hex 32
-history = 10000                   # queries to keep in memory, the default
-origins = ["https://panel.example.com"]   # websites whose pages may use it
-
-[listeners.admin]
-address = "127.0.0.1:8080"
-protocol = "admin"
-```
-
-Requests need the header `Authorization: Bearer <token>`. The answers show who
-asked for what, so only use it over HTTPS: through a tunnel or a reverse proxy,
-or give the listener a certificate and `allowed-net`. A tunnel or proxy should
-only let `/api/` through, because the metrics of the listener need no token.
-
-[rdns-panel](https://github.com/rtlbd/rdns-panel) is a dashboard for it. It runs
-in the browser and talks to this API directly, so its address has to be in
-`origins`.
-
-| `GET /api/v1/...` | Answer | Parameters |
-|---|---|---|
-| `status` | Version, start, listeners | |
-| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 24, default 24), `top` (up to 100, default 10) |
-| `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
-| `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
-| `upstreams` | Queries, response codes and errors of each upstream server since the start | |
-
-- `status` of a query is `allowed`, `blocked`, `rate_limited` or `error`. A name
-  is blocked if this server says that it doesn't exist or refuses it, or if the
-  only addresses are `0.0.0.0` or `::`, also when an upstream server says so. A
-  name that doesn't exist according to an upstream server is `allowed`.
-- `rule` has the group, list and rule that decided last. For an allowed query it
-  is the one that sent it to another resolver, or gave the answer.
-- `cached` is `null` if the query didn't get to a cache.
-- Statistics are for periods of 10 minutes, for up to 24 hours. If there are
-  more than 500 different values in a period, rare ones may be left out.
-- Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
-  in there. The metrics count them.
-- Everything is in memory, so it starts empty after a restart.
 
 ## Docker
 
