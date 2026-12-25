@@ -231,6 +231,29 @@ async fn hides_the_customers() {
     assert_eq!(links["incoming"][0]["encrypted"], true);
 }
 
+/// The proxy server hasn't seen the customer itself, only the pass.
+#[tokio::test]
+async fn says_that_an_address_with_a_pass_is_banned() {
+    let lab = Lab::new("link-banned");
+    let bans = format!("[bans]\nfile = '{}/bans.json'", lab.0.display());
+    let proxy = lab.proxy(&bans).await;
+    let dns = lab.dns(proxy.dns, "").await;
+    assert_eq!(dns.ask().await, ResponseCode::NoError);
+    let problems = async || {
+        let (_, answer) = proxy
+            .call("GET", "tenants/acme/diagnose", Value::Null)
+            .await;
+        answer["problems"].clone()
+    };
+    assert_eq!(problems().await, json!([]));
+    let path = format!("bans/{CUSTOMER}");
+    proxy.call("PUT", &path, Value::Null).await;
+    let text = format!("{CUSTOMER} is banned");
+    assert_eq!(problems().await, json!([{ "id": "banned", "text": text }]));
+    proxy.call("DELETE", &path, Value::Null).await;
+    assert_eq!(problems().await, json!([]));
+}
+
 #[tokio::test]
 async fn needs_the_same_secret() {
     let lab = Lab::new("link-secret");

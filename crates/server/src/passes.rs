@@ -225,7 +225,7 @@ pub(crate) struct Entered {
     number: u64,
 }
 
-fn shown(network: &IpNet) -> String {
+pub(crate) fn shown(network: &IpNet) -> String {
     match network {
         IpNet::V4(network) => network.addr().to_string(),
         IpNet::V6(network) => network.to_string(),
