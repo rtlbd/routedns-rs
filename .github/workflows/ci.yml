@@ -103,6 +103,11 @@ jobs:
         run: deploy/test/default.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - name: Test behind HAProxy
         run: deploy/test/run.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
+      - name: Test on two servers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wireguard-tools
+          sudo deploy/test/two_servers.py "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: needs.plan.outputs.release != ''
         with:

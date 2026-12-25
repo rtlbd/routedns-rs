@@ -262,6 +262,10 @@ pub enum Listener {
         /// Require a PROXY protocol header on every connection.
         #[serde(default)]
         proxy_protocol: bool,
+        /// The only ones that may connect, for their clients. Those with a
+        /// tenant can use SNI proxies with `subscribers`.
+        #[serde(default, deserialize_with = "some_networks")]
+        trusted_proxy: Option<Vec<IpNet>>,
     },
     Dot {
         address: ListenAddress,
@@ -431,7 +435,8 @@ pub struct SniRoute {
     pub resolver: Option<String>,
     /// Or to one of these: `ip:port`, `ip` for the port that the client uses,
     /// or `http://user:password@ip:port` for an HTTP proxy, and the same with
-    /// `socks5://` for a SOCKS5 proxy.
+    /// `socks5://` for a SOCKS5 proxy. If it is only `direct`, the resolver is
+    /// used, and otherwise not.
     pub servers: Option<Vec<String>>,
     pub balance: Option<Balance>,
     /// Tell the servers the address of the client with the PROXY protocol.
@@ -547,6 +552,9 @@ pub struct Upstream {
     pub edns0_udp_size: Option<u16>,
     /// In seconds.
     pub query_timeout: Option<u64>,
+    /// Tell the server who the client is. Only for TCP and TLS.
+    #[serde(default)]
+    pub proxy_protocol: bool,
     /// Send queries along with the handshake, if possible. Only for QUIC.
     #[serde(default, rename = "enable-0rtt")]
     pub enable_0rtt: bool,
@@ -1011,6 +1019,18 @@ pub(crate) fn from_environment(
         .with_context(|| format!("environment variable {name} is not set"))
 }
 
+/// The same for each word, such as the address in "IN 60 A ${ADDRESS}".
+pub(crate) fn words_from_environment(
+    text: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let words = text.split(' ');
+    let words: Result<Vec<_>, _> = words
+        .map(|word| from_environment(word.into(), &variable))
+        .collect();
+    Ok(words?.join(" "))
+}
+
 fn default_ip_prefix4() -> u8 {
     24
 }
@@ -1249,6 +1269,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_of_the_environment() {
+        let replace = |text: &str| {
+            let variable = |name: &str| (name == "IP").then(|| "192.0.2.1".to_owned());
+            words_from_environment(text, variable).map_err(|error| error.to_string())
+        };
+        assert_eq!(replace("IN 60 A ${IP}").unwrap(), "IN 60 A 192.0.2.1");
+        for text in ["IN TXT \"a  b\" ", "IN TXT \"$IP x${IP}\"", ""] {
+            assert_eq!(replace(text).unwrap(), text);
+        }
+        let error = "environment variable OTHER is not set";
+        assert_eq!(replace("IN A ${OTHER}").unwrap_err(), error);
+    }
 
     #[test]
     fn networks_from_the_environment() {

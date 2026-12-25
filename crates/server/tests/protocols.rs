@@ -13,6 +13,7 @@ use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, Service, reply};
+use rdns_proxy_protocol::TENANT_TLV;
 use rdns_proxy_protocol::{Tlv, encode_v2};
 use rdns_upstream::{
     HttpMethod, HttpsClient, HttpsOptions, ODOH_MEDIA_TYPE, OdohClient, OdohForwarder, OdohOptions,
@@ -32,7 +33,6 @@ use routedns_rs::odoh::{Odoh, Target};
 use routedns_rs::passes::{Mode, Passes};
 use routedns_rs::reports::Reports;
 use routedns_rs::sessions::Sessions;
-use routedns_rs::tcp::TENANT_TLV;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
 use rustls::pki_types::pem::PemObject;
@@ -204,6 +204,7 @@ fn listener(
         address: address.parse().unwrap(),
         resolver,
         allowed_net: vec![],
+        front: None,
         tenants: None,
         bans: None,
         connections: None,
@@ -294,6 +295,7 @@ impl Protocol {
                     port,
                     timeout,
                     transport,
+                    proxy_protocol: false,
                 };
                 Box::new(StreamClient::new("up", options, &metrics))
             }
@@ -582,6 +584,7 @@ async fn closes_idle_http_connections() {
         address: ANY.parse().unwrap(),
         resolver: probe,
         allowed_net: vec![],
+        front: None,
         tenants: None,
         bans: None,
         connections: None,
@@ -1452,6 +1455,7 @@ fn dtls_client(files: &Files, server: &Server, name: &str, identity: bool) -> Bo
             settings,
             payload: rdns_upstream::MAX_MESSAGE,
         },
+        proxy_protocol: false,
     };
     Box::new(StreamClient::new("up", options, &Metrics::default()))
 }

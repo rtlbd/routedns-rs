@@ -1,0 +1,222 @@
+# দুই সার্ভারে সেটআপ: DNS আর proxy
+
+গ্রাহক শুধু DNS সার্ভারের সাথে যুক্ত হয়। Bangladeshi (BD) ডোমেইনের ট্রাফিক যায় proxy সার্ভার দিয়ে, আর সেটা শুধু সাবস্ক্রিপশন থাকা গ্রাহকের জন্য।
+
+```
+গ্রাহক ──DoT / DoH / DoQ──► DNS সার্ভার    টেন্যান্ট চেনে, মেয়াদ দেখে
+                               │
+                               │ TCP 53: গ্রাহকের IP + কোড + প্রশ্ন
+                               ▼
+গ্রাহক ──────443──────────► Proxy সার্ভার  গেটপাস আর মেয়াদ দেখে ──► BD সাইট
+```
+
+- মেয়াদ শেষ হলে DNS সার্ভার BD ডোমেইনের উত্তর দেয় না। বাকি সব চলে।
+- যে শুধু proxy সার্ভারের IP জানে, তার গেটপাস নেই, তাই সে ঢুকতে পারে না।
+
+| ফোল্ডার | কোথায় যাবে |
+|---|---|
+| [`dns/`](dns) | DNS সার্ভারে |
+| [`proxy/`](proxy) | Proxy সার্ভারে |
+| [`wireguard/`](wireguard) | দুটোতেই, WireGuard ব্যবহার করলে |
+
+`config.toml` বদলাতে হয় না, সব মান `.env`-এ।
+
+## ১. যা লাগবে
+
+- দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
+- `v0.2.2`-এর পরের রিলিজ। তার আগের image-এ এটা নেই।
+- DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
+- `*.dns.example.com`-এর wildcard সার্টিফিকেট, দুই সার্ভারেই। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে এটা শুধু admin API-র জন্য।
+- গ্রাহকের তালিকার API: `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY`
+- **বাংলাদেশি IP।** Proxy সার্ভার বাংলাদেশে হলে আর কিছু লাগে না, সেটা নিজেই সরাসরি BD সাইটে যায়। বিদেশে হলে বাংলাদেশি IP-র একটা SOCKS5 বা HTTP proxy লাগে।
+
+Proxy সার্ভার থেকে সাইট খোলে কি না দেখতে: `curl -sSI -m 10 https://BD_DOMAIN/`
+
+খোলা পোর্ট:
+
+| সার্ভার | সবার জন্য | শুধু অন্য সার্ভারের জন্য |
+|---|---|---|
+| DNS | 853 আর 443, TCP ও UDP | 51820/UDP (WireGuard) |
+| Proxy | 443 আর 20002, TCP | 51820/UDP (WireGuard), না থাকলে 53/TCP |
+
+**SOCKS5/HTTP proxy ব্যবহার করলে সেটা যেন সবার জন্য খোলা না থাকে।** সেটায় শুধু proxy সার্ভারের IP ঢুকতে দিন। নইলে অন্যরা সরাসরি সেটাই ব্যবহার করবে, গেটপাস তা আটকাতে পারে না।
+
+## ২. ফোল্ডার কপি
+
+```sh
+git clone --depth 1 https://github.com/rtlbd/routedns-rs
+cp -r routedns-rs/examples/two-servers/dns   ~/dns      # DNS সার্ভারে
+cp -r routedns-rs/examples/two-servers/proxy ~/proxy    # Proxy সার্ভারে
+docker login ghcr.io                                    # image private হলে
+```
+
+## ৩. দুই সার্ভারের মাঝের লাইন
+
+| | কখন | `.env`-এ কোন IP |
+|---|---|---|
+| **WireGuard** | আলাদা হোস্টিং। এটাই ভালো। | `10.77.0.1` আর `10.77.0.2` |
+| প্রাইভেট নেটওয়ার্ক | একই হোস্টিং, প্রাইভেট IP আছে | ওই প্রাইভেট IP দুটো |
+| পাবলিক IP | আগে শুধু চালিয়ে দেখতে | পাবলিক IP দুটো |
+
+WireGuard ছাড়া পাবলিক IP দিয়েও গেটপাস কাজ করে, আর অন্য কেউ 53 পোর্ট ব্যবহার করতে পারে না। কিন্তু মাঝপথে গ্রাহকের IP, কোড আর ডোমেইন **পড়া যায়**।
+
+### WireGuard
+
+দুই সার্ভারেই:
+
+```sh
+sudo apt install -y wireguard
+sudo sh -c 'umask 077; wg genkey > /etc/wireguard/key; wg pubkey < /etc/wireguard/key > /etc/wireguard/pub'
+sudo cat /etc/wireguard/pub      # অন্য সার্ভারে লাগবে
+```
+
+`key` ফাইল কাউকে দেবেন না। এবার [`wireguard/dns.conf.example`](wireguard/dns.conf.example) DNS সার্ভারে আর [`wireguard/proxy.conf.example`](wireguard/proxy.conf.example) proxy সার্ভারে `/etc/wireguard/wg0.conf` নামে রেখে বড় হাতের লেখাগুলো বদলান। তারপর দুটোতেই:
+
+```sh
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo ufw allow from OTHER_SERVER_IP to any port 51820 proto udp    # ufw থাকলে
+sudo systemctl enable --now wg-quick@wg0
+sudo wg show                     # "latest handshake" আসা চাই
+```
+
+`latest handshake` না এলে DNS সার্ভার থেকে `ping 10.77.0.2` দিয়ে আবার দেখুন।
+
+শুধু proxy সার্ভারে, যেন রিবুটের পর Docker WireGuard-এর পরে চালু হয়:
+
+```sh
+sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo cp routedns-rs/examples/two-servers/wireguard/docker-after-wireguard.conf /etc/systemd/system/docker.service.d/wireguard.conf
+sudo systemctl daemon-reload
+```
+
+## ৪. সার্টিফিকেট
+
+দুই সার্ভারেই `certs/`-এ `fullchain.pem` আর `privkey.pem` রাখুন। Container চলে 1000 নম্বর user হিসেবে:
+
+```sh
+sudo chown 1000:1000 certs/*.pem
+sudo chmod 600 certs/privkey.pem
+```
+
+নবায়নের পর একই নামে নতুন ফাইল রাখলেই হয়, restart লাগে না।
+
+## ৫. `.env`
+
+```sh
+cp .env.example .env && chmod 600 .env
+nano .env
+```
+
+**DNS সার্ভার**
+
+| নাম | কী |
+|---|---|
+| `ZONE` | `dns.example.com`, শুরুতে `*.` ছাড়া |
+| `PROXY_SERVER_IP` | `10.77.0.2`, বা ওপরের টেবিলের IP |
+| `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY` | গ্রাহকের তালিকা আর ডিভাইসের API |
+| `ADMIN_KEY` | `openssl rand -hex 32` |
+
+**Proxy সার্ভার**
+
+| নাম | কী |
+|---|---|
+| `ZONE`, `MAP_BASE_URL`, `API_KEY` | DNS সার্ভারের মতো একই |
+| `PUBLIC_IP` | এই সার্ভারের পাবলিক IP |
+| `DNS_SERVER_IP` | `10.77.0.1`। একাধিক DNS সার্ভার হলে মাঝে কমা |
+| `DNS_LISTEN_IP` | `10.77.0.2`। WireGuard না থাকলে `PUBLIC_IP`-র মান |
+| `BD_SOCKS5`, `BD_HTTP` | বাংলাদেশি সার্ভারে দুটোই **খালি**। বিদেশে হলে যেকোনো একটা |
+| `ADMIN_KEY` | আলাদা একটা, `openssl rand -hex 32` |
+
+কোনো মান বাদ পড়লে চালু হয় না, আর কোনটা নেই তা বলে দেয়।
+
+## ৬. চালু
+
+আগে proxy সার্ভার, তারপর DNS সার্ভার। নিজ নিজ ফোল্ডারে:
+
+```sh
+docker compose up -d --wait
+docker compose ps          # healthy দেখানো চাই
+```
+
+## ৭. যাচাই
+
+**DNS:** অন্য কোনো কম্পিউটার থেকে, একজন active গ্রাহকের কোড আর তালিকার একটা ডোমেইন দিয়ে (`apt install knot-dnsutils`):
+
+```sh
+kdig +tls-ca +tls-hostname=482913.dns.example.com @DNS_SERVER_PUBLIC_IP BD_DOMAIN
+```
+
+উত্তরে **proxy সার্ভারের পাবলিক IP** আসবে। মেয়াদ শেষ এমন কোড দিলে `NXDOMAIN`।
+
+**ট্রাফিক:** সঙ্গে সঙ্গে একই কম্পিউটার থেকে:
+
+```sh
+curl -sSI --resolve BD_DOMAIN:443:PROXY_SERVER_PUBLIC_IP https://BD_DOMAIN/
+```
+
+**গেটপাস:** proxy সার্ভারে, `~/proxy` ফোল্ডারে:
+
+```sh
+set -a; . ./.env; set +a
+api() { curl -sS --resolve "api.$ZONE:8443:127.0.0.1" -H "X-API-Key: $ADMIN_KEY" "$@"; }
+api "https://api.$ZONE:8443/api/v1/passes"
+```
+
+`passes`-এ আপনার IP আর কোড থাকবে। `api` নিচের কমান্ডগুলোতেও লাগবে।
+
+## ৮. `log` থেকে `enforce`
+
+শুরুতে মুড `log`: সবাই ঢুকতে পারে, কিন্তু কাদের সাবস্ক্রিপশন নেই তা `refused`-এ লেখা হয়। কয়েক দিন দেখুন।
+
+| `refused`-এ | মানে |
+|---|---|
+| শুধু অচেনা IP | `enforce` দিন |
+| আসল গ্রাহকের IP, `no-pass` | তার ফোনের DNS আর সাইট আলাদা IP দিয়ে যাচ্ছে, বা সে আপনার DNS ব্যবহার করছে না। আগে কারণ বের করুন। |
+| `inactive`, `suspended` | ঠিকই আছে, মেয়াদ নেই |
+
+```sh
+api -X PATCH -d '{"mode": "enforce"}' "https://api.$ZONE:8443/api/v1/passes"    # চালু
+api -X PATCH -d '{"mode": "log"}' "https://api.$ZONE:8443/api/v1/passes"        # ফেরত
+```
+
+মুড restart-এর পরেও থাকে।
+
+## ৯. রোজকার কাজ
+
+| কাজ | কীভাবে |
+|---|---|
+| আপডেট | `docker compose pull && docker compose up -d --wait`, আগে proxy সার্ভারে |
+| আগের ভার্সনে ফেরা | `.env`-এ `ROUTEDNS_RS_IMAGE=ghcr.io/rtlbd/routedns-rs:vX.Y.Z`, তারপর `docker compose up -d --wait` |
+| `.env` বা `config.toml` বদলের পর | `docker compose up -d --force-recreate --wait` |
+| লগ | `docker compose logs -f` |
+| গ্রাহক suspend | **দুই সার্ভারেই** `POST tenants/<code>/suspend` |
+| BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
+| আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
+
+`data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban আর গেটপাস। Backup:
+
+```sh
+docker run --rm -v routedns-proxy_data:/data:ro -v "$PWD:/backup" alpine tar czf /backup/data.tgz -C /data .
+```
+
+DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দেবেন না, `-v` এই volume মুছে দেয়।
+
+## ১০. সমস্যা হলে
+
+| যা দেখছেন | কারণ আর সমাধান |
+|---|---|
+| `cannot assign requested address` | `DNS_LISTEN_IP` এই সার্ভারে নেই। WireGuard চালু কি না দেখুন: `sudo wg show` |
+| `address already in use` | অন্য প্রোগ্রাম ওই পোর্টে আছে: `sudo ss -ltnup` |
+| `write it to .env` | লেখার শুরুতে যে নাম আছে, `.env`-এ সেটা নেই |
+| DNS ঠিক, কিন্তু BD সাইট খোলে না | Proxy সার্ভার থেকে `curl -sSI -m 10 https://BD_DOMAIN/`। না খুললে `.env`-এ বাংলাদেশি IP-র proxy দিন |
+| Container বারবার বন্ধ হচ্ছে | `docker compose logs`। বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
+| BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
+| `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |
+| সব গ্রাহক আটকে যাচ্ছে | মুড `log`-এ ফেরান, তারপর `refused`-এর কারণ দেখুন |
+| নতুন যোগ করা ডোমেইন proxy দিয়ে যায় না | নামটা দুই সার্ভারেই যোগ করতে হয় |
+
+## সীমা
+
+- একই পাবলিক IP-তে (একই WiFi বা মোবাইল অপারেটর) active গ্রাহক থাকলে, সেখানকার অন্যরাও proxy ব্যবহার করতে পারে।
+- শুধু TLS, অর্থাৎ HTTPS-এর মতো সংযোগ যায়। সাধারণ HTTP আর UDP যায় না।
+- Proxy সার্ভার বন্ধ থাকলে BD ডোমেইন চলে না, বাকি সব চলে।

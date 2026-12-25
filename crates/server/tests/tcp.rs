@@ -7,9 +7,8 @@ use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use rdns_core::metrics::Metrics;
 use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, reply};
-use rdns_proxy_protocol::{Tlv, encode_v2};
+use rdns_proxy_protocol::{TENANT_TLV, Tlv, encode_v2};
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
-use routedns_rs::tcp::TENANT_TLV;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -64,6 +63,7 @@ async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
         address: "127.0.0.1:0".parse().unwrap(),
         resolver: probe.clone(),
         allowed_net: vec![],
+        front: None,
         tenants: None,
         bans: None,
         connections: None,

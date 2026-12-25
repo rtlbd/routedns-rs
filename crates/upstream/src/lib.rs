@@ -11,6 +11,7 @@ mod udp;
 
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,10 +22,12 @@ use bytes::{Buf, BufMut, BytesMut};
 use hickory_proto::op::{Edns, Message, MessageType};
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
 use rdns_core::{
-    Answer, ClientInfo, ResolveError, Resolver, UpstreamAnswer, pad, rcode_name, strip_padding,
+    Answer, ClientInfo, ResolveError, Resolver, TenantId, UpstreamAnswer, pad, rcode_name,
+    strip_padding,
 };
 pub use rdns_dtls::MAX_MESSAGE;
 use rdns_dtls::{Session, Settings};
+use rdns_proxy_protocol::{TENANT_TLV, Tlv, encode_v2};
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -53,6 +56,9 @@ pub struct Options {
     pub port: u16,
     pub timeout: Duration,
     pub transport: Transport,
+    /// Tell the server the address and the tenant of the client with the PROXY
+    /// protocol. Then clients don't share connections. Not for DTLS.
+    pub proxy_protocol: bool,
 }
 
 pub enum Transport {
@@ -136,8 +142,24 @@ fn identity((certificate, key): (&Path, &Path)) -> anyhow::Result<Identity> {
 pub struct StreamClient {
     id: String,
     shared: Arc<Shared>,
-    /// Queue of the current connection, if there is one.
-    connection: Mutex<Option<mpsc::Sender<Request>>>,
+    connections: Mutex<Connections>,
+}
+
+/// Queues of the open connections.
+#[derive(Default)]
+struct Connections {
+    /// There is only one, without a source, if the server isn't told about
+    /// clients.
+    queues: HashMap<Option<Source>, mpsc::Sender<Request>>,
+    /// Size at which to look for those that were closed.
+    clean_at: usize,
+}
+
+/// Who asks, for the PROXY protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Source {
+    ip: IpAddr,
+    tenant: Option<TenantId>,
 }
 
 struct Shared {
@@ -199,25 +221,31 @@ impl StreamClient {
         Self {
             id,
             shared: Arc::new(shared),
-            connection: Mutex::new(None),
+            connections: Mutex::default(),
         }
     }
 
-    /// The queue of the current connection, or of a new one.
-    fn connection(&self) -> mpsc::Sender<Request> {
-        let mut current = self.connection.lock().unwrap();
-        if let Some(queue) = &*current
+    /// The queue of the open connection for this source, or of a new one.
+    fn connection(&self, source: Option<&Source>) -> mpsc::Sender<Request> {
+        let mut connections = self.connections.lock().unwrap();
+        let source = source.cloned();
+        if let Some(queue) = connections.queues.get(&source)
             && !queue.is_closed()
         {
             return queue.clone();
         }
+        if connections.queues.len() >= connections.clean_at.max(64) {
+            connections.queues.retain(|_, queue| !queue.is_closed());
+            connections.clean_at = connections.queues.len() * 2;
+        }
         let (queue, requests) = mpsc::channel(1024);
-        tokio::spawn(self.shared.clone().connection(requests));
-        *current = Some(queue.clone());
+        let connection = self.shared.clone().connection(source.clone(), requests);
+        tokio::spawn(connection);
+        connections.queues.insert(source, queue.clone());
         queue
     }
 
-    async fn exchange(&self, wire: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    async fn exchange(&self, wire: Vec<u8>, source: Option<&Source>) -> Result<Vec<u8>, Failure> {
         // The server may close a connection just as it is used again, so an
         // unanswered query gets a second chance on a new connection.
         for _ in 0..2 {
@@ -226,7 +254,7 @@ impl StreamClient {
                 wire: wire.clone(),
                 reply,
             };
-            if self.connection().send(request).await.is_ok()
+            if self.connection(source).send(request).await.is_ok()
                 && let Ok(result) = response.await
             {
                 return result;
@@ -257,7 +285,12 @@ impl Resolver for StreamClient {
         }
         let wire = outgoing.to_vec().map_err(|e| fail(e.to_string()))?;
 
-        let wire = match timeout(self.shared.options.timeout, self.exchange(wire)).await {
+        let source = self.shared.options.proxy_protocol.then(|| Source {
+            ip: client.source_ip.to_canonical(),
+            tenant: client.tenant.clone(),
+        });
+        let exchange = self.exchange(wire, source.as_ref());
+        let wire = match timeout(self.shared.options.timeout, exchange).await {
             Ok(result) => result.map_err(|e| fail(e.0))?,
             Err(_) => {
                 self.shared.stats.errors.inc("querytimeout");
@@ -274,15 +307,20 @@ trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 impl Shared {
-    async fn connect(&self) -> io::Result<Box<dyn Stream>> {
+    async fn connect(&self, source: Option<&Source>) -> io::Result<Box<dyn Stream>> {
         let options = &self.options;
         let server = (options.host.as_str(), options.port);
         if let Transport::Dtls { settings, .. } = &options.transport {
             let session = Session::connect(udp::connect(server).await?, settings.clone()).await?;
             return Ok(Box::new(session.into_stream().0));
         }
-        let stream = TcpStream::connect(server).await?;
+        let mut stream = TcpStream::connect(server).await?;
         stream.set_nodelay(true)?;
+        if let Some(source) = source {
+            stream
+                .write_all(&header(source, stream.peer_addr()?)?)
+                .await?;
+        }
         let Transport::Tls(tls) = &options.transport else {
             return Ok(Box::new(stream));
         };
@@ -294,9 +332,13 @@ impl Shared {
 
     /// Opens a connection and uses it for `requests` until it ends. Requests
     /// that are dropped unanswered can be tried on another connection.
-    async fn connection(self: Arc<Self>, mut requests: mpsc::Receiver<Request>) {
+    async fn connection(
+        self: Arc<Self>,
+        source: Option<Source>,
+        mut requests: mpsc::Receiver<Request>,
+    ) {
         let host = &self.options.host;
-        let connected = timeout(self.options.timeout, self.connect()).await;
+        let connected = timeout(self.options.timeout, self.connect(source.as_ref())).await;
         let stream = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok(stream) => stream,
             Err(error) => {
@@ -393,6 +435,16 @@ impl Shared {
             }
         }
     }
+}
+
+/// The first bytes of a connection for this client. Its port isn't known.
+fn header(source: &Source, server: SocketAddr) -> io::Result<Vec<u8>> {
+    let tenant = source.tenant.as_ref().map(|tenant| Tlv {
+        kind: TENANT_TLV,
+        value: tenant.as_str().into(),
+    });
+    let server = SocketAddr::new(server.ip().to_canonical(), server.port());
+    encode_v2(SocketAddr::new(source.ip, 0), server, tenant.as_slice()).map_err(io::Error::other)
 }
 
 /// Sends everything in `output`. Can be cancelled and called again.

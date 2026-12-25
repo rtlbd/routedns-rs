@@ -1,0 +1,52 @@
+# The DNS server. Fill in .env first, see README.md, and then:
+#   docker compose up -d
+name: routedns-dns
+
+services:
+  dns:
+    image: ${ROUTEDNS_RS_IMAGE:-ghcr.io/rtlbd/routedns-rs:latest}
+    restart: unless-stopped
+    ports:
+      # DNS over TLS, and over QUIC. Only IPv4, as customers need the same address
+      # here and on the proxy server.
+      - "0.0.0.0:853:853/tcp"
+      - "0.0.0.0:853:853/udp"
+      # DNS over HTTPS, and HTTP/3
+      - "0.0.0.0:443:443/tcp"
+      - "0.0.0.0:443:443/udp"
+      # The admin API, only from this machine
+      - "127.0.0.1:8443:8443/tcp"
+    environment:
+      ZONE: ${ZONE:?write it to .env}
+      PROXY_SERVER_IP: ${PROXY_SERVER_IP:?write it to .env}
+      MAP_BASE_URL: ${MAP_BASE_URL:?write it to .env}
+      BIND_BASE_URL: ${BIND_BASE_URL:?write it to .env}
+      API_KEY: ${API_KEY:?write it to .env}
+      ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
+    volumes:
+      - ./config.toml:/etc/routedns-rs/config.toml:ro
+      # fullchain.pem and privkey.pem, readable for the user with ID 1000
+      - ./certs:/certs:ro
+      - data:/data
+    # For the lists from the web, before this server can answer itself
+    dns: [1.1.1.1, 8.8.8.8]
+    healthcheck:
+      test: ["CMD", "/routedns-rs", "--probe", "127.0.0.1:853"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      start_interval: 1s
+      retries: 5
+    ulimits:
+      nofile: { soft: 100000, hard: 100000 }
+    # At most 1 GB, then the oldest part is removed.
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "20" }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  # Customers, lists, bans. They have to survive an update.
+  data:

@@ -193,6 +193,10 @@ fn parse_tlvs(mut buf: &[u8]) -> Result<Vec<Tlv>, Error> {
     Ok(tlvs)
 }
 
+/// PROXY protocol v2 TLV that carries the tenant code. HAProxy sets it with
+/// `set-proxy-v2-tlv-fmt(0xE1)`.
+pub const TENANT_TLV: u8 = 0xE1;
+
 /// Encodes a v2 `PROXY` header for a TCP client, as HAProxy's `send-proxy-v2`
 /// does. If the families differ, both addresses are sent as IPv6.
 pub fn encode_v2(

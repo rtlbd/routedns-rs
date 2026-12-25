@@ -76,6 +76,7 @@ Complete configurations to start from:
 | [all-in-one](examples/all-in-one.toml) | The same, and the traffic for Bangladeshi names, only for customers with a subscription |
 | [nextdns](examples/nextdns.toml) | A profile of NextDNS |
 | [sni-proxy](examples/sni-proxy.toml) | Carries the traffic for some names itself, next to DoT, DoH and DoQ |
+| [two-servers](examples/two-servers) | DNS for customers on one server, and on another one the traffic for Bangladeshi names, only for customers with a subscription |
 | [bd-proxy](examples/bd-proxy.toml) | Carries the traffic for Bangladeshi names, through SOCKS5 and HTTP proxies |
 | [proxies](examples/proxies.toml) | HTTP and SOCKS5 proxies for browsers and apps |
 
@@ -483,6 +484,8 @@ The first of the `routes` that matches is used:
   asked with `CONNECT <name>:<port>`, also only for given `names`.
   `socks5://ip:port` is a SOCKS5 proxy, which also gets the name and looks it up
   itself. Both can have a login: `socks5://user:password@ip:port`.
+  `servers = ["direct"]` is the same as only `resolver`, which has to be there as
+  well. With `servers = ["${PROXY}"]`, the environment can then choose.
 - `balance`: `fail-back` uses the first server that works, `round-robin` all in
   turns. A server that can't be reached within 3 seconds, or a proxy that
   refuses the login, is only used for lack of others for 30 seconds.
@@ -520,11 +523,15 @@ subscribers = "log"
   client a pass, before the first answer. It lasts as long as the connection, and
   `ttl` seconds after it. Tenants that don't exist, are suspended, or have too
   many devices don't get one.
+- With DNS on [another server](#dns-on-another-server), each of its questions for
+  a client gives a pass.
 - The subscription is checked for each connection through the proxy, so a pass is
   worth nothing without one. When it ends, or the tenant is suspended, open
   connections through the proxy are closed as well.
 - `log` lets everyone through, and the [API](#admin-api) lists who has no
   subscription. `enforce` turns them away. `off` does nothing. Begin with `log`.
+- If all routes have `names` or `bd-route`, `enforce` closes connections without a
+  pass before they have said anything. Then the site isn't known.
 - With `file`, passes are still there after a restart, and the API can change the
   mode. That counts until `subscribers` in the configuration is changed.
 - This is only for routes with `names` or `bd-route`, and not for names of the
@@ -536,6 +543,41 @@ subscribers = "log"
   should only have an IPv4 address in DNS.
 - `routedns.listener.<id>.pass` counts `ok`, `inactive`, `suspended` and
   `no-pass`. The [log](#log-of-the-proxies) has the same in `pass`, and `tenant`.
+
+### DNS on another server
+
+The DNS server that the clients use can tell the server with the SNI proxy who
+asks. Both have to be this program. [examples/two-servers](examples/two-servers) has
+a folder for each, with a compose file, and only `.env` to fill in.
+
+```toml
+# On the DNS server
+[resolvers.proxy-server]
+address = "10.77.0.2:53"
+protocol = "tcp"
+proxy-protocol = true
+
+# On the server with the SNI proxy
+[listeners.dns]
+protocol = "tcp"
+resolver = "bd"
+proxy-protocol = true
+trusted-proxy = ["10.77.0.1"]
+```
+
+- `proxy-protocol` in a resolver, for `tcp` and `dot`, sends the address and the
+  tenant of the client at the start of each connection. So each client has its own
+  connection, which is closed after 10 seconds without a response.
+- **There must not be a cache between**, on the DNS server, or the other one
+  doesn't hear of most clients.
+- `trusted-proxy` are the only ones that may connect. Only with it, clients with a
+  tenant get a pass. `allowed-net` is about the addresses of the clients.
+- The answer doesn't depend on the tenant, since the DNS server has already
+  decided. The SNI proxy checks the subscription, so it needs the same `[tenants]`.
+- This header isn't encrypted, not even with `dot`. Use a network of your own, or
+  WireGuard.
+- Several DNS servers can use one proxy server. With several proxy servers, the
+  one that answers is the one that gets the pass and the traffic.
 
 ## HTTP and SOCKS5 proxies
 
@@ -575,7 +617,8 @@ reason, such as `login`, `forbidden` or `unavailable`. `tenant` and `pass` are o
 for SNI proxies with [subscribers](#subscribers). With `client_port`, a
 mobile operator can tell customers apart that share an address. Paths, contents
 and passwords aren't in it. Clients that are banned or over a limit are only
-counted, and so are those that never asked for a site.
+counted, and so are those that never asked for a site, unless their tenant is
+known.
 
 ## Docker
 
@@ -583,6 +626,7 @@ counted, and so are those that never asked for a site.
 docker build -t routedns-rs .
 deploy/test/default.py routedns-rs # tests it without a configuration
 deploy/test/run.py routedns-rs     # tests it behind HAProxy, with fake upstreams
+sudo deploy/test/two_servers.py routedns-rs # tests examples/two-servers
 ```
 
 CI does the same for every change, but only pushes the images of
@@ -644,9 +688,11 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   An answer is also cached when its client has left.
 - After a failure of Valkey, the cache does without it for a second at a time.
   In RouteDNS every query waits for the timeout.
-- `${NAME}` is read from the environment where a value can be secret:
-  `redis-password`, `reset-token`, `key-seed` and the `servers` of an SNI proxy.
-  It has to be the whole value, and isn't replaced anywhere else.
+- `${NAME}` is read from the environment where a value can be secret, or belongs
+  to the machine: `redis-password`, `reset-token`, `key-seed`, the `servers` of an
+  SNI proxy, networks, the `zone` of `[tenants]`, the `address` of a resolver, and
+  each word of an `answer`, such as `IN 60 A ${PUBLIC_IP}`. Otherwise, it has to be
+  the whole value, and isn't replaced anywhere else.
 - `a.example` and `b.a.example` can be on the same list. In RouteDNS, a rule
   for a name stops working if there is also one for a name below it.
 - An invalid line in a list is skipped instead of failing the list. An empty
