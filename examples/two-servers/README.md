@@ -17,6 +17,7 @@
 |---|---|
 | [`dns/`](dns) | DNS সার্ভারে |
 | [`proxy/`](proxy) | Proxy সার্ভারে |
+| [`update.sh`](update.sh), [`panel.sh`](panel.sh) | দুই সার্ভারেই, `.env`-এর পাশে। আপডেট, আর ওয়েব প্যানেল |
 | [`wireguard/`](wireguard) | লাগে না। শুধু নিজের WireGuard ব্যবহার করতে চাইলে |
 
 `config.toml` বদলাতে হয় না, সব মান `.env`-এ।
@@ -45,8 +46,8 @@ Proxy সার্ভার থেকে সাইট খোলে কি না
 
 ```sh
 git clone --depth 1 https://github.com/rtlbd/routedns-rs
-cp -r routedns-rs/examples/two-servers/dns   ~/dns      # DNS সার্ভারে
-cp -r routedns-rs/examples/two-servers/proxy ~/proxy    # Proxy সার্ভারে
+cp -r routedns-rs/examples/two-servers/dns   ~/dns   && cp routedns-rs/examples/two-servers/*.sh ~/dns      # DNS সার্ভারে
+cp -r routedns-rs/examples/two-servers/proxy ~/proxy && cp routedns-rs/examples/two-servers/*.sh ~/proxy    # Proxy সার্ভারে
 docker login ghcr.io                                    # image private হলে
 ```
 
@@ -210,14 +211,36 @@ api -X DELETE http://127.0.0.1:8443/api/v1/passes/IP                         # �
 
 | কাজ | কীভাবে |
 |---|---|
-| আপডেট | `docker compose pull && docker compose up -d --wait`, আগে proxy সার্ভারে |
-| আগের ভার্সনে ফেরা | `.env`-এ `ROUTEDNS_RS_IMAGE=ghcr.io/rtlbd/routedns-rs:vX.Y.Z`, তারপর `docker compose up -d --wait` |
+| আপডেট | `./update.sh`, আগে proxy সার্ভারে। নিচে দেখুন |
+| আগের ভার্সনে ফেরা | `./update.sh --back` |
 | `.env` বা `config.toml` বদলের পর | `docker compose up -d --force-recreate --wait` |
 | লগ | `docker compose logs -f` |
 | একজন গ্রাহকের কেন চলছে না | দুই সার্ভারে `GET tenants/<code>/diagnose?ip=IP`। `ip` না দিলেও চলে |
 | গ্রাহক suspend | **দুই সার্ভারেই** `POST tenants/<code>/suspend` |
 | BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
 | আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
+
+### আপডেট
+
+`update.sh` না থাকলে একবার, সার্ভারের নিজের ফোল্ডারে (`~/dns` বা `~/proxy`):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/two-servers/update.sh && chmod +x update.sh
+```
+
+তারপর **আগে proxy সার্ভারে**, ধাপ ৭ দিয়ে যাচাই করে DNS সার্ভারে:
+
+```sh
+./update.sh             # শেষ রিলিজে। নির্দিষ্ট ভার্সনে: ./update.sh v1.2.3
+```
+
+- নতুন `config.toml` আর `docker-compose.yml` নিজেই আনে। আপনি ওখানে কিছু বদলালে, যেমন বাড়তি পোর্ট, সেটা রেখে দেয় (`git` লাগে)। না মিললে কিছু না বদলেই থামে।
+- নতুন ভার্সন কনফিগ মানে কি না পুরনোটা চলতে থাকতেই দেখে নেয়।
+- বদলের সময় DNS কয়েক সেকেন্ড বন্ধ থাকে। নতুনটা চালু না হলে নিজেই আগের ভার্সন আর ডেটায় ফেরে, তখন মোট এক-দুই মিনিট লাগতে পারে।
+- `.env`-এ ভার্সনটা লিখে দেয়, তাই পরে `docker compose pull` দিয়ে আপডেট হয় না।
+- শেষ তিনটা backup `backup/`-এ থাকে। **ওখানে গ্রাহকের তালিকা আর সব চাবি আছে, কাউকে দেবেন না।**
+
+`./update.sh --back` আগের ভার্সন আর তার ফাইল ফেরায়। এখনকার ban, গেটপাস আর `.env`-এর বাকি মান থেকে যায়।
 
 ### Telegram-এ খবর
 
@@ -289,7 +312,29 @@ npm run deploy -- --domain panel.example.com
 
 `https://panel.example.com` খুললে সার্ভারের ঠিকানা চাইবে। ঠিকানাটা এখনই ঠিক করুন: পরে বদলালে passkey আর চলে না।
 
-### খ. Tunnel, প্রতি সার্ভারের জন্য একটা
+### খ. সার্ভার জোড়া, `panel.sh` দিয়ে
+
+`v0.5.0` বা নতুন চাই, নইলে আগে `./update.sh`। সার্ভার চালু থাকতে, প্রতি সার্ভারের নিজের ফোল্ডারে:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/two-servers/panel.sh && chmod +x panel.sh
+./panel.sh --panel panel.example.com --api dns-api.example.com        # DNS সার্ভারে
+./panel.sh --panel panel.example.com --api proxy-api.example.com      # Proxy সার্ভারে
+```
+
+এটা একটা Cloudflare API token চায়, কোথাও রাখে না। [এখানে](https://dash.cloudflare.com/profile/api-tokens) **Create Custom Token** দিয়ে বানান, শুধু নিজের ডোমেইনের জন্য, আর কাজ শেষে মুছে দিন:
+
+| | | |
+|---|---|---|
+| Account | Cloudflare Tunnel | Edit |
+| Zone | Zone | Read |
+| Zone | DNS | Edit |
+
+Tunnel, DNS রেকর্ড আর `.env` নিজেই করে, বাইরে থেকে মিলিয়ে দেখে, শেষে **setup code** দেখায়। ওটা নিয়ে সোজা "ঙ"-তে যান। বদলের সময় সার্ভার কয়েক সেকেন্ড বন্ধ থাকে। আবার চালালে ক্ষতি নেই। ঠিকানাটা আগে থেকে অন্য কিছুতে ব্যবহার হলে হাত না দিয়ে থামে।
+
+"গ" আর "ঘ" শুধু হাতে করতে চাইলে।
+
+### গ. হাতে: tunnel, প্রতি সার্ভারের জন্য একটা
 
 Cloudflare dashboard-এ **Networking > Tunnels**-এ একটা tunnel বানান, নাম `dns`। যে install command দেখায় সেটা চালাবেন না, শুধু ভেতরের `eyJ...` লেখাটা কপি করুন: ওটাই token। তারপর tunnel-এর **Routes** ট্যাবে **Published application** যোগ করুন:
 
@@ -306,7 +351,7 @@ Proxy সার্ভারের জন্য `proxy` নামে আরেক
 - Token পেলে অন্য কেউ আপনার tunnel চালাতে পারে, তাই গোপন রাখুন।
 - এই দুই ঠিকানায় Cloudflare Access বসাবেন না, ব্রাউজার তখন API-তে পৌঁছায় না। চাইলে `panel.example.com`-এ বসান।
 
-### গ. `.env`, দুই সার্ভারেই
+### ঘ. হাতে: `.env`, দুই সার্ভারেই
 
 ```
 PANEL_ORIGIN=https://panel.example.com
@@ -314,10 +359,10 @@ TUNNEL_TOKEN=এই_সার্ভারের_token
 COMPOSE_PROFILES=panel
 ```
 
-আগে থেকে সার্ভার চললে নতুন `config.toml` আর `docker-compose.yml`-ও কপি করুন, `.env` রেখে দিন। তারপর:
+আগে থেকে সার্ভার চললে আগে `./update.sh`। তারপর:
 
 ```sh
-docker compose pull && docker compose up -d --force-recreate --wait
+docker compose up -d --wait
 docker compose logs tunnel | tail          # "Registered tunnel connection" আসা চাই
 ```
 
@@ -328,9 +373,9 @@ curl -sS https://dns-api.example.com/api/v1/login; echo
 curl -sS -o /dev/null -w '%{http_code}\n' https://dns-api.example.com/routedns/vars
 ```
 
-### ঘ. প্রথমবার ঢোকা
+### ঙ. প্রথমবার ঢোকা
 
-একাউন্ট না থাকলে সার্ভার লগে একটা setup code লেখে, এক ঘণ্টা চলে:
+Setup code এক ঘণ্টা চলে। `panel.sh` সেটা দেখায়, আর একাউন্ট না থাকলে চালুর সময় লগেও আসে:
 
 ```sh
 docker compose logs | grep 'setup code'
@@ -369,7 +414,7 @@ docker compose --profile panel down && docker compose up -d --wait
 | Container বারবার বন্ধ হচ্ছে | `docker compose logs`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
 | DNS সার্ভারের লগে `the server doesn't answer` | ওপরের মতো। শুধু এনক্রিপশন চালু থাকলে হয়? তাহলে দুই `.env`-এর `LINK_SECRET` এক নয় |
-| প্যানেল বলে সার্ভার থেকে উত্তর আসেনি | `PANEL_ORIGIN` ব্রাউজারের ঠিকানার সাথে হুবহু এক কি না দেখুন, শেষে `/` ছাড়া। তারপর ধাপ ১০-গ-এর দুই `curl` |
+| প্যানেল বলে সার্ভার থেকে উত্তর আসেনি | `PANEL_ORIGIN` ব্রাউজারের ঠিকানার সাথে হুবহু এক কি না দেখুন, শেষে `/` ছাড়া। তারপর ধাপ ১০-ঘ-এর দুই `curl` |
 | `docker compose ps`-এ `tunnel` বারবার `Restarting` | `TUNNEL_TOKEN` ভুল: `eyJ` দিয়ে শুরু পুরো লেখাটা চাই |
 | `curl`-এ `502` | Tunnel-এর Service ঠিকানা ভুল, বা DNS সার্ভারে Origin Server Name নেই। `docker compose logs tunnel` |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |

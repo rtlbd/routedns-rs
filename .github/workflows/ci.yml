@@ -25,6 +25,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --locked --package routedns-rs
       - run: python3 tests/examples.py
+      - run: shellcheck examples/two-servers/*.sh
       - run: deploy/release.py # fails if the version isn't the same everywhere
 
   dependencies:
