@@ -1,21 +1,26 @@
 //! The last queries and statistics about them, for the admin API. They are kept
 //! in a file. Answering queries never waits for it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+// Its hashes take less time than those of std.
+use hashbrown::HashMap;
 use hickory_proto::op::Message;
+use hickory_proto::rr::{Name, RData, RecordType};
 use jiff::Timestamp;
 use rdns_core::metrics::Counter;
-use rdns_core::{Answer, ClientInfo, Notes, ResolveError, Service, Status, rcode_name};
-use rdns_groups::answer_texts;
+use rdns_core::{Answer, ClientInfo, Notes, ResolveError, Service, Status, TenantId, rcode_name};
+use rdns_groups::answer_data;
 use rusqlite::{Connection, OptionalExtension, named_params, params};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 
 use crate::database;
@@ -33,41 +38,101 @@ const LENGTHS: [i64; 3] = [PERIOD, HOUR, 6 * HOUR];
 /// can have twice as many. Clients can ask for any number of names.
 const MAX_ROWS: usize = 500;
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
-/// Those that aren't saved yet. More are only counted.
-const MAX_UNSAVED: usize = 100_000;
-/// Queries that a slow reader of the live queries can be behind.
-const LIVE_QUEUE: usize = 1024;
+/// How often queries are counted, and shown to those who watch.
+const COUNT_INTERVAL: Duration = Duration::from_millis(100);
+/// With this many, whoever adds one counts them, so that they can't pile up.
+const MAX_UNCOUNTED: usize = 20_000;
+/// Queries are kept in pieces of this many. The memory of larger ones isn't
+/// always given back, and making them larger would take a while.
+const CHUNK: usize = 256;
+/// With this many that aren't saved yet, new ones are only counted. Saving takes
+/// longer than all the rest, and with so many per second the file only has the
+/// last seconds anyway.
+const MAX_UNSAVED: usize = 50_000;
+/// How often queries can be counted while a slow reader of the live queries
+/// doesn't take them.
+const LIVE_QUEUE: usize = 16;
 /// More answers of a query aren't kept.
 const MAX_ANSWERS: usize = 20;
+
+/// What an answered query leaves behind. Everything that takes longer, like
+/// writing the texts, is done later by [`History::count`].
+struct Answered {
+    time: Timestamp,
+    client: IpAddr,
+    tenant: Option<TenantId>,
+    listener: Arc<str>,
+    question: Option<(Name, RecordType)>,
+    rcode: &'static str,
+    status: Status,
+    elapsed: Duration,
+    answers: Vec<RData>,
+    notes: Notes,
+}
 
 pub struct Entry {
     id: u64,
     time: Timestamp,
     client: IpAddr,
-    tenant: String,
+    /// The same as a text, which is needed several times.
+    client_text: String,
+    tenant: Option<TenantId>,
     listener: Arc<str>,
     /// In lower case and without the dot at the end, except for the root.
     name: String,
-    record_type: String,
+    record_type: &'static str,
     /// Empty if there was no response.
     rcode: &'static str,
     status: Status,
     elapsed: Duration,
-    answers: Vec<String>,
+    answers: Vec<RData>,
     notes: Notes,
 }
 
 impl Entry {
+    fn new(id: u64, query: Answered) -> Self {
+        let (name, record_type) = query
+            .question
+            .map_or_else(Default::default, |(name, kind)| {
+                let mut name = name.to_ascii();
+                name.make_ascii_lowercase();
+                if name.len() > 1 {
+                    name.truncate(name.trim_end_matches('.').len());
+                }
+                (name, kind.into())
+            });
+        Self {
+            id,
+            time: query.time,
+            client: query.client,
+            client_text: query.client.to_string(),
+            tenant: query.tenant,
+            listener: query.listener,
+            name,
+            record_type,
+            rcode: query.rcode,
+            status: query.status,
+            elapsed: query.elapsed,
+            answers: query.answers,
+            notes: query.notes,
+        }
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
 
+    /// Empty if there is none.
+    fn tenant(&self) -> &str {
+        self.tenant.as_ref().map_or("", TenantId::as_str)
+    }
+
     pub fn to_json(&self) -> Value {
-        let mut query = self.details();
+        let mut query = json!(self.details());
         query["id"] = self.id.into();
         query["time"] = json!(format!("{:.3}", self.time));
-        query["client"] = json!(self.client);
-        query["tenant"] = json!(text(&self.tenant));
+        query["client"] = json!(self.client_text);
+        query["tenant"] = json!(text(self.tenant()));
         query["listener"] = json!(*self.listener);
         query["name"] = json!(self.name);
         query["type"] = json!(self.record_type);
@@ -77,23 +142,44 @@ impl Entry {
         query
     }
 
-    /// What nobody can filter by.
-    fn details(&self) -> Value {
+    fn details(&self) -> Details<'_> {
         let notes = &self.notes;
-        json!({
-            "answers": self.answers,
-            "cached": notes.cached,
-            "rule": notes.rule.as_ref().map(|rule| json!({
-                "group": rule.group,
-                "list": text(&rule.list),
-                "rule": text(&rule.rule),
-            })),
-            "upstream": notes.upstream.as_ref().map(|upstream| json!({
-                "id": upstream.id,
-                "elapsed_ms": milliseconds(upstream.elapsed),
-            })),
-        })
+        Details {
+            answers: self.answers.iter().map(answer_data).collect(),
+            cached: notes.cached,
+            rule: notes.rule.as_ref().map(|rule| RuleDetails {
+                group: &rule.group,
+                list: text(&rule.list),
+                rule: text(&rule.rule),
+            }),
+            upstream: notes.upstream.as_ref().map(|upstream| UpstreamDetails {
+                id: &upstream.id,
+                elapsed_ms: milliseconds(upstream.elapsed),
+            }),
+        }
     }
+}
+
+/// What nobody can filter by. It is one column in the file.
+#[derive(Serialize)]
+struct Details<'a> {
+    answers: Vec<String>,
+    cached: Option<bool>,
+    rule: Option<RuleDetails<'a>>,
+    upstream: Option<UpstreamDetails<'a>>,
+}
+
+#[derive(Serialize)]
+struct RuleDetails<'a> {
+    group: &'a str,
+    list: Option<&'a str>,
+    rule: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct UpstreamDetails<'a> {
+    id: &'a str,
+    elapsed_ms: f64,
 }
 
 /// The same as [`Entry::to_json`], for a query in the file.
@@ -152,8 +238,8 @@ impl Filter {
         };
         self.client.is_none_or(|client| client == entry.client)
             && self.status.is_none_or(|status| status == entry.status)
-            && is(&self.tenant, &entry.tenant)
-            && is(&self.record_type, &entry.record_type)
+            && is(&self.tenant, entry.tenant())
+            && is(&self.record_type, entry.record_type)
             && self
                 .name
                 .as_ref()
@@ -367,9 +453,9 @@ impl Period {
             }
         };
         count(Top::Names, &entry.name, entry.elapsed);
-        count(Top::Clients, &entry.client.to_string(), entry.elapsed);
-        count(Top::Tenants, &entry.tenant, entry.elapsed);
-        count(Top::Types, &entry.record_type, entry.elapsed);
+        count(Top::Clients, &entry.client_text, entry.elapsed);
+        count(Top::Tenants, entry.tenant(), entry.elapsed);
+        count(Top::Types, entry.record_type, entry.elapsed);
         count(Top::Rcodes, entry.rcode, entry.elapsed);
         count(Top::Listeners, &entry.listener, entry.elapsed);
         if status == Status::Blocked {
@@ -387,20 +473,71 @@ impl Period {
 pub struct History {
     /// How many queries to keep.
     size: u64,
+    /// The oldest first, without an ID, in chunks that aren't empty. Every
+    /// answer waits for this lock, so nobody keeps it for long.
+    answered: Mutex<Vec<Vec<Answered>>>,
+    /// Whoever needs several locks them from the last one here to the first.
     state: Mutex<State>,
-    /// Whoever needs both locks this one first.
     database: Mutex<Connection>,
-    live: broadcast::Sender<Arc<Entry>>,
+    live: broadcast::Sender<Arc<Batch>>,
     /// Queries that couldn't be saved.
     lost: Counter,
 }
 
-/// What isn't in the file yet.
+/// Queries that were counted together, in chunks. Neither is ever empty.
+pub struct Batch(Vec<Vec<Entry>>);
+
+impl Batch {
+    /// The oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+        self.0.iter().flatten()
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
+    }
+
+    fn first(&self) -> &Entry {
+        &self.0[0][0]
+    }
+
+    fn last(&self) -> &Entry {
+        let last = self.0.last().and_then(|chunk| chunk.last());
+        last.expect("it isn't empty")
+    }
+}
+
+/// Queries from now on.
+pub struct Live {
+    batches: broadcast::Receiver<Arc<Batch>>,
+    last_id: u64,
+}
+
+impl Live {
+    /// The next queries, and how many were missed before them. `None` when
+    /// there won't be any more.
+    pub async fn next(&mut self) -> Option<(u64, Arc<Batch>)> {
+        loop {
+            match self.batches.recv().await {
+                Ok(batch) => {
+                    let missed = batch.first().id - self.last_id - 1;
+                    self.last_id = batch.last().id;
+                    return Some((missed, batch));
+                }
+                // The IDs of the next ones tell how many.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+/// What was counted, but isn't in the file yet.
 #[derive(Default)]
 struct State {
     last_id: u64,
     /// The oldest first, like the periods.
-    queries: Vec<Arc<Entry>>,
+    batches: Vec<Arc<Batch>>,
     periods: VecDeque<Period>,
 }
 
@@ -416,6 +553,7 @@ impl History {
         };
         Ok(Self {
             size,
+            answered: Mutex::default(),
             state: Mutex::new(state),
             database: Mutex::new(database),
             live: broadcast::Sender::new(LIVE_QUEUE),
@@ -445,56 +583,87 @@ impl History {
         result: &Result<Answer, ResolveError>,
         elapsed: Duration,
     ) {
-        let notes = client.trace.notes();
+        let notes = client.trace.take();
         let message = result.as_ref().ok().and_then(Answer::message);
-        let (name, record_type) = query.queries.first().map_or_else(Default::default, |q| {
-            let mut name = q.name().to_ascii().to_ascii_lowercase();
-            if name.len() > 1 {
-                name.truncate(name.trim_end_matches('.').len());
-            }
-            (name, q.query_type().to_string())
-        });
-        let mut answers = message.map(answer_texts).unwrap_or_default();
-        answers.truncate(MAX_ANSWERS);
-        let mut entry = Entry {
-            id: 0,
+        let answers = message.map(|m| m.answers.iter()).unwrap_or_default();
+        let answered = Answered {
             time,
             client: client.source_ip,
-            tenant: client
-                .tenant
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            tenant: client.tenant.clone(),
             listener: client.listener.clone(),
-            name,
-            record_type,
+            question: query
+                .queries
+                .first()
+                .map(|query| (query.name().clone(), query.query_type())),
             rcode: message.map_or("", |m| rcode_name(m.metadata.response_code)),
             status: Status::new(result, &notes),
             elapsed,
-            answers,
+            answers: answers.take(MAX_ANSWERS).map(|r| r.data.clone()).collect(),
             notes,
         };
+        let waiting = {
+            let mut all = self.answered.lock().unwrap();
+            match all.last_mut() {
+                Some(chunk) if chunk.len() < CHUNK => chunk.push(answered),
+                _ => {
+                    let mut chunk = Vec::with_capacity(CHUNK);
+                    chunk.push(answered);
+                    all.push(chunk);
+                }
+            }
+            all.len() * CHUNK
+        };
+        // Unless someone is doing it already
+        if waiting >= MAX_UNCOUNTED
+            && let Ok(mut state) = self.state.try_lock()
+        {
+            self.count(&mut state);
+        }
+    }
 
-        let mut state = self.state.lock().unwrap();
-        state.last_id += 1;
-        entry.id = state.last_id;
-        let start = time.as_second().div_euclid(PERIOD) * PERIOD;
-        if state.periods.back().is_none_or(|last| last.start < start) {
-            state.periods.push_back(Period {
-                start,
-                ..Period::default()
-            });
+    /// Counts the queries that were answered since the last time.
+    fn count(&self, state: &mut State) {
+        let answered = std::mem::take(&mut *self.answered.lock().unwrap());
+        if answered.is_empty() {
+            return;
         }
-        let period = state.periods.back_mut().expect("there is one now");
-        period.count(&entry);
-        let entry = Arc::new(entry);
-        if state.queries.len() < MAX_UNSAVED {
-            state.queries.push(entry.clone());
+        let mut new = |query| {
+            state.last_id += 1;
+            Entry::new(state.last_id, query)
+        };
+        // Each chunk stays in the same memory.
+        let chunks = answered.into_iter();
+        let batch = Batch(
+            chunks
+                .map(|c| c.into_iter().map(&mut new).collect())
+                .collect(),
+        );
+        for entry in batch.iter() {
+            let start = entry.time.as_second().div_euclid(PERIOD) * PERIOD;
+            if state.periods.back().is_none_or(|last| last.start < start) {
+                state.periods.push_back(Period {
+                    start,
+                    ..Period::default()
+                });
+            }
+            let period = state.periods.back_mut().expect("there is one now");
+            period.count(entry);
+        }
+        let batch = Arc::new(batch);
+        if state.batches.iter().map(|b| b.len()).sum::<usize>() < MAX_UNSAVED {
+            state.batches.push(batch.clone());
         } else {
-            self.lost.inc();
+            self.lost.add(batch.len() as u64);
         }
-        // Inside the lock, so that they are in order. Fails without readers.
-        let _ = self.live.send(entry);
+        // Fails without readers.
+        let _ = self.live.send(batch);
+    }
+
+    /// What is known, including the last queries.
+    fn state(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap();
+        self.count(&mut state);
+        state
     }
 
     /// Saves queries, and the periods that started before a time.
@@ -517,28 +686,31 @@ impl History {
     }
 
     fn save_queries(&self, database: &mut MutexGuard<Connection>) -> rusqlite::Result<()> {
-        let queries = std::mem::take(&mut self.state.lock().unwrap().queries);
-        let (Some(first), Some(last)) = (queries.first(), queries.last()) else {
+        let batches = std::mem::take(&mut self.state().batches);
+        let (Some(first), Some(last)) = (batches.first(), batches.last()) else {
             return Ok(());
         };
+        let (first, last) = (first.first(), last.last());
         let mut save = || {
             let transaction = database.transaction()?;
             let mut insert = transaction.prepare_cached(
                 "INSERT INTO queries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
-            for entry in &queries {
+            for entry in batches.iter().flat_map(|batch| batch.iter()) {
+                let details = serde_json::to_string(&entry.details())
+                    .expect("it only has what JSON can have");
                 insert.execute(params![
                     entry.id as i64,
                     entry.time.as_microsecond(),
-                    entry.client.to_string(),
-                    entry.tenant,
+                    entry.client_text,
+                    entry.tenant(),
                     &*entry.listener,
                     entry.name,
                     entry.record_type,
                     entry.rcode,
                     entry.status.as_str(),
                     microseconds(entry.elapsed),
-                    entry.details().to_string(),
+                    details,
                 ])?;
             }
             drop(insert);
@@ -556,9 +728,13 @@ impl History {
         save().inspect_err(|_| self.lost.add(last.id - first.id + 1))
     }
 
-    /// Queries from now on.
-    pub fn live(&self) -> broadcast::Receiver<Arc<Entry>> {
-        self.live.subscribe()
+    pub fn live(&self) -> Live {
+        // Locked, so that it starts right after the last one.
+        let state = self.state();
+        Live {
+            batches: self.live.subscribe(),
+            last_id: state.last_id,
+        }
     }
 
     /// The latest queries first, those with an ID below `before`.
@@ -645,7 +821,7 @@ impl History {
             };
             tables[table].add(row.get_ref(1)?.as_str()?, sum);
         }
-        for period in &self.state.lock().unwrap().periods {
+        for period in &self.state().periods {
             if period.start < from {
                 continue;
             }
@@ -691,6 +867,18 @@ impl History {
 #[async_trait]
 impl Service for History {
     async fn start(self: Arc<Self>) -> anyhow::Result<()> {
+        let this = Arc::downgrade(&self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(COUNT_INTERVAL).await;
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                if !this.answered.lock().unwrap().is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || drop(this.state())).await;
+                }
+            }
+        });
         let this = Arc::downgrade(&self);
         tokio::spawn(async move {
             let mut failed = false;
@@ -838,8 +1026,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finds_queries() {
+    #[tokio::test]
+    async fn finds_queries() {
         let kept = Kept::new("queries");
         let history = kept.open(3);
         let mut live = history.live();
@@ -872,12 +1060,13 @@ mod tests {
         };
         assert_eq!(ids(blocked, None, 10), [3]);
 
-        assert_eq!(live.try_recv().unwrap().id(), 1);
-        assert_eq!(live.len(), 3);
-        live.try_recv().unwrap();
+        let (missed, batch) = live.next().await.unwrap();
+        assert_eq!(missed, 0);
+        let live_ids: Vec<_> = batch.iter().map(|entry| entry.id()).collect();
+        assert_eq!(live_ids, [1, 2, 3, 4]);
         // It looks the same from the file.
         let entry = history.queries(&name("ads"), None, 1).unwrap().remove(0);
-        assert_eq!(entry, live.try_recv().unwrap().to_json());
+        assert_eq!(entry, batch.iter().nth(2).unwrap().to_json());
         assert_eq!(
             entry,
             json!({
@@ -897,6 +1086,92 @@ mod tests {
                 "upstream": null,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn slow_readers_miss_some() {
+        let kept = Kept::new("live");
+        let history = kept.open(10);
+        allow(&history, 0, "before.");
+        let mut live = history.live();
+        // Only what is after it, although the first wasn't counted yet
+        allow(&history, 0, "first.");
+        drop(history.state());
+        let (missed, batch) = live.next().await.unwrap();
+        assert_eq!((missed, batch.len(), batch.first().id()), (0, 1, 2));
+        for _ in 0..LIVE_QUEUE + 3 {
+            allow(&history, 0, "a.");
+            allow(&history, 0, "b.");
+            drop(history.state());
+        }
+        let (missed, batch) = live.next().await.unwrap();
+        assert_eq!((missed, batch.len(), batch.first().id()), (6, 2, 9));
+        let (missed, _) = live.next().await.unwrap();
+        assert_eq!(missed, 0);
+        drop(history);
+        while let Some((missed, _)) = live.next().await {
+            assert_eq!(missed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_events_are_limited() {
+        let kept = Kept::new("events");
+        let history = kept.open(10);
+        let mut live = history.live();
+        for number in 0..3 * CHUNK {
+            allow(&history, 0, &format!("{number}."));
+            block(&history, 0, "ads.");
+        }
+        drop(history.state());
+        let (_, batch) = live.next().await.unwrap();
+        let events = |missed, name: &str| {
+            let name = Some(name.into());
+            let filter = Filter {
+                name,
+                ..Filter::default()
+            };
+            crate::reports::live_events(missed, &batch, &filter)
+        };
+        let ads = events(5, "ads");
+        let lost = 3 * CHUNK - 100 + 5;
+        assert!(ads.starts_with(&format!("event: lost\ndata: {lost}\n\nid: ")));
+        assert_eq!(ads.matches("\ndata: {").count(), 100);
+        // The latest ones, in order
+        let last = 2 * 3 * CHUNK;
+        assert!(ads.contains(&format!("id: {}\n", last - 198)));
+        assert!(!ads.contains(&format!("id: {}\n", last - 200)));
+        let end = &ads[ads.rfind("id: ").unwrap()..];
+        assert!(end.starts_with(&format!("id: {last}\ndata: {{")));
+        assert!(events(0, "767").starts_with("id: 1535\n"));
+        assert_eq!(events(0, "nothing"), "");
+    }
+
+    #[test]
+    fn many_at_once_are_counted() {
+        let kept = Kept::new("many");
+        let history = kept.open(10);
+        const THREADS: usize = 4;
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..MAX_UNSAVED / 2 {
+                        allow(&history, 0, "a.");
+                    }
+                });
+            }
+        });
+        // Without anyone who does it every now and then
+        assert!(history.answered.lock().unwrap().len() < 2 * MAX_UNCOUNTED / CHUNK);
+        let all = THREADS * MAX_UNSAVED / 2;
+        let statistics = history.statistics_at(at(1), 1, 1).unwrap();
+        assert_eq!(statistics["total"]["queries"], all);
+        assert_eq!(statistics["top"]["names"][0]["count"], all);
+        let unsaved: usize = history.state().batches.iter().map(|b| b.len()).sum();
+        assert!((MAX_UNSAVED..2 * MAX_UNSAVED).contains(&unsaved));
+        assert_eq!(history.lost.get(), (all - unsaved) as i64);
+        let last = history.queries(&Filter::default(), None, 1).unwrap();
+        assert_eq!(last[0]["id"], unsaved);
     }
 
     #[test]

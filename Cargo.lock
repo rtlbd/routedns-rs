@@ -2832,6 +2832,7 @@ dependencies = [
  "form_urlencoded",
  "h3",
  "h3-quinn",
+ "hashbrown",
  "hickory-proto",
  "http-body-util",
  "hyper",

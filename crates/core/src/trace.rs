@@ -67,6 +67,11 @@ impl Trace {
     pub fn notes(&self) -> Notes {
         self.0.lock().unwrap().clone()
     }
+
+    /// Without a copy, for the last one who needs them.
+    pub fn take(&self) -> Notes {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
 }
 
 /// What became of a query.

@@ -40,7 +40,7 @@ pub use modify::{
 };
 pub use networks::{NetworkFormat, Networks};
 pub use own_names::{Action, OwnNames};
-pub use query_log::{LogFormat, QueryLog, answer_texts};
+pub use query_log::{LogFormat, QueryLog, answer_data};
 pub use rate_limit::{IpRateLimiter, Limit, TenantRateLimiter};
 pub use records::class as parse_class;
 pub use router::{Conditions, Route, Router};

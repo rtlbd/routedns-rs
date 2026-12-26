@@ -34,6 +34,7 @@ dtls = "0.17.4"
 form_urlencoded = "1"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
+hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher", "inline-more"] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }

@@ -471,7 +471,7 @@ These are for the panel, but also work with a key of the admin API:
 |---|---|---|
 | `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 720, default 24), `top` (up to 100, default 10) |
 | `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
-| `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
+| `queries/live` | New queries as server-sent events. At most 100 of them ten times a second. The event `lost` has the number of others | The same without `limit` and `before` |
 | `system` | The machine: processor, memory, load, disk, network and system, what this server uses of it, and all that over time | `hours` (1 to 720, default 24) |
 | `upstreams` | Queries, response codes and errors of each upstream server since the start | |
 
@@ -488,8 +488,10 @@ These are for the panel, but also work with a key of the admin API:
   depending on `hours`. If there were more than 500 different values in 10
   minutes, rare ones may be missing or counted too low.
 - Statistics get into the file every 10 minutes and at the end. If the server is
-  killed, the last ones are lost. `routedns.panel.queries.lost` counts queries
-  that couldn't be written, such as with a full disk.
+  killed, the last ones are lost.
+- If more than 50,000 queries come in a second, some of them are only in the
+  statistics. `routedns.panel.queries.lost` counts these, and those that couldn't
+  be written, such as with a full disk.
 - Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
   in there. The metrics count them.
 - `system` is measured every 5 seconds, and kept as an average of each minute for
@@ -967,6 +969,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `tests/network.py` | pull requests | Lost, late and reordered packets, a small MTU, an interruption. Needs root |
 | `tests/fuzz.sh SECONDS` | pull requests, longer every night | Random queries, answers, PROXY headers and lists |
 | `tests/load.py` | every night | Speed compared with RouteDNS, lost queries, memory. Needs a release build: `ROUTEDNS_RS=target/release/routedns-rs` |
+| `tests/panel.py` | every night | What the panel costs: speed, processor, memory and disk without it, with it, and while someone looks at it. Needs a release build as well |
 | `tests/upstreams.py` | every night | Google, Cloudflare, Quad9 and AdGuard with every protocol except DTLS |
 
 The nightly run also looks for new vulnerabilities in the crates. Coverage is in

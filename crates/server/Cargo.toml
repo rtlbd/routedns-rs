@@ -22,6 +22,7 @@ form_urlencoded.workspace = true
 rand.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
+hashbrown.workspace = true
 hickory-proto.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
