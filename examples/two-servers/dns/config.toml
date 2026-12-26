@@ -54,8 +54,14 @@ chat = "${TELEGRAM_CHAT}"
 [bans]
 file = "/data/bans.json"
 
-# The API for an admin panel. Only programs on this machine reach it with the
-# port in docker-compose.yml.
+# A website for the administrator, see README.md. Without PANEL_ORIGIN there is
+# none. The file has the account, and the last queries with their addresses.
+[panel]
+file = "/data/panel.db"
+origins = ["${PANEL_ORIGIN}"]
+
+# The API, also for the panel. Only programs on this machine reach it with the
+# port in docker-compose.yml, and the tunnel there.
 [listeners.admin]
 address = ":8443"
 protocol = "admin"
@@ -63,6 +69,7 @@ server-crt = "/certs/fullchain.pem"
 server-key = "/certs/privkey.pem"
 # Get a key with: openssl rand -hex 32
 api = { key = "${ADMIN_KEY}" }
+panel = true
 
 [listeners.dot]
 address = ":853"

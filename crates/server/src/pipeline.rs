@@ -32,7 +32,7 @@ use rdns_upstream::{
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::accounts::Accounts;
 use crate::admin::{AdminListener, DeviceReset};
@@ -43,7 +43,7 @@ use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
-    optional_from_environment, words_from_environment,
+    lists_from_environment, optional_from_environment, words_from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::control::{self, Control};
@@ -93,7 +93,8 @@ pub struct Pipeline {
 
 /// Validates the configuration and builds everything it describes, without
 /// using the network.
-pub fn build(config: Config) -> anyhow::Result<Pipeline> {
+pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
+    leave_out_panel(&mut config).context("panel: origins")?;
     let metrics = Arc::new(Metrics::default());
     let mut builder = Builder {
         nodes: BTreeMap::new(),
@@ -447,6 +448,27 @@ fn passes(
     Ok(Some(Arc::new(Passes::new(tenants, mode, ttl, file))))
 }
 
+/// Without the address of a panel in the environment, there is none, so that one
+/// configuration is for both.
+fn leave_out_panel(config: &mut Config) -> anyhow::Result<()> {
+    let Some(panel) = &mut config.panel else {
+        return Ok(());
+    };
+    ensure!(!panel.origins.is_empty(), "there are none");
+    let origins = std::mem::take(&mut panel.origins);
+    panel.origins = lists_from_environment(origins, |name| std::env::var(name).ok())?;
+    if panel.origins.is_empty() {
+        info!("there is no panel, since its origins are empty");
+        config.panel = None;
+        for listener in config.listeners.values_mut() {
+            if let config::Listener::Admin { panel, .. } = listener {
+                *panel = false;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_panel(
     panel: config::Panel,
     metrics: &Metrics,
@@ -456,7 +478,6 @@ fn build_panel(
         file,
         queries,
     } = panel;
-    ensure!(!origins.is_empty(), "origins is empty");
     ensure!(
         (1..=MAX_QUERIES).contains(&queries),
         "queries must be 1 to {MAX_QUERIES}"
@@ -2680,7 +2701,7 @@ mod tests {
         let file = format!("file = {:?}", file.to_str().unwrap());
         let origins = "origins = ['https://panel.example.com']";
         for (table, expected) in [
-            (format!("{file}\norigins = []"), "origins is empty"),
+            (format!("{file}\norigins = []"), "origins: there are none"),
             (format!("{file}\norigins = ['*']"), "origins"),
             (format!("{file}\n{origins}\nqueries = 0"), "queries"),
             (

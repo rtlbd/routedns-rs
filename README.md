@@ -428,7 +428,7 @@ administrator. It has no server of its own: the browser uses the
 ```toml
 [panel]
 file = "/data/panel.db"                   # the account, queries and statistics
-origins = ["https://panel.example.com"]   # where the panel is
+origins = ["https://panel.example.com"]   # where the panel is, or "${PANEL_ORIGIN}"
 queries = 1000000                         # how many to keep, the default
 
 [listeners.admin]
@@ -439,6 +439,8 @@ server-key = "/certs/privkey.pem"
 panel = true
 ```
 
+- `origins` can be a variable in the environment, with commas between several. If
+  it is empty, there is no panel, and no queries are kept.
 - The first time, the log has a setup code. The panel asks for it to create the
   account. There is only one, and it can do everything.
 - To get in without the password, passkey or app, get a new code. It works for an
