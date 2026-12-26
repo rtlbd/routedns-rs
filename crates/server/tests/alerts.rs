@@ -186,6 +186,7 @@ async fn api(alerts: Option<Arc<Alerts>>) -> impl AsyncFn(&str, &str, &str) -> (
             bd: None,
             device_lock: None,
             passes: None,
+            site_routes: None,
             links: None,
             incoming: Arc::default(),
             serves_tenants: false,

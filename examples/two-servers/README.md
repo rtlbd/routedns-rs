@@ -255,6 +255,7 @@ api -X DELETE http://127.0.0.1:8443/api/v1/passes/IP                         # �
 | একজন গ্রাহকের কেন চলছে না | দুই সার্ভারে `make why dns CODE=<code> IP=<ip>`। `IP` না দিলেও চলে |
 | গ্রাহক suspend | **দুই সার্ভারেই** `POST tenants/<code>/suspend` |
 | BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
+| কোন ডোমেইন কোন সার্ভার দিয়ে যাবে | Proxy সার্ভারে `POST site-routes`, নিচে দেখুন |
 | আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
 
 ### আপডেট
@@ -294,6 +295,20 @@ api http://127.0.0.1:8443/api/v1/alerts          # এখন কী কী স�
 ```
 
 একটা সার্ভার পুরো বন্ধ হলে সে নিজে জানাতে পারে না, অন্যটা জানায়।
+
+### ডোমেইনের পথ বদল
+
+কোন ডোমেইন কোন `ip:port` দিয়ে যাবে তা proxy সার্ভারে API দিয়ে ঠিক করা যায়, restart ছাড়া। প্রথমটা না চললে নিজেই পরেরটা দিয়ে যায়, ঠিক হলে আবার প্রথমটায় ফেরে। `api` কমান্ডটা ধাপ ৭-এর:
+
+```sh
+api -d '{"name": "*.example.com", "servers": ["192.0.2.1:443", "socks5://user:password@192.0.2.2:1080", "direct"]}' http://127.0.0.1:8443/api/v1/site-routes
+api http://127.0.0.1:8443/api/v1/site-routes                              # কোনটা চলছে, এখন কোনটা দিয়ে যাচ্ছে
+api -X DELETE 'http://127.0.0.1:8443/api/v1/site-routes/*.example.com'    # আবার config.toml-এর পথে
+```
+
+- `192.0.2.1:443` আরেকটা SNI proxy, `http://` HTTP proxy, `socks5://` SOCKS5 proxy, আর `direct` মানে এই সার্ভার নিজেই সাইটে যাবে।
+- ডোমেইনটা BD তালিকায় থাকতে হবে, **দুই সার্ভারেই**। না থাকলে উত্তরে `"listed": false` আসে, আর পথটা কাজে লাগে না।
+- `config.toml`-এর পথের আগে এটা ধরা হয়।
 
 ### লাইন বদল
 

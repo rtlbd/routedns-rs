@@ -20,8 +20,19 @@ pub(crate) trait Reload: Send + Sync + 'static {
 
 /// Writes a file so that others see all of it, or none.
 pub(crate) async fn replace(path: &Path, text: &str) -> io::Result<()> {
+    replace_with(path, text, 0o666).await
+}
+
+/// The same for a file with passwords, which only this user can read.
+pub(crate) async fn replace_secret(path: &Path, text: &str) -> io::Result<()> {
+    replace_with(path, text, 0o600).await
+}
+
+async fn replace_with(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
-    let mut file = tokio::fs::File::create(&temporary).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(mode);
+    let mut file = options.open(&temporary).await?;
     file.write_all(text.as_bytes()).await?;
     file.sync_all().await?;
     tokio::fs::rename(&temporary, path).await

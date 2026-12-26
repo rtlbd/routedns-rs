@@ -30,6 +30,7 @@ mod quic;
 mod reload;
 pub mod reports;
 pub mod sessions;
+pub mod site_routes;
 pub mod sni_proxy;
 mod socks;
 pub mod tcp;

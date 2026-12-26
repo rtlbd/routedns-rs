@@ -161,6 +161,35 @@ def bd_proxy(lab, report, ask):
     call("POST", "names", name="news.example", kind="block")
     check("a name blocked by hand isn't forwarded", "news.example", ([], *away))
 
+    def servers(answer):
+        return [(server["server"], server["up"], server["current"]) for server in answer["servers"]]
+
+    # The first one doesn't run yet.
+    first, direct = "127.0.0.1:4443", f"{SITE}:443"
+    route = call("POST", "site-routes", name="*.bank.example", servers=[first, SITE, f"socks5://a:secret@{socks}"])
+    report.check("site routes: shows what works", lambda: (servers(route), route["listed"]),
+                 ([(first, False, False), (SITE, True, True), (f"socks5://***@{socks}", True, False)], True))
+    check("site routes: past one that doesn't work", "bank.example", through(direct))
+    check("site routes: the port of the client", "bank.example", through(f"{SITE}:20002", 20002), 20002)
+    relay = lab.start("relay", "python3", str(ROOT / "tests/relay.py"), first, direct)
+    lab.wait_for(4443)
+    again = call("POST", "site-routes/check")["routes"][0]
+    report.check("site routes: back to the first one", lambda: servers(again)[0], (first, True, True))
+    check("site routes: which clients use at once", "app.bank.example", through(first))
+    relay.kill()
+    relay.wait()
+    del lab.processes["relay"]
+    check("site routes: clients notice nothing when it stops", "bank.example", through(direct))
+    call("POST", "site-routes", name="*.app.bank.example", servers=[f"http://{LOGIN}@{http}"])
+    check("site routes: the closest name counts", "app.bank.example", through(http))
+    report.check("site routes: the check knows it", lambda: call("GET", "check?name=app.bank.example")["site_route"], "*.app.bank.example")
+    call("DELETE", "site-routes/*.app.bank.example")
+    call("DELETE", "site-routes/*.bank.example")
+    check("site routes: without them, as in the configuration", "bank.example", through(http))
+    call("POST", "site-routes", name="*.shop.example", servers=["direct"])
+    refused = lambda: ask("https://shop.example/x", "--connect-to", f"::{here}:")[0]
+    report.check("site routes: they don't open the proxy for a name", refused, 35)
+
 
 def subscribers(lab, report, ask):
     """Only addresses from which a tenant with a subscription uses DNS get through the SNI proxy."""

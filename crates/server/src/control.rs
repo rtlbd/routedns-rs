@@ -30,6 +30,7 @@ use crate::panel::{Panel, Session};
 use crate::passes::{Mode, Passes};
 use crate::reports::{self, Parameters, Reports};
 use crate::sessions::Sessions;
+use crate::site_routes::SiteRoutes;
 use crate::tenants::{Status, Tenants};
 
 /// How the paths start.
@@ -57,6 +58,7 @@ pub struct Control {
     pub bd: Option<Arc<BdLists>>,
     pub device_lock: Option<Arc<DeviceLock>>,
     pub passes: Option<Arc<Passes>>,
+    pub site_routes: Option<Arc<SiteRoutes>>,
     pub links: Option<Arc<Links>>,
     pub incoming: Arc<Contacts>,
     pub alerts: Option<Arc<Alerts>>,
@@ -441,6 +443,32 @@ impl Control {
                 change(&format!("refresh list {:?} of bd", list.name));
                 Ok(json!(list))
             }
+            ("GET", ["site-routes"]) => {
+                let routes = self.site_routes()?.clone();
+                let routes = finish(async move { routes.list() }).await?;
+                Ok(json!({ "routes": routes }))
+            }
+            ("POST", ["site-routes"]) => {
+                let routes = self.site_routes()?.clone();
+                let new = read(body).await?;
+                let route = finish(async move { routes.set(new).await }).await?;
+                change(&format!("send {} through {}", route.name, route.servers()));
+                Ok(json!(route))
+            }
+            ("DELETE", ["site-routes", name]) => {
+                let (routes, owned) = (self.site_routes()?.clone(), (*name).to_owned());
+                finish(async move { routes.remove(&owned).await }).await?;
+                change(&format!("remove the route of {name}"));
+                Ok(json!({ "removed": 1 }))
+            }
+            ("POST", ["site-routes", "check"]) => {
+                let routes = self.site_routes()?.clone();
+                let routes = finish(async move {
+                    routes.check().await;
+                    routes.list()
+                });
+                Ok(json!({ "routes": routes.await? }))
+            }
             ("GET", ["lists"]) => {
                 let lists = self.lists()?.clone();
                 let lists = finish(async move { lists.list() }).await?;
@@ -477,11 +505,12 @@ impl Control {
                 _,
                 [
                     "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
-                    | "passes" | "links" | "alerts" | "stats" | "queries" | "upstreams" | "system",
+                    | "passes" | "links" | "alerts" | "stats" | "queries" | "upstreams" | "system"
+                    | "site-routes",
                 ]
                 | ["queries", "live"]
                 | [
-                    "tenants" | "bans" | "lists" | "names" | "links" | "passes",
+                    "tenants" | "bans" | "lists" | "names" | "links" | "passes" | "site-routes",
                     _,
                 ]
                 | ["lists", _, "refresh"]
@@ -565,9 +594,15 @@ impl Control {
         self.bd.as_ref().ok_or_else(missing)
     }
 
+    fn site_routes(&self) -> Result<&Arc<SiteRoutes>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[site-routes] isn't configured");
+        self.site_routes.as_ref().ok_or_else(missing)
+    }
+
     /// What happens to a name, from both kinds of lists.
     async fn check(&self, name: String) -> Answer {
         let (lists, bd) = (self.lists.clone(), self.bd.clone());
+        let site_routes = self.site_routes.clone();
         if bd.is_none() {
             self.lists()?;
         }
@@ -583,6 +618,7 @@ impl Control {
                 checked = Checked::nowhere(&name)?;
                 checked.by = Some("bd");
             }
+            let site_route = site_routes.and_then(|routes| routes.name_for(&checked.name));
             Ok(json!({
                 "name": checked.name,
                 "blocked": checked.blocked,
@@ -590,6 +626,8 @@ impl Control {
                 "list": checked.list,
                 "rule": checked.rule,
                 "bd": found,
+                // The one of the SNI proxy, which counts instead of that in `bd`
+                "site_route": site_route,
             }))
         })
         .await

@@ -1019,6 +1019,7 @@ async fn the_admin_api_closes_connections() {
                     let passes = Passes::new(access.tenants.clone(), mode, hour, None);
                     access.passes.insert(Arc::new(passes)).clone()
                 }),
+                site_routes: None,
                 links: None,
                 incoming: Arc::default(),
                 serves_tenants: true,
