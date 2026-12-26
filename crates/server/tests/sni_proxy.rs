@@ -13,7 +13,7 @@ use routedns_rs::proxy::{ProxyListener, ProxyMetrics};
 use rustls::pki_types::{PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
@@ -187,10 +187,13 @@ async fn socks_proxy(steps: Steps, to: SocketAddr) -> (SocketAddr, Seen) {
     (address, result)
 }
 
-/// An address where nothing listens.
-async fn closed_port() -> SocketAddr {
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap()
+/// An address that refuses connections, as long as the socket is there. Nobody
+/// else can get it.
+fn closed_port() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
 }
 
 struct Proxy {
@@ -314,7 +317,7 @@ async fn tells_servers_the_client() {
 async fn uses_another_server_after_a_failure() {
     let tls = Tls::new();
     let (second, _) = tls.server("second", 0).await;
-    let first = closed_port().await;
+    let (reserved, first) = closed_port();
     let route = format!("{{ servers = ['{first}', '{second}'] }}");
     let retry = Duration::from_millis(300);
     let proxy = Proxy::start(&route, |p| p.timeouts.retry = retry).await;
@@ -328,7 +331,7 @@ async fn uses_another_server_after_a_failure() {
     assert_eq!(proxy.count("failure", &first.to_string()), 2);
 
     // It works again.
-    let socket = TcpListener::bind(first).await.unwrap();
+    let socket = reserved.listen(8).unwrap();
     sleep(retry).await;
     let _client = TcpStream::connect(proxy.address).await.unwrap();
     let asking = tls.ask(proxy.address, "two.test");
@@ -523,7 +526,8 @@ async fn sites_that_have_no_usable_address() {
 async fn notices_names_that_lead_back() {
     let tls = Tls::new();
     let route = "{ names = ['two.test'], resolver = 'itself' }";
-    let port = closed_port().await.port();
+    let (_reserved, address) = closed_port();
+    let port = address.port();
     let proxy = Proxy::start(route, |p| {
         p.address = SocketAddr::from(([127, 0, 0, 2], port));
         p.allow_private = true;
@@ -540,7 +544,7 @@ async fn notices_names_that_lead_back() {
 #[tokio::test]
 async fn turns_clients_away() {
     let tls = Tls::new();
-    let down = closed_port().await;
+    let (_reserved, down) = closed_port();
     let route = format!("{{ names = ['two.test'], servers = ['{down}'] }}");
     let proxy = Proxy::start(&route, |p| p.timeouts.hello = Duration::from_millis(200)).await;
     assert!(tls.ask(proxy.address, "other.test").await.is_err());
