@@ -26,6 +26,8 @@ pub struct Config {
     pub proxy_log: Option<ProxyLog>,
     /// For SNI proxies with `subscribers`.
     pub passes: Option<Passes>,
+    #[serde(rename = "site-routes")]
+    pub site_routes: Option<SiteRoutes>,
     /// Tells the owner when something doesn't work.
     pub alerts: Option<Alerts>,
     #[serde(rename = "device-lock")]
@@ -96,6 +98,23 @@ impl Default for Passes {
             file: None,
         }
     }
+}
+
+/// Lets the admin API choose the servers of an SNI proxy for each name.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SiteRoutes {
+    /// Where to keep them.
+    pub file: PathBuf,
+    /// Finds the address of a site that is reached directly.
+    pub resolver: String,
+    /// How often to check the servers, in seconds.
+    #[serde(default = "default_check_interval")]
+    pub check_interval: u64,
+}
+
+fn default_check_interval() -> u64 {
+    30
 }
 
 /// Checks the servers that are told with the PROXY protocol who the client is.

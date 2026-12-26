@@ -139,6 +139,12 @@ query-timeout = 3
 [proxy-log]
 output-format = "json"
 
+# Servers that the API gives to single names come before the routes below, and are
+# checked every 30 seconds. "direct" is the site itself, which "cache" finds.
+[site-routes]
+file = "/data/routes.json"
+resolver = "cache"
+
 [listeners.https]
 address = ":443"
 # Apps can use other ports as well. The site is asked on the same one.

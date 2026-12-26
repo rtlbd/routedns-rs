@@ -868,7 +868,7 @@ impl Reach {
 }
 
 /// Longer than it takes to restart something.
-const REACH_ROUNDS: u32 = 2 * PER_MINUTE;
+pub(crate) const REACH_ROUNDS: u32 = 2 * PER_MINUTE;
 
 /// Whether a route of the SNI proxy works.
 pub struct RouteCheck {
@@ -894,6 +894,11 @@ impl RouteCheck {
             reach: Reach::default(),
             servers: Mutex::default(),
         }
+    }
+
+    /// The server that a problem of this route is about.
+    pub(crate) fn server_of<'a>(&self, id: &'a str) -> Option<&'a str> {
+        id.strip_prefix(&self.id)?.strip_prefix(':')
     }
 
     /// Notes whether a client could reach a site.

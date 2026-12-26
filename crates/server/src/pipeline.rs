@@ -62,6 +62,7 @@ use crate::passes::Passes;
 use crate::proxy::{DIRECT, NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
 use crate::reports::{Endpoint, Reports};
 use crate::sessions::Sessions;
+use crate::site_routes::{self, SiteRoutes};
 use crate::sni_proxy::{self, Names, SniProxy};
 use crate::tenant_source;
 use crate::tenants::{TenantAccess, Tenants};
@@ -112,6 +113,7 @@ pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
         bd_lists: None,
         bd_domains: Arc::default(),
         own_names: Arc::default(),
+        site_routes: None,
         connections: None,
         device_lock: None,
         passes: None,
@@ -277,6 +279,13 @@ pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
         builder.services.push(passes.clone());
     }
 
+    if let Some(options) = config.site_routes {
+        let routes = site_routes(options, &config.listeners, &mut builder);
+        let routes = routes.context("site-routes")?;
+        builder.services.push(routes.clone());
+        builder.site_routes = Some(routes);
+    }
+
     let mut listeners = Vec::new();
     let mut admin = Vec::new();
     let mut sni_proxies = Vec::new();
@@ -303,6 +312,9 @@ pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
                         "subscribers has no effect without a route with names or bd-route"
                     );
                     proxy = proxy.with_passes(passes.clone(), &builder.metrics);
+                }
+                if let Some(routes) = &builder.site_routes {
+                    proxy = proxy.with_site_routes(routes.clone());
                 }
                 if let Some(alerts) = &builder.alerts {
                     proxy = proxy.with_alerts(alerts, route_names);
@@ -401,6 +413,9 @@ pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
         }
         if let Some(links) = &builder.links {
             alerts.watch(links.clone());
+        }
+        if let Some(routes) = &builder.site_routes {
+            alerts.watch(routes.clone());
         }
         alerts.watch(builder.incoming.clone());
         builder.services.push(alerts.clone());
@@ -526,6 +541,7 @@ fn control(
         bd: builder.bd_lists.as_ref().map(|(_, lists)| lists.clone()),
         device_lock: builder.device_lock.clone(),
         passes: builder.passes.clone(),
+        site_routes: builder.site_routes.clone(),
         links: builder.links.clone(),
         incoming: builder.incoming.clone(),
         alerts: builder.alerts.clone(),
@@ -874,6 +890,36 @@ fn route_names(listener: &config::Listener) -> Vec<String> {
     names.collect()
 }
 
+fn site_routes(
+    options: config::SiteRoutes,
+    listeners: &BTreeMap<String, config::Listener>,
+    builder: &mut Builder,
+) -> anyhow::Result<Arc<SiteRoutes>> {
+    let is_proxy = |l: &config::Listener| matches!(l, config::Listener::SniProxy { .. });
+    ensure!(
+        listeners.values().any(is_proxy),
+        "has no effect without an SNI proxy"
+    );
+    let interval = options.check_interval;
+    ensure!(
+        (1..=3600).contains(&interval),
+        "check-interval must be 1 to 3600"
+    );
+    let resolver = builder.resolver(&options.resolver)?;
+    ensure!(
+        builder.bd_lists.is_some(),
+        "there is no bd-domain-list with routes"
+    );
+    let routes = SiteRoutes::new(site_routes::Options {
+        file: options.file,
+        resolver,
+        domains: builder.bd_domains.clone(),
+        own_names: builder.own_names.clone(),
+        interval: Duration::from_secs(interval),
+    });
+    Ok(Arc::new(routes))
+}
+
 fn sni_routes(
     routes: Vec<config::SniRoute>,
     builder: &mut Builder,
@@ -1053,6 +1099,7 @@ struct Builder {
     bd_domains: Arc<BdDomains>,
     /// Those of the managed lists. They count more than Bangladeshi names.
     own_names: Arc<OwnNames>,
+    site_routes: Option<Arc<SiteRoutes>>,
     connections: Option<Arc<ConnectionLimits>>,
     device_lock: Option<Arc<DeviceLock>>,
     passes: Option<Arc<Passes>>,
@@ -2724,6 +2771,39 @@ mod tests {
             ("[bans]\nfile = 'f'", "protocol = 'udp'"),
         ] {
             build(Config::parse(&config(tables, listener)).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn site_routes_need_a_proxy_and_a_list() {
+        const PROXY: &str = "[listeners.p]\naddress = ':0'\nprotocol = 'sni-proxy'\n\
+             routes = [{ names = ['.a.example'], resolver = 'b' }]\n[groups.b]\ntype = 'drop'\n";
+        const BD: &str =
+            "[groups.bd]\ntype = 'bd-domain-list'\nresolvers = ['b']\nroutes = ['b']\n";
+        const DNS: &str = "[listeners.d]\naddress = ':0'\nresolver = 'b'\nprotocol = 'udp'\n\
+             [groups.b]\ntype = 'drop'\n";
+        let with = |rest: &str, resolver: &str, interval: u64| {
+            format!(
+                "{rest}[site-routes]\nfile = 'f'\nresolver = '{resolver}'\ncheck-interval = {interval}"
+            )
+        };
+        let valid = with(&format!("{PROXY}{BD}"), "b", 30);
+        assert!(build(Config::parse(&valid).unwrap()).is_ok());
+        for (text, expected) in [
+            (with(PROXY, "b", 30), "there is no bd-domain-list"),
+            (with(&format!("{DNS}{BD}"), "b", 30), "without an SNI proxy"),
+            (
+                with(&format!("{PROXY}{BD}"), "x", 30),
+                "\"x\" doesn't exist",
+            ),
+            (
+                with(&format!("{PROXY}{BD}"), "b", 0),
+                "check-interval must be",
+            ),
+        ] {
+            let error = error(&text);
+            assert!(error.contains("site-routes"), "{error}");
+            assert!(error.contains(expected), "{error}");
         }
     }
 

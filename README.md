@@ -305,7 +305,7 @@ for the metrics.
 | `GET names` | Names that are blocked or allowed by hand |
 | `POST names` | Blocks or allows a name: `{"name": "*.example.com", "kind": "block", "note": "..."}`. `kind` can also be `allow`. |
 | `DELETE names/<name>` | Removes the name |
-| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so. `bd` is `null`, or why it is a Bangladeshi name, and its route. |
+| `GET check?name=<name>` | Whether a name is blocked, and the list and rule that say so. `bd` is `null`, or why it is a Bangladeshi name, and its route. `site_route` is `null`, or the name whose servers count instead. |
 | `GET bd` | The routes for [Bangladeshi names](#bangladeshi-names), and whether `fallback-names` are used now |
 | `GET bd/lists` | The lists of those names |
 | `POST bd/lists` | Adds one: `{"source": "https://...", "name": "...", "route": "..."}`. Only `source` is needed. |
@@ -314,6 +314,10 @@ for the metrics.
 | `GET bd/names` | Single names that were added |
 | `POST bd/names` | Adds a name, or changes it: `{"name": "*.example.com", "route": "...", "note": "..."}` |
 | `DELETE bd/names/<name>` | Removes the name |
+| `GET site-routes` | The [servers of single names](#servers-from-the-api), which of them work, and which is used now |
+| `POST site-routes` | Adds a name, or changes it: `{"name": "*.example.com", "servers": ["192.0.2.1:443", "direct"], "note": "..."}` |
+| `POST site-routes/check` | Checks all servers now |
+| `DELETE site-routes/<name>` | Removes the name, so that the routes of the configuration count again |
 
 ```sh
 curl -H "X-API-Key: $ADMIN_KEY" -X POST https://dns.example.com:8443/api/v1/tenants/acme/suspend
@@ -591,6 +595,43 @@ closed after 5 minutes without data. HTTP/3
 isn't forwarded, browsers use HTTP/2 instead. The metrics are
 `routedns.listener.<id>.session`, `.forward` and `.failure` for each server or
 `direct`, and `.error`.
+
+### Servers from the API
+
+With `[site-routes]`, the [API](#admin-api) can give names their own servers while
+the proxy runs. These come before the `routes` of all SNI proxies.
+
+```toml
+[site-routes]
+file = "/data/routes.json"
+resolver = "cache"
+```
+
+```sh
+curl -H "X-API-Key: $ADMIN_KEY" http://127.0.0.1:8443/api/v1/site-routes \
+  -d '{"name": "*.example.com", "servers": ["192.0.2.1:443", "socks5://user:password@192.0.2.2:1080", "direct"]}'
+```
+
+- `servers` are the same as in a route: `ip:port`, `ip`, `http://` or `socks5://`.
+  `direct` is the site itself, at the address that `resolver` finds. New
+  connections use the first one that works. `POST` replaces all of them, so it is
+  also for another order.
+- They only say **where** a name goes. **Whether** it is forwarded is up to the
+  [bd-domain-list](#bangladeshi-names), which has to be there. Without a name on it,
+  `listed` is `false`, and the route has no effect. It is the same with names that
+  someone has blocked by hand. Clients need a subscription as for all other names.
+- `*.example.com` stands for `example.com` and everything below it. Unlike in
+  lists, the closest one counts, so `*.api.example.com` can have other servers.
+- Every `check-interval` seconds, or 30, the server connects to all of them. One
+  that can't be reached isn't used until it works again. This only shows that the
+  port is open. If a proxy refuses the login, that is known after the first client.
+- `up` is `null` for `direct`, and while nobody knows. `current` is the one that new
+  connections use, `ms` how long it took to connect, and `error` what went wrong.
+- Open connections stay where they are after a change.
+- The API shows `socks5://***@192.0.2.2:1080` for a server with a login, and takes
+  the same for one that it knows. The password is in `file`, which only the user of
+  this program can read.
+- [Alerts](#alerts) say when one of the servers doesn't work.
 
 ### Subscribers
 

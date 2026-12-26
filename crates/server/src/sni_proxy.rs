@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use jiff::Timestamp;
 use rdns_core::Resolver;
 use rdns_core::metrics::{CounterMap, Metrics};
 use rdns_groups::{Action, BdDomains, OwnNames};
@@ -29,6 +30,7 @@ use crate::proxy::{
     Bound, Closed, DIRECT, Failure, NamePattern, Protocol, ProxyListener, Timeouts, Visit, dial,
     relay,
 };
+use crate::site_routes::SiteRoutes;
 use crate::socks;
 
 /// Far more than clients send, also with post-quantum keys.
@@ -41,6 +43,8 @@ pub struct SniProxy {
     pub listener: ProxyListener,
     /// The first one that matches is used.
     pub routes: Vec<Route>,
+    /// Those of the admin API, which come before them.
+    site_routes: Option<Arc<SiteRoutes>>,
     /// If set, clients need a subscription for routes with names.
     passes: Option<(Arc<Passes>, CounterMap)>,
     passing: Arc<Passing>,
@@ -51,6 +55,7 @@ impl SniProxy {
         Self {
             listener,
             routes,
+            site_routes: None,
             passes: None,
             passing: Arc::default(),
         }
@@ -60,6 +65,12 @@ impl SniProxy {
     pub fn with_passes(mut self, passes: Arc<Passes>, metrics: &Metrics) -> Self {
         let results = metrics.map(&format!("listener.{}.pass", self.listener.id));
         self.passes = Some((passes, results));
+        self
+    }
+
+    /// Asks these before its own routes.
+    pub fn with_site_routes(mut self, routes: Arc<SiteRoutes>) -> Self {
+        self.site_routes = Some(routes);
         self
     }
 
@@ -219,8 +230,32 @@ pub struct Server {
     /// `None` is the one that the client has connected to.
     port: Option<u16>,
     kind: Kind,
+    health: Mutex<Health>,
+}
+
+#[derive(Default)]
+struct Health {
     /// After a failure, when to use it again.
-    failed_until: Mutex<Option<Instant>>,
+    failed_until: Option<Instant>,
+    /// What the last connection has shown.
+    seen: Option<Seen>,
+}
+
+#[derive(Clone)]
+struct Seen {
+    at: Timestamp,
+    /// How long it took to connect.
+    connected_in: Option<Duration>,
+    error: Option<String>,
+}
+
+/// What is known about a server, for the admin API.
+pub(crate) struct ServerStatus {
+    /// `None` if nobody knows, since it wasn't tried, or not again since it failed.
+    pub(crate) up: Option<bool>,
+    pub(crate) checked_at: Option<Timestamp>,
+    pub(crate) connected_in: Option<Duration>,
+    pub(crate) error: Option<String>,
 }
 
 enum Kind {
@@ -229,6 +264,8 @@ enum Kind {
     /// These have to be asked for a tunnel first.
     Http(HttpProxy),
     Socks(Option<socks::Login>),
+    /// No server, but the site itself, whose address this resolver knows.
+    Site(Arc<dyn Resolver>),
 }
 
 struct HttpProxy {
@@ -273,8 +310,18 @@ impl Server {
             )?,
             port,
             kind,
-            failed_until: Mutex::new(None),
+            health: Mutex::default(),
         })
+    }
+
+    /// Stands for the site itself among servers.
+    pub(crate) fn site(resolver: Arc<dyn Resolver>) -> Self {
+        Self {
+            ip: Ipv4Addr::UNSPECIFIED.into(),
+            port: None,
+            kind: Kind::Site(resolver),
+            health: Mutex::default(),
+        }
     }
 
     /// Whether it has to be told the name, and can't get the PROXY protocol.
@@ -282,14 +329,14 @@ impl Server {
         !matches!(self.kind, Kind::Plain)
     }
 
-    fn address(&self, port: u16) -> SocketAddr {
+    pub(crate) fn address(&self, port: u16) -> SocketAddr {
         SocketAddr::new(self.ip, self.port.unwrap_or(port))
     }
 
     /// After a failure, only one client at a time finds out whether the server
     /// works again, so that not all of them have to wait for it.
     fn is_usable(&self, retry: Duration) -> bool {
-        let mut failed_until = self.failed_until.lock().unwrap();
+        let failed_until = &mut self.health.lock().unwrap().failed_until;
         let now = Instant::now();
         match *failed_until {
             None => true,
@@ -301,18 +348,67 @@ impl Server {
         }
     }
 
+    pub(crate) fn status(&self) -> ServerStatus {
+        let health = self.health.lock().unwrap();
+        let is_failing = health.failed_until.is_some_and(|t| Instant::now() < t);
+        let seen = health.seen.clone();
+        let is_fine = seen.as_ref().is_some_and(|seen| seen.error.is_none());
+        ServerStatus {
+            up: (is_failing || is_fine).then_some(!is_failing),
+            checked_at: seen.as_ref().map(|seen| seen.at),
+            connected_in: seen.as_ref().and_then(|seen| seen.connected_in),
+            error: seen.and_then(|seen| seen.error),
+        }
+    }
+
+    /// Finds out whether the server accepts connections, so that clients don't
+    /// have to. After a failure, they don't use it for `pause`. Returns `None`
+    /// if this has shown nothing: a proxy that refuses the login, or doesn't
+    /// answer, still accepts connections.
+    pub(crate) async fn probe(
+        &self,
+        port: u16,
+        timeouts: &Timeouts,
+        pause: Duration,
+    ) -> Option<Result<(), Failure>> {
+        if matches!(self.kind, Kind::Site(_)) {
+            return None;
+        }
+        let started = Instant::now();
+        let result = dial(self.address(port), timeouts).await.map(drop);
+        let connected_in = result.is_ok().then(|| started.elapsed());
+        let mut health = self.health.lock().unwrap();
+        let is_worse = |seen: &Seen| seen.error.is_some() && seen.connected_in.is_some();
+        if result.is_ok() && health.seen.as_ref().is_some_and(is_worse) {
+            return None;
+        }
+        let failed_until = result.is_err().then(|| Instant::now() + pause);
+        *health = Health {
+            failed_until,
+            seen: Some(Seen {
+                at: Timestamp::now(),
+                connected_in,
+                error: result.as_ref().err().map(ToString::to_string),
+            }),
+        };
+        Some(result)
+    }
+
     /// Connects, and returns what the server has already sent to the client.
-    async fn connect(
+    pub(crate) async fn connect(
         &self,
         name: Option<&str>,
         port: u16,
         timeouts: &Timeouts,
     ) -> Result<(TcpStream, Vec<u8>), Failure> {
+        let started = Instant::now();
+        let mut connected_in = None;
         let result = async {
             let mut stream = dial(self.address(port), timeouts).await?;
+            connected_in = Some(started.elapsed());
             let name = name.ok_or_else(|| io::Error::other("there is no name to ask for"));
             let rest = match &self.kind {
-                Kind::Plain => Vec::new(),
+                Kind::Plain | Kind::Site(_) => Vec::new(),
                 Kind::Http(proxy) => {
                     let tunnel = proxy.open(&mut stream, name?, port);
                     timeout(timeouts.tunnel, tunnel).await??
@@ -326,12 +422,19 @@ impl Server {
             Ok((stream, rest))
         };
         let result = result.await;
-        let failed_until = match &result {
+        let error = match &result {
             // It works, but not for this name.
             Ok(_) | Err(Failure::Refused(_) | Failure::Socks(_)) => None,
-            Err(_) => Some(Instant::now() + timeouts.retry),
+            Err(error) => Some(error.to_string()),
         };
-        *self.failed_until.lock().unwrap() = failed_until;
+        *self.health.lock().unwrap() = Health {
+            failed_until: error.as_ref().map(|_| Instant::now() + timeouts.retry),
+            seen: Some(Seen {
+                at: Timestamp::now(),
+                connected_in,
+                error,
+            }),
+        };
         result
     }
 }
@@ -437,7 +540,10 @@ impl SniProxy {
         visit.site = name.clone();
         let _passing = self.passing.enter(&hello).ok_or(Closed::Loop)?;
         let name = name.as_deref();
-        let route = self.routes.iter().find(|route| route.names.contain(name));
+        let site_routes = self.site_routes.as_ref();
+        let own = name.and_then(|name| site_routes?.find(name));
+        let configured = || self.routes.iter().find(|route| route.names.contain(name));
+        let route = own.as_ref().map(|own| &own.route).or_else(configured);
         let route = route.ok_or_else(|| Closed::NoRoute(name.map(Into::into)))?;
         if !route.log {
             visit.ignore();
@@ -478,7 +584,7 @@ impl SniProxy {
                     let header = encode_v2(canonical(peer), canonical(local), &[]);
                     first = header.map_err(io::Error::other)?;
                 }
-                self.server(servers, route, name, local.port()).await
+                self.server(servers, route, name, local.port(), peer).await
             }
         };
         // Whoever has no subscription may be up to anything.
@@ -514,8 +620,18 @@ impl SniProxy {
         route: &Route,
         name: Option<&str>,
         port: u16,
+        peer: SocketAddr,
     ) -> Result<(TcpStream, Vec<u8>, String), Closed> {
         for server in servers.order(self.listener.timeouts.retry) {
+            if let Kind::Site(resolver) = &server.kind {
+                let name = name.ok_or(Closed::NoRoute(None))?;
+                let stream = self.listener.site(resolver, name, port, peer.ip()).await;
+                match stream {
+                    Ok(stream) => return Ok((stream, Vec::new(), DIRECT.to_owned())),
+                    // It has told why.
+                    Err(_) => continue,
+                }
+            }
             let label = server.address(port).to_string();
             let result = server.connect(name, port, &self.listener.timeouts).await;
             if let Some(check) = &route.check {

@@ -380,10 +380,14 @@ def test(folder, dns, proxy):
     expect("a name that was added on both", dot(folder, PAID, "482913", "shop.example"), (NOERROR, SERVERS["proxy"]))
     expect("is forwarded", visit(folder, PAID, "shop.example"), "shop.example:443")
 
+    itself = f"{SERVERS['proxy']}, directly"
+    route = proxy.api("POST", "site-routes", {"name": "shop.example", "servers": [f"{WORLD}:1", "direct"]})
+    expect("a route from the API shows what works", [server["up"] for server in route["servers"]], [False, None])
+    expect("and is used at once", visit(folder, PAID, "shop.example"), itself)
     proxy.compose("restart")
     proxy.start()
-    expect("a restart keeps passes, names and the mode",
-           [visit(folder, PAID, "shop.example"), visit(folder, STRANGER)], ["shop.example:443", "closed"])
+    expect("a restart keeps passes, names, routes and the mode",
+           [visit(folder, PAID, "shop.example"), visit(folder, STRANGER)], [itself, "closed"])
     expect("DNS works after it", dot(folder, LATER, "482913"), (NOERROR, SERVERS["proxy"]))
     for action, expected in (("suspend", "closed"), ("unsuspend", f"{SITE}:443")):
         proxy.api("POST", f"tenants/482913/{action}")
@@ -400,7 +404,6 @@ def test(folder, dns, proxy):
 
     proxy.set(BD_SOCKS5="")
     proxy.start()
-    itself = f"{SERVERS['proxy']}, directly"
     for port in (443, 20002):
         expected = [itself, "closed", "closed"]
         expect(f"without a SOCKS5 or HTTP proxy, port {port}", [visit(folder, c, port=port) for c in everyone], expected)
