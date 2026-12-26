@@ -82,11 +82,12 @@ def h2load(lab, port, seconds):
     return succeeded / seconds, max(0.0, 1 - succeeded / max(done, 1)), latency
 
 
-def measure(lab, mode, port, seconds):
+def measure(lab, mode, port, seconds, rate=None):
+    """As fast as possible, or with a rate of queries per second."""
     if mode == "doh":
         return h2load(lab, port, seconds)
     command = [tool("dnsperf"), "-s", "127.0.0.1", "-p", str(port), "-m", mode, "-d", str(lab.path / "names"),
-               "-l", str(seconds), "-c", "20", "-T", "2", "-q", "200"]
+               "-l", str(seconds), "-c", "20", "-T", "2", "-q", "200", *(["-Q", str(rate)] if rate else [])]
     output = subprocess.run(command, capture_output=True, text=True, timeout=seconds + 30).stdout
     number = lambda what: float(re.search(rf"{what}:\s+([\d.]+)", output)[1])  # noqa: E731
     return number("Queries per second"), number("Queries lost") / number("Queries sent"), number(r"Average Latency \(s\)")

@@ -176,13 +176,13 @@ fn text(event: Vec<(&str, Value)>) -> String {
     line
 }
 
-/// The data of the records in the answer, for people.
-pub fn answer_texts(message: &Message) -> Vec<String> {
+fn answer_texts(message: &Message) -> Vec<String> {
     let records = message.answers.iter();
     records.map(|record| answer_data(&record.data)).collect()
 }
 
-fn answer_data(data: &RData) -> String {
+/// The data of a record, for people.
+pub fn answer_data(data: &RData) -> String {
     match data {
         RData::MX(mx) => mx.exchange.to_ascii(),
         RData::SRV(srv) => format!("{}:{}", srv.target.to_ascii(), srv.port),

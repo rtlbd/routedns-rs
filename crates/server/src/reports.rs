@@ -1,6 +1,7 @@
 //! What the admin API says about queries, listeners and upstream servers.
 
 use std::convert::Infallible;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,10 +14,9 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use rdns_core::Status;
 use rdns_core::metrics::Metrics;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::admin::Body;
-use crate::history::{DAYS, Entry, Filter, History, MAX_HOURS};
+use crate::history::{Batch, DAYS, Filter, History, Live, MAX_HOURS};
 use crate::machine::Machine;
 use crate::panel::Session;
 
@@ -24,6 +24,9 @@ const MAX_QUERIES: usize = 1000;
 const MAX_TOP: usize = 100;
 /// Proxies close a connection when nothing comes for a while.
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// How many live queries are sent at once, about ten times a second. Nobody can
+/// read more, and showing them would keep a browser busy.
+const MAX_LIVE: usize = 100;
 
 /// Where this server takes queries, or sends them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +102,7 @@ pub(crate) fn live(history: &History, filter: Filter, session: Option<Session>) 
 
 async fn send_live(
     mut sender: Sender<Bytes, Infallible>,
-    mut entries: tokio::sync::broadcast::Receiver<Arc<Entry>>,
+    mut entries: Live,
     filter: Filter,
     session: Option<Session>,
 ) {
@@ -122,16 +125,10 @@ async fn send_live(
         // Not only between events, or else a filter could keep it quiet.
         let next = async {
             loop {
-                match entries.recv().await {
-                    Ok(entry) if filter.matches(&entry) => {
-                        let (id, data) = (entry.id(), entry.to_json());
-                        return Some(format!("id: {id}\ndata: {data}\n\n"));
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(count)) => {
-                        return Some(format!("event: lost\ndata: {count}\n\n"));
-                    }
-                    Err(RecvError::Closed) => return None,
+                let (missed, batch) = entries.next().await?;
+                let events = live_events(missed, &batch, &filter);
+                if !events.is_empty() {
+                    return Some(events);
                 }
             }
         };
@@ -141,6 +138,22 @@ async fn send_live(
             Err(_) => ": nothing new\n\n".to_owned(),
         };
     }
+}
+
+/// The latest of the queries that match, and how many others there were.
+pub(crate) fn live_events(missed: u64, batch: &Batch, filter: &Filter) -> String {
+    let found: Vec<_> = batch.iter().filter(|entry| filter.matches(entry)).collect();
+    let (skipped, shown) = found.split_at(found.len().saturating_sub(MAX_LIVE));
+    let lost = missed + skipped.len() as u64;
+    let mut events = String::new();
+    if lost > 0 {
+        events = format!("event: lost\ndata: {lost}\n\n");
+    }
+    for entry in shown {
+        let (id, data) = (entry.id(), entry.to_json());
+        let _ = write!(events, "id: {id}\ndata: {data}\n\n");
+    }
+    events
 }
 
 impl Endpoint {
