@@ -176,8 +176,10 @@ async fn api(alerts: Option<Arc<Alerts>>) -> impl AsyncFn(&str, &str, &str) -> (
         metrics: Arc::default(),
         reset: None,
         control: Some(Control {
-            key: KEY.into(),
+            key: Some(KEY.into()),
             read_key: Some(READ_KEY.into()),
+            panel: None,
+            reports: Default::default(),
             tenants: None,
             bans: None,
             lists: None,

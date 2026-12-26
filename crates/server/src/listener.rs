@@ -4,7 +4,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use hickory_proto::op::{Edns, Message, ResponseCode};
@@ -24,6 +24,7 @@ use crate::bans::Bans;
 use crate::connections::{ConnectionLimits, Permit, Refusal};
 use crate::device_lock::{DeviceLock, Held};
 use crate::dtls::DtlsServer;
+use crate::history::History;
 use crate::http::Http;
 use crate::links::Contacts;
 use crate::passes::{self, Passes};
@@ -60,6 +61,8 @@ pub struct Listener {
     pub sessions: Arc<Sessions>,
     pub limits: Limits,
     pub metrics: ListenerMetrics,
+    /// Where to keep the queries, if anyone wants to see them.
+    pub history: Option<Arc<History>>,
     pub transport: Transport,
 }
 
@@ -208,6 +211,7 @@ impl Listener {
             listener: self.id.clone(),
             server_name: None,
             http_path: None,
+            trace: Default::default(),
         }
     }
 
@@ -368,7 +372,13 @@ impl Listener {
                 metrics.dropped.inc();
                 return None;
             };
-            match resolver.resolve(query, client).await {
+            let client = &client.for_query();
+            let started = Instant::now();
+            let result = resolver.resolve(query, client).await;
+            if let Some(history) = &self.history {
+                history.record(query, client, &result, started.elapsed());
+            }
+            match result {
                 Ok(answer) => {
                     let message = answer.into_message();
                     if message.is_none() {
@@ -502,7 +512,7 @@ impl Transport {
         proxy_protocol || self.http().is_some_and(|http| http.trusts(peer))
     }
 
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Udp => "udp",
             Self::Tcp { http: Some(h), .. } if h.is_oblivious() => "odoh",

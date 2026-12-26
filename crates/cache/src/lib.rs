@@ -369,10 +369,12 @@ impl Resolver for Cache {
             && let Some(mut message) = entry.answer(query)
         {
             inner.hits.inc();
+            client.trace.cached(true);
             inner.shuffle(&key, &mut message);
             if entry.prefetchable
                 && entry.remaining() < inner.prefetch_trigger
-                && let Flight::Started(_) = inner.fetch(key, query, client, Some(entry))
+                && let Flight::Started(_) =
+                    inner.fetch(key, query, &client.for_query(), Some(entry))
             {
                 inner.prefetches.inc();
             }
@@ -382,9 +384,11 @@ impl Resolver for Cache {
             && let Some(message) = inner.nothing_above(&key, query).await
         {
             inner.hits.inc();
+            client.trace.cached(true);
             return Ok(Answer::Upstream(UpstreamAnswer::new(message)));
         }
         inner.misses.inc();
+        client.trace.cached(false);
         let flight = inner.fetch(key, query, client, None);
         match flight.answer(&inner.id, query).await {
             Some(result) => result,

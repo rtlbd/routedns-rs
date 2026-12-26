@@ -10,12 +10,14 @@ import socket
 import ssl
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import tomllib
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from common import LONG, NOERROR, NXDOMAIN, ROOT, SEED, Lab, Report, ask_tcp, ask_udp, binary, clients, front_ports
 from common import make_query, ports, servers
@@ -949,6 +951,15 @@ def main():
         values |= {name: values.get(name) or "direct" for name in ("BD_SOCKS5", "BD_HTTP")}
         name = path.relative_to(ROOT / "examples")
         report.check(f"{name} is valid", lambda: subprocess.run(command, env=values | environment).returncode, NOERROR)
+        if "PANEL_ORIGIN" in values:
+            with tempfile.TemporaryDirectory() as folder:
+                copy = Path(folder, "config.toml")
+                copy.write_text(path.read_text().replace('"/data/', f'"{folder}/'))
+                command = [binary(), "--check", str(copy)]
+                panel = {"PANEL_ORIGIN": "https://panel.example.com, https://other.example.com"}
+                report.check(f"{name} is valid with a panel", lambda: subprocess.run(command, env=values | environment | panel).returncode, NOERROR)
+                panel["PANEL_ORIGIN"] += "/"
+                report.check(f"{name} needs an exact address", lambda: subprocess.run(command, env=values | environment | panel, stderr=subprocess.DEVNULL).returncode, 1)
     with Lab() as lab:
         for example in (private_dns, home, family, office, public_server, bangladesh, nextdns, sni_proxy, protocols, renewal, tenant_source, device_report, admin_api, admin_lists, bd_domains):
             name = example.__name__.replace("_", "-")

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::Message;
 use hickory_proto::rr::RData;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use jiff::Timestamp;
-use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, rcode_name};
+use rdns_core::{Answer, ClientInfo, ResolveError, Resolver, Status, rcode_name};
 use serde_json::{Value, json};
 
 use crate::LogWriter;
@@ -79,20 +79,15 @@ fn event(
     time: Timestamp,
     elapsed_ms: f64,
 ) -> Vec<(&'static str, Value)> {
-    let (rcode, status, answers) = match result.as_ref().map(Answer::message) {
+    let notes = client.trace.notes();
+    let status = Status::new(result, &notes).as_str();
+    let (rcode, answers) = match result.as_ref().map(Answer::message) {
         Ok(Some(message)) => {
             let code = message.metadata.response_code;
-            let status = match code {
-                ResponseCode::NoError => "allowed",
-                ResponseCode::Refused => "rate_limited",
-                ResponseCode::NXDomain => "blocked",
-                _ => "error",
-            };
-            let answers = message.answers.iter().map(|r| answer_data(&r.data));
-            (rcode_name(code), status, answers.collect())
+            (rcode_name(code), answer_texts(message))
         }
-        Ok(None) => ("", "error", Vec::new()),
-        Err(_) => ("ERROR", "error", Vec::new()),
+        Ok(None) => ("", Vec::new()),
+        Err(_) => ("ERROR", Vec::new()),
     };
     let (qname, qtype, qclass) = match query.queries.first() {
         Some(q) => (
@@ -126,7 +121,14 @@ fn event(
         ("elapsed_ms", json!(elapsed_ms)),
         ("answers", json!(answers)),
         ("route", json!("pipeline")),
-        ("cache", json!("-")),
+        (
+            "cache",
+            json!(match notes.cached {
+                Some(true) => "hit",
+                Some(false) => "miss",
+                None => "-",
+            }),
+        ),
         // Older names of the same fields.
         ("source-ip", json!(client_ip)),
         ("question-name", json!(qname)),
@@ -135,6 +137,13 @@ fn event(
     ];
     if !tenant.is_empty() {
         event.push(("tenant_tag", json!(format!("tenant:{tenant}"))));
+    }
+    if let Some(rule) = notes.rule {
+        event.push(("list", json!(rule.list)));
+        event.push(("rule", json!(rule.rule)));
+    }
+    if let Some(upstream) = notes.upstream {
+        event.push(("upstream", json!(upstream.id)));
     }
     let edns = query.edns.as_ref();
     if let Some(EdnsOption::Subnet(subnet)) = edns.and_then(|e| e.option(EdnsCode::Subnet)) {
@@ -167,6 +176,12 @@ fn text(event: Vec<(&str, Value)>) -> String {
     line
 }
 
+/// The data of the records in the answer, for people.
+pub fn answer_texts(message: &Message) -> Vec<String> {
+    let records = message.answers.iter();
+    records.map(|record| answer_data(&record.data)).collect()
+}
+
 fn answer_data(data: &RData) -> String {
     match data {
         RData::MX(mx) => mx.exchange.to_ascii(),
@@ -184,6 +199,9 @@ fn answer_data(data: &RData) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use hickory_proto::op::ResponseCode;
     use hickory_proto::rr::rdata::{A, MX, TXT};
     use hickory_proto::rr::{Name, Record, RecordType};
     use rdns_core::metrics::Metrics;
@@ -216,7 +234,10 @@ mod tests {
         log.resolve(&question, &client).await.unwrap();
         next.fail();
         log.resolve(&question, &client).await.unwrap_err();
-        next.code(ResponseCode::Refused);
+        next.code(ResponseCode::NXDomain);
+        client.trace.rule("ads", "list", "||x^");
+        client.trace.cached(true);
+        client.trace.upstream("up", Duration::ZERO);
         log.resolve(&question, &client).await.unwrap();
         drop(log);
 
@@ -245,7 +266,22 @@ mod tests {
             assert_eq!(events[0][field], expected, "{field}");
         }
         assert_eq!(events[1]["rcode"], "ERROR");
-        assert_eq!(events[2]["status"], "rate_limited");
+        assert_eq!(events[1]["status"], "error");
+        assert_eq!(
+            (&events[0]["cache"], events[0].get("rule")),
+            (&json!("-"), None)
+        );
+        // It came from an upstream server, so the name really doesn't exist.
+        for (field, expected) in [
+            ("rcode", "NXDOMAIN"),
+            ("status", "allowed"),
+            ("cache", "hit"),
+            ("list", "list"),
+            ("rule", "||x^"),
+            ("upstream", "up"),
+        ] {
+            assert_eq!(events[2][field], expected, "{field}");
+        }
     }
 
     #[tokio::test]

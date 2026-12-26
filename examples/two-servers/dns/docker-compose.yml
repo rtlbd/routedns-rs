@@ -26,10 +26,13 @@ services:
       ADMIN_KEY: ${ADMIN_KEY:?write it to .env}
       TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
       TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
+      PANEL_ORIGIN: ${PANEL_ORIGIN:-}
     volumes:
       - ./config.toml:/etc/routedns-rs/config.toml:ro
       # fullchain.pem and privkey.pem, readable for the user with ID 1000
       - ./certs:/certs:ro
+      # So that the panel can say which system it is
+      - /etc/os-release:/host/os-release:ro
       - data:/data
     # For the lists from the web, before this server can answer itself
     dns: [1.1.1.1, 8.8.8.8]
@@ -46,6 +49,22 @@ services:
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "20" }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # The way of the panel to the API, without an open port. Only with
+  # COMPOSE_PROFILES=panel in .env.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: [panel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

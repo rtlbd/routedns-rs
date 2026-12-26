@@ -31,6 +31,7 @@ use routedns_rs::http::Http;
 use routedns_rs::listener::{Limits, Listener, ListenerMetrics, Transport};
 use routedns_rs::odoh::{Odoh, Target};
 use routedns_rs::passes::{Mode, Passes};
+use routedns_rs::reports::Reports;
 use routedns_rs::sessions::Sessions;
 use routedns_rs::tenants::{TenantAccess, Tenants};
 use routedns_rs::tls::TlsFiles;
@@ -211,6 +212,7 @@ fn listener(
         sessions: Arc::default(),
         limits: Limits::default(),
         metrics: ListenerMetrics::new("test", metrics),
+        history: None,
         transport,
     }
 }
@@ -339,6 +341,7 @@ async fn ask(client: &dyn Resolver, name: &str) -> Result<Message, ResolveError>
         listener: "none".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     };
     let answer = client.resolve(&query(name), &info).await?;
     let message = answer.into_message().unwrap();
@@ -589,6 +592,7 @@ async fn closes_idle_http_connections() {
         sessions: Arc::default(),
         limits,
         metrics: ListenerMetrics::new("test", &metrics),
+        history: None,
         transport: tcp(None, Some(Http::new("test", None, &metrics)), false),
     };
     let listener = listener.bind().await.unwrap();
@@ -1001,8 +1005,10 @@ async fn the_admin_api_closes_connections() {
             listener.bans = Some(bans.clone());
             listener.device_lock = Some(lock.clone());
             control = Some(Control {
-                key: KEY.into(),
+                key: Some(KEY.into()),
                 read_key: None,
+                panel: None,
+                reports: Reports::default(),
                 tenants: listener.tenants.as_ref().map(|t| t.tenants.clone()),
                 bans: Some(bans),
                 lists: None,

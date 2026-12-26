@@ -38,7 +38,7 @@ use crate::tenants::Tenants;
 
 /// How often to look for problems.
 pub const INTERVAL: Duration = Duration::from_secs(30);
-const PER_MINUTE: u32 = 2;
+pub(crate) const PER_MINUTE: u32 = 2;
 /// For how many rounds a problem has to be gone.
 const CALM: u32 = 5 * PER_MINUTE;
 /// The same for one that comes back again and again.
@@ -1491,12 +1491,17 @@ mod tests {
                 listener: "dns".into(),
                 server_name: None,
                 http_path: None,
+                trace: Default::default(),
             };
             assert!(resolver.resolve(&query, &client).await.is_err());
         }
         let control = pipeline.admin[0].control.as_ref().unwrap();
         let checks = control.alerts.as_ref().unwrap().checks.lock().unwrap();
-        let problems: Vec<_> = checks.iter().flat_map(|check| check.problems()).collect();
+        let problems = checks.iter().flat_map(|check| check.problems());
+        // The machine with the tests may be busy.
+        let is_ours =
+            |problem: &Problem| problem.id.contains(":") && !problem.id.starts_with("disk:");
+        let problems: Vec<_> = problems.filter(is_ours).collect();
         let ids: Vec<_> = problems.iter().map(|problem| &*problem.id).collect();
         assert_eq!(ids.len(), 2, "{problems:?}");
         assert!(ids.contains(&"dns:upstream") && ids.contains(&"list:lists:ads"));
@@ -1511,6 +1516,10 @@ mod tests {
         let nowhere = text.replace("api = ", "#");
         let error = build(Config::parse(&nowhere).unwrap()).err().unwrap();
         assert!(error.to_string().contains("[alerts] has no effect"));
+        // The panel shows them, too, but isn't configured here.
+        let panel = text.replace("api = ", "panel = true\n#");
+        let error = build(Config::parse(&panel).unwrap()).err().unwrap();
+        assert!(!format!("{error:#}").contains("[alerts]"), "{error:#}");
     }
 
     #[test]

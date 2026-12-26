@@ -30,6 +30,7 @@ pub struct Config {
     pub alerts: Option<Alerts>,
     #[serde(rename = "device-lock")]
     pub device_lock: Option<DeviceLock>,
+    pub panel: Option<Panel>,
     pub links: Option<Links>,
     #[serde(default)]
     pub listeners: BTreeMap<String, Listener>,
@@ -179,6 +180,26 @@ fn yes() -> bool {
 
 fn default_file_refresh() -> u64 {
     5
+}
+
+/// Lets people sign in on the website of the panel, with listeners that have
+/// `panel = true`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Panel {
+    /// Where the panel is, such as `https://panel.example.com`. An entry can be
+    /// `${NAME}`, for a list with commas in the environment. If nothing is left,
+    /// there is no panel.
+    pub origins: Vec<String>,
+    /// Has the account, the last queries, and statistics.
+    pub file: PathBuf,
+    /// How many of the last queries to keep.
+    #[serde(default = "default_queries")]
+    pub queries: u64,
+}
+
+fn default_queries() -> u64 {
+    1_000_000
 }
 
 /// For clients that connect directly, over all listeners together. The
@@ -418,6 +439,9 @@ pub enum Listener {
         server_key: Option<PathBuf>,
         /// Lets the admin panel see and change things.
         api: Option<AdminApi>,
+        /// Lets people do the same after they signed in.
+        #[serde(default)]
+        panel: bool,
     },
 }
 
@@ -635,6 +659,20 @@ pub enum UpstreamProtocol {
     Doh,
     Odoh,
     Doq,
+}
+
+impl UpstreamProtocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Dot => "dot",
+            Self::Dtls => "dtls",
+            Self::Doh => "doh",
+            Self::Odoh => "odoh",
+            Self::Doq => "doq",
+        }
+    }
 }
 
 /// The `resolvers` of a group that uses exactly one.
@@ -1066,6 +1104,21 @@ pub(crate) fn optional_from_environment(
     from_environment(text, variable).map(Some)
 }
 
+/// Entries can be a variable with a list, with commas. They can be empty.
+pub(crate) fn lists_from_environment(
+    entries: Vec<String>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut all = Vec::new();
+    for entry in entries {
+        let Some(text) = optional_from_environment(entry, &variable)? else {
+            continue;
+        };
+        all.extend(text.split(',').map(|part| part.trim().to_owned()));
+    }
+    Ok(all)
+}
+
 /// The same for each word, such as the address in "IN 60 A ${ADDRESS}".
 pub(crate) fn words_from_environment(
     text: &str,
@@ -1368,6 +1421,31 @@ mod tests {
             "[listeners.a]\nprotocol = 'udp'\naddress = ':53'\nresolver = 'a'\nallowed-net = ['x']";
         let error = format!("{:#}", Config::parse(config).unwrap_err());
         assert!(error.contains("invalid network \"x\""), "{error}");
+    }
+
+    #[test]
+    fn lists_from_the_environment() {
+        let parse = |entries: &[&str]| {
+            let entries = entries.iter().map(|&entry| entry.into()).collect();
+            let list = lists_from_environment(entries, |name| match name {
+                "TWO" => Some("https://a.example, https://b.example".into()),
+                "EMPTY" => Some(String::new()),
+                _ => None,
+            });
+            list.map_err(|error| error.to_string())
+        };
+        let (a, b, c) = (
+            "https://a.example",
+            "https://b.example",
+            "https://c.example",
+        );
+        assert_eq!(
+            parse(&[c, "${TWO}"]),
+            Ok(vec![c.into(), a.into(), b.into()])
+        );
+        assert_eq!(parse(&["${EMPTY}"]), Ok(vec![]));
+        let error = parse(&["${UNSET}"]).unwrap_err();
+        assert!(error.contains("UNSET is not set"), "{error}");
     }
 
     #[test]

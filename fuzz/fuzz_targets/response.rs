@@ -102,6 +102,7 @@ fuzz_target!(|data: &[u8]| {
         listener: "fuzz".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     };
     *SETUP.upstream.0.lock().unwrap() = Some(response);
     for resolver in &SETUP.resolvers {

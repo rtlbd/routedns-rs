@@ -61,6 +61,7 @@ fn client() -> ClientInfo {
         listener: "my-listener".into(),
         server_name: Some("dns.example.com".into()),
         http_path: None,
+        trace: Default::default(),
     }
 }
 

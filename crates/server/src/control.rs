@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::HeaderMap;
-use hyper::{Method, Request, StatusCode, Uri};
+use hyper::header::{AUTHORIZATION, HeaderMap};
+use hyper::http::request::Parts;
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use jiff::{SignedDuration, Timestamp};
 use rdns_core::TenantId;
 use rdns_core::metrics::{Counter, Metrics};
@@ -16,14 +17,18 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
-use crate::admin::is_same;
+use crate::admin::{Body, is_same};
 use crate::alerts::Alerts;
 use crate::bans::Bans;
 use crate::bd_lists::BdLists;
 use crate::device_lock::DeviceLock;
+use crate::history::History;
 use crate::links::{Contacts, LinkError, Links};
+use crate::machine::Machine;
 use crate::managed_lists::{Checked, ListError, ManagedLists};
+use crate::panel::{Panel, Session};
 use crate::passes::{Mode, Passes};
+use crate::reports::{self, Parameters, Reports};
 use crate::sessions::Sessions;
 use crate::tenants::{Status, Tenants};
 
@@ -40,10 +45,12 @@ pub const MIN_KEY: usize = 32;
 
 /// What the API can show and change.
 pub struct Control {
-    /// Allows everything.
-    pub key: String,
+    /// Allows everything, like a session of the panel.
+    pub key: Option<String>,
     /// Doesn't allow changes.
     pub read_key: Option<String>,
+    pub panel: Option<Arc<Panel>>,
+    pub reports: Reports,
     pub tenants: Option<Arc<Tenants>>,
     pub bans: Option<Arc<Bans>>,
     pub lists: Option<Arc<ManagedLists>>,
@@ -93,13 +100,28 @@ struct NewMode {
     mode: Mode,
 }
 
-fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
+pub(crate) fn error(status: StatusCode, text: &str) -> (StatusCode, String) {
     (status, text.to_owned())
 }
 
 fn failure(error: &anyhow::Error) -> (StatusCode, String) {
     warn!("the admin API can't make a change: {error:#}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+}
+
+fn parameters(path: &str, head: &Parts) -> Result<Parameters, (StatusCode, String)> {
+    let parameters = Parameters::parse(path, head.uri.query().unwrap_or_default());
+    parameters.map_err(|problem| (StatusCode::BAD_REQUEST, format!("{problem:#}")))
+}
+
+/// For what takes a while, since it reads a file.
+async fn look_up(work: impl FnOnce() -> anyhow::Result<Value> + Send + 'static) -> Answer {
+    let result = tokio::task::spawn_blocking(work).await;
+    let result = result.map_err(anyhow::Error::from).flatten();
+    result.map_err(|cause| {
+        warn!("the admin API can't read the history: {cause:#}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "can't read the history")
+    })
 }
 
 fn link_failure(failure: LinkError) -> (StatusCode, String) {
@@ -140,20 +162,54 @@ async fn finish<T: Send + 'static>(
 }
 
 impl Control {
-    pub(crate) async fn respond(
-        &self,
-        request: Request<Incoming>,
-        peer: IpAddr,
-    ) -> (StatusCode, Value) {
-        match self.answer(request, peer).await {
-            Ok(body) => (StatusCode::OK, body),
-            Err((status, text)) => (status, json!({ "error": text })),
+    pub(crate) async fn respond(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
+        let (head, body) = request.into_parts();
+        let panel = self.panel.as_ref();
+        let preflight = panel.and_then(|panel| panel.preflight(&head.method, &head.headers));
+        let mut response = if let Some(response) = preflight {
+            response
+        } else {
+            let result = self.route(&head, body, peer).await;
+            result.unwrap_or_else(|(status, text)| {
+                crate::admin::json(status, &json!({ "error": text }))
+            })
+        };
+        if let Some(panel) = panel {
+            panel.allow(&head.headers, &mut response);
         }
+        response
     }
 
-    async fn answer(&self, request: Request<Incoming>, peer: IpAddr) -> Answer {
-        let (head, body) = request.into_parts();
-        self.authorize(&head.method, &head.headers)?;
+    async fn route(
+        &self,
+        head: &Parts,
+        body: Incoming,
+        peer: IpAddr,
+    ) -> Result<Response<Body>, (StatusCode, String)> {
+        let path = head.uri.path().strip_prefix(PREFIX).unwrap_or_default();
+        let ok = |body: &Value| crate::admin::json(StatusCode::OK, body);
+        let method = head.method.as_str();
+        let parts: Vec<_> = path.split('/').collect();
+        if let (["login", rest @ ..], Some(panel)) = (parts.as_slice(), &self.panel) {
+            let answer = panel.login(method, rest, body, peer).await?;
+            return Ok(ok(&answer));
+        }
+        let session = self.authorize(&head.method, &head.headers).await?;
+        if let (["account", rest @ ..], Some(panel)) = (parts.as_slice(), &self.panel) {
+            let Some(session) = &session else {
+                return Err(error(StatusCode::FORBIDDEN, "a key has no account"));
+            };
+            let answer = panel.account(method, rest, body, peer, session).await?;
+            return Ok(ok(&answer));
+        }
+        if let ("GET", "queries/live") = (method, path) {
+            let parameters = parameters(path, head)?;
+            return Ok(reports::live(self.history()?, parameters.filter, session));
+        }
+        Ok(ok(&self.answer(head, body, peer).await?))
+    }
+
+    async fn answer(&self, head: &Parts, body: Incoming, peer: IpAddr) -> Answer {
         let path = head.uri.path().strip_prefix(PREFIX).unwrap_or_default();
         // Clients may encode the address in a path.
         let path = path.replace("%3A", ":").replace("%3a", ":");
@@ -163,6 +219,27 @@ impl Control {
         let method = head.method.as_str();
         match (method, path.as_slice()) {
             ("GET", ["status"]) => Ok(self.status()),
+            ("GET", ["stats"]) => {
+                let (history, wanted) = (self.history()?.clone(), parameters("stats", head)?);
+                look_up(move || history.statistics(wanted.hours, wanted.top)).await
+            }
+            ("GET", ["queries"]) => {
+                let (history, wanted) = (self.history()?.clone(), parameters("queries", head)?);
+                look_up(move || reports::queries(&history, &wanted)).await
+            }
+            ("GET", ["system"]) => {
+                let machine = self.machine()?.clone();
+                let hours = parameters("system", head)?.hours;
+                let connections = self.sessions.count();
+                let report = look_up(move || Ok(json!(machine.report(hours, connections)?)));
+                let report = report.await?;
+                if report.is_null() {
+                    let text = "nothing is measured yet";
+                    return Err(error(StatusCode::SERVICE_UNAVAILABLE, text));
+                }
+                Ok(report)
+            }
+            ("GET", ["upstreams"]) => Ok(self.reports.upstreams(&self.metrics)),
             ("GET", ["metrics"]) => Ok(self.metrics.to_json()),
             ("GET", ["tenants"]) => self.list_tenants(),
             ("POST", ["tenants", "refresh"]) => {
@@ -400,8 +477,9 @@ impl Control {
                 _,
                 [
                     "status" | "metrics" | "tenants" | "bans" | "lists" | "names" | "check" | "bd"
-                    | "passes" | "links" | "alerts",
+                    | "passes" | "links" | "alerts" | "stats" | "queries" | "upstreams" | "system",
                 ]
+                | ["queries", "live"]
                 | [
                     "tenants" | "bans" | "lists" | "names" | "links" | "passes",
                     _,
@@ -422,11 +500,27 @@ impl Control {
         }
     }
 
-    fn authorize(&self, method: &Method, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    /// The session, if it isn't a key.
+    async fn authorize(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<Option<Session>, (StatusCode, String)> {
+        if let Some(panel) = &self.panel
+            && let Some(token) = headers.get(AUTHORIZATION)
+        {
+            let token = token.to_str().ok();
+            let token = token.and_then(|token| token.strip_prefix("Bearer "));
+            let session = panel.session(token.unwrap_or_default());
+            if session.is_valid().await {
+                return Ok(Some(session));
+            }
+            return Err(error(StatusCode::UNAUTHORIZED, "not signed in"));
+        }
         let given = headers.get("x-api-key").map(|key| key.as_bytes());
         let is_key = |key: &str| given.is_some_and(|given| is_same(given, key.as_bytes()));
-        if is_key(&self.key) {
-            return Ok(());
+        if self.key.as_deref().is_some_and(is_key) {
+            return Ok(None);
         }
         if !self.read_key.as_deref().is_some_and(is_key) {
             self.denied.inc();
@@ -438,7 +532,17 @@ impl Control {
                 "this key can't change anything",
             ));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn history(&self) -> Result<&Arc<History>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[panel] isn't configured");
+        self.reports.history.as_ref().ok_or_else(missing)
+    }
+
+    fn machine(&self) -> Result<&Arc<Machine>, (StatusCode, String)> {
+        let missing = || error(StatusCode::NOT_FOUND, "[panel] isn't configured");
+        self.reports.machine.as_ref().ok_or_else(missing)
     }
 
     fn tenants(&self) -> Result<&Arc<Tenants>, (StatusCode, String)> {
@@ -534,6 +638,9 @@ impl Control {
         json!({
             "version": crate::VERSION,
             "started_at": self.started,
+            "listeners": self.reports.listeners(),
+            // How many of the last queries are kept, and statistics for how long
+            "history": self.reports.limits(),
             "connections": self.sessions.count(),
             "tenants": tenants,
             "tenants_updated_at": updated.and_then(|time| Timestamp::from_second(time).ok()),
@@ -642,7 +749,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, (StatusCode, String)> {
     serde_json::from_slice(body).map_err(invalid)
 }
 
-async fn read<T: DeserializeOwned>(body: Incoming) -> Result<T, (StatusCode, String)> {
+pub(crate) async fn read<T: DeserializeOwned>(body: Incoming) -> Result<T, (StatusCode, String)> {
     parse(&read_body(body).await?)
 }
 

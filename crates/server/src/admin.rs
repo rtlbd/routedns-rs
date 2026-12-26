@@ -7,7 +7,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::Full;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use hyper::service::service_fn;
@@ -28,6 +29,8 @@ use crate::control::{Control, PREFIX};
 use crate::device_lock::DeviceLock;
 use crate::listener::accept_stream;
 use crate::tls::TlsFiles;
+
+pub(crate) type Body = BoxBody<Bytes, Infallible>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Also ends connections that are kept open without requests.
@@ -145,12 +148,11 @@ async fn http(
     Ok(())
 }
 
-async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Response<Full<Bytes>> {
+async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Response<Body> {
     if let Some(control) = &state.control
         && request.uri().path().starts_with(PREFIX)
     {
-        let (status, body) = control.respond(request, peer).await;
-        let mut response = json(status, &body);
+        let mut response = control.respond(request, peer).await;
         let no_store = hyper::header::HeaderValue::from_static("no-store");
         response.headers_mut().insert(CACHE_CONTROL, no_store);
         return response;
@@ -161,7 +163,7 @@ async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Res
         return reset.respond(&request, tenant);
     }
     let error = |status| {
-        let mut response = Response::new(Full::default());
+        let mut response = Response::new(full(String::new()));
         *response.status_mut() = status;
         response
     };
@@ -174,8 +176,12 @@ async fn respond(request: Request<Incoming>, peer: IpAddr, state: &State) -> Res
     json(StatusCode::OK, &state.metrics.to_json())
 }
 
-fn json(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::from(body.to_string()));
+pub(crate) fn full(body: String) -> Body {
+    Full::new(Bytes::from(body)).boxed()
+}
+
+pub(crate) fn json(status: StatusCode, body: &Value) -> Response<Body> {
+    let mut response = Response::new(full(body.to_string()));
     let json = hyper::header::HeaderValue::from_static("application/json; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, json);
     *response.status_mut() = status;
@@ -190,7 +196,7 @@ fn reset_path(path: &str) -> Option<&str> {
 
 impl DeviceReset {
     /// The same answers as from HAProxy.
-    fn respond(&self, request: &Request<Incoming>, tenant: &str) -> Response<Full<Bytes>> {
+    fn respond(&self, request: &Request<Incoming>, tenant: &str) -> Response<Body> {
         let error = |status, text: &str| json(status, &json!({ "error": text }));
         if request.method() != Method::POST {
             return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");

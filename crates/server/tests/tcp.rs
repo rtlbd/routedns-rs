@@ -76,6 +76,7 @@ async fn start(edit: impl FnOnce(&mut Listener)) -> Server {
             ..Limits::default()
         },
         metrics: ListenerMetrics::new("test", &Metrics::default()),
+        history: None,
     };
     edit(&mut listener);
     let listener = listener.bind().await.unwrap();

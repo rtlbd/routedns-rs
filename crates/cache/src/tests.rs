@@ -53,6 +53,7 @@ fn client() -> ClientInfo {
         listener: "test".into(),
         server_name: None,
         http_path: None,
+        trace: Default::default(),
     }
 }
 

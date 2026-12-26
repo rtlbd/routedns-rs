@@ -24,7 +24,7 @@
 ## ১. যা লাগবে
 
 - দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
-- `v0.3.0`-এর পরের রিলিজ। তার আগের image-এ `LINK_SECRET` নেই।
+- `v0.4.0`-এর পরের রিলিজ। তার আগের image এই `config.toml` নেয় না, `[panel]` চেনে না।
 - DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
 - `*.dns.example.com`-এর wildcard সার্টিফিকেট, **শুধু DNS সার্ভারে**। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে সার্টিফিকেট লাগে না: ট্রাফিক সেখানে খোলা হয় না, গ্রাহক সাইটের আসল সার্টিফিকেটই পায়।
 - গ্রাহকের তালিকার API: `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY`
@@ -180,7 +180,7 @@ api http://127.0.0.1:8443/api/v1/passes
 
 `passes`-এ আপনার IP আর কোড থাকবে। `api` নিচের কমান্ডগুলোতেও লাগবে।
 
-Proxy সার্ভারের admin API-তে TLS নেই, কারণ `8443` পোর্ট শুধু এই মেশিনের ভেতরে খোলে। তাই চালু হওয়ার সময় লগে `others may see the key of the API` আসে, এটা ঠিক আছে। কিন্তু **পোর্টটা বাইরে খুলবেন না**। দূরের প্যানেল থেকে লাগলে আগে `config.toml`-এ `server-crt` আর `server-key` দিন।
+Proxy সার্ভারের admin API-তে TLS নেই, কারণ `8443` পোর্ট শুধু এই মেশিনের ভেতরে খোলে। তাই চালু হওয়ার সময় লগে `others may see the keys and passwords` আসে, এটা ঠিক আছে। কিন্তু **পোর্টটা বাইরে খুলবেন না**। ওয়েব প্যানেলের জন্যও খুলতে হয় না, ধাপ ১০-এর tunnel দিয়ে যায়।
 
 ## ৮. `log` থেকে `enforce`
 
@@ -254,7 +254,7 @@ api -X PATCH -d '{"encrypted": true}' https://api.$ZONE:8443/api/v1/links/proxy-
 
 Restart লাগে না, আর restart-এর পরেও থাকে। নতুন পথে proxy সার্ভার উত্তর না দিলে কিছুই বদলায় না, কারণটা বলে দেয়।
 
-`data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban আর গেটপাস। Backup:
+`data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban, গেটপাস আর প্যানেলের হিসাব। Backup:
 
 ```sh
 docker run --rm -v routedns-proxy_data:/data:ro -v "$PWD:/backup" alpine tar czf /backup/data.tgz -C /data .
@@ -262,7 +262,103 @@ docker run --rm -v routedns-proxy_data:/data:ro -v "$PWD:/backup" alpine tar czf
 
 DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দেবেন না, `-v` এই volume মুছে দেয়।
 
-## ১০. সমস্যা হলে
+## ১০. ওয়েব প্যানেল
+
+[rdns-panel](https://github.com/rtlbd/rdns-panel) দিয়ে ব্রাউজার থেকে সব দেখা ও বদলানো যায়। প্যানেল শুধু কয়েকটা ফাইল, Cloudflare-এ থাকে। ব্রাউজার সরাসরি আপনার সার্ভারের API-তে যায়, মাঝে Cloudflare Tunnel। তাই কোনো পোর্ট খুলতে হয় না।
+
+```
+ব্রাউজার ──► panel.example.com         Cloudflare-এ, শুধু ফাইল
+        ├──► dns-api.example.com   ──tunnel──► DNS সার্ভার
+        └──► proxy-api.example.com ──tunnel──► Proxy সার্ভার
+```
+
+লাগবে: Cloudflare-এ থাকা একটা ডোমেইন। নিচে `example.com`-এর জায়গায় সেটা।
+
+**চালু করলে** দুই সার্ভারই শেষ 10 লাখ query গ্রাহকের IP আর কোডসহ নিজের `data` volume-এ রাখে, সর্বোচ্চ 30 দিন (প্রায় 200 MB)।
+
+### ক. প্যানেলের ফাইল Cloudflare-এ
+
+নিজের কম্পিউটারে, [Node.js](https://nodejs.org) 22.19 বা নতুন দিয়ে:
+
+```sh
+git clone https://github.com/rtlbd/rdns-panel && cd rdns-panel
+npm ci
+npx wrangler login
+npm run deploy -- --domain panel.example.com
+```
+
+`https://panel.example.com` খুললে সার্ভারের ঠিকানা চাইবে। ঠিকানাটা এখনই ঠিক করুন: পরে বদলালে passkey আর চলে না।
+
+### খ. Tunnel, প্রতি সার্ভারের জন্য একটা
+
+Cloudflare dashboard-এ **Networking > Tunnels**-এ একটা tunnel বানান, নাম `dns`। যে install command দেখায় সেটা চালাবেন না, শুধু ভেতরের `eyJ...` লেখাটা কপি করুন: ওটাই token। তারপর tunnel-এর **Routes** ট্যাবে **Published application** যোগ করুন:
+
+| | DNS সার্ভার | Proxy সার্ভার |
+|---|---|---|
+| Subdomain আর Domain | `dns-api`, `example.com` | `proxy-api`, `example.com` |
+| Path | `^/api/` | `^/api/` |
+| Service | `https://dns:8443` | `http://proxy:8443` |
+| Additional application settings > TLS > Origin Server Name | `api.dns.example.com`, অর্থাৎ `api.` আর আপনার `ZONE` | লাগে না |
+
+Proxy সার্ভারের জন্য `proxy` নামে আরেকটা tunnel, তার token আলাদা।
+
+- **Path বাদ দেবেন না।** এটা না থাকলে সার্ভারের metrics সবাই দেখতে পায়।
+- Token পেলে অন্য কেউ আপনার tunnel চালাতে পারে, তাই গোপন রাখুন।
+- এই দুই ঠিকানায় Cloudflare Access বসাবেন না, ব্রাউজার তখন API-তে পৌঁছায় না। চাইলে `panel.example.com`-এ বসান।
+
+### গ. `.env`, দুই সার্ভারেই
+
+```
+PANEL_ORIGIN=https://panel.example.com
+TUNNEL_TOKEN=এই_সার্ভারের_token
+COMPOSE_PROFILES=panel
+```
+
+আগে থেকে সার্ভার চললে নতুন `config.toml` আর `docker-compose.yml`-ও কপি করুন, `.env` রেখে দিন। তারপর:
+
+```sh
+docker compose pull && docker compose up -d --force-recreate --wait
+docker compose logs tunnel | tail          # "Registered tunnel connection" আসা চাই
+```
+
+যাচাই, যেকোনো জায়গা থেকে। প্রথমটায় `{"has_account":false}`, দ্বিতীয়টায় `404` আসবে:
+
+```sh
+curl -sS https://dns-api.example.com/api/v1/login; echo
+curl -sS -o /dev/null -w '%{http_code}\n' https://dns-api.example.com/routedns/vars
+```
+
+### ঘ. প্রথমবার ঢোকা
+
+একাউন্ট না থাকলে সার্ভার লগে একটা setup code লেখে, এক ঘণ্টা চলে:
+
+```sh
+docker compose logs | grep 'setup code'
+```
+
+`https://panel.example.com`-এ `https://dns-api.example.com` লিখুন, তারপর code, নাম আর পাসওয়ার্ড দিন। ঢুকে **একাউন্ট** পাতায় passkey যোগ করুন, বা 2FA চালু করুন।
+
+Proxy সার্ভারের একাউন্ট আলাদা: বের হয়ে `https://proxy-api.example.com` দিয়ে একইভাবে, সেই সার্ভারের code দিয়ে। কোন কাজ কোথায়:
+
+| DNS সার্ভার | Proxy সার্ভার | দুটোতেই |
+|---|---|---|
+| ডিভাইস, blocklist, সব query, দুই সার্ভারের লাইন | গেটপাস, `log` আর `enforce` | Suspend, ban, BD ডোমেইন, "কেন চলছে না" |
+
+Code-এর সময় শেষ, বা পাসওয়ার্ড হারালে নতুন code বানিয়ে লগিনের নিচে **পাসওয়ার্ড বা কোড হারিয়েছে?**-তে দিন। এতে আগের একাউন্টের জায়গায় নতুনটা বসে, বাকি সব থাকে:
+
+```sh
+docker compose exec dns /routedns-rs --reset-panel /etc/routedns-rs/config.toml      # proxy সার্ভারে dns-এর জায়গায় proxy
+```
+
+### বন্ধ করতে
+
+`.env`-এ `PANEL_ORIGIN` খালি করুন আর `COMPOSE_PROFILES`-এর লাইন মুছুন, তারপর:
+
+```sh
+docker compose --profile panel down && docker compose up -d --wait
+```
+
+## ১১. সমস্যা হলে
 
 | যা দেখছেন | কারণ আর সমাধান |
 |---|---|
@@ -273,6 +369,9 @@ DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দ
 | Container বারবার বন্ধ হচ্ছে | `docker compose logs`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
 | DNS সার্ভারের লগে `the server doesn't answer` | ওপরের মতো। শুধু এনক্রিপশন চালু থাকলে হয়? তাহলে দুই `.env`-এর `LINK_SECRET` এক নয় |
+| প্যানেল বলে সার্ভার থেকে উত্তর আসেনি | `PANEL_ORIGIN` ব্রাউজারের ঠিকানার সাথে হুবহু এক কি না দেখুন, শেষে `/` ছাড়া। তারপর ধাপ ১০-গ-এর দুই `curl` |
+| `docker compose ps`-এ `tunnel` বারবার `Restarting` | `TUNNEL_TOKEN` ভুল: `eyJ` দিয়ে শুরু পুরো লেখাটা চাই |
+| `curl`-এ `502` | Tunnel-এর Service ঠিকানা ভুল, বা DNS সার্ভারে Origin Server Name নেই। `docker compose logs tunnel` |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |
 | সব গ্রাহক আটকে যাচ্ছে | মুড `log`-এ ফেরান, তারপর `refused`-এর কারণ দেখুন |
 | নতুন যোগ করা ডোমেইন proxy দিয়ে যায় না | নামটা দুই সার্ভারেই যোগ করতে হয় |

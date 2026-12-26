@@ -32,8 +32,9 @@ use rdns_upstream::{
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
-use tracing::warn;
+use tracing::{info, warn};
 
+use crate::accounts::Accounts;
 use crate::admin::{AdminListener, DeviceReset};
 use crate::alerts::{self, Alerts, WatchedResolver};
 use crate::bans::Bans;
@@ -42,20 +43,24 @@ use crate::certificate::Certificate;
 use crate::config::{
     self, CacheBackend, Config, EcsOp, EdnsOp, Group, HttpTransport, ListFormat, Next, OdohMode,
     RedisNetwork, SyslogNetwork, Upstream, UpstreamProtocol, from_environment,
-    optional_from_environment, words_from_environment,
+    lists_from_environment, optional_from_environment, words_from_environment,
 };
 use crate::connections::{self, ConnectionLimits};
 use crate::control::{self, Control};
 use crate::device_lock::DeviceLock;
 use crate::device_report::Report;
 use crate::forward_proxy::{self, HttpProxy, Socks5, Users};
+use crate::history::History;
 use crate::http::Http;
 use crate::links::{self, Contacts, Links};
 use crate::listener::{Front, Limits, Listener, ListenerMetrics, Transport};
+use crate::machine::{self, DiskCheck, Machine, MemoryCheck, PacketCheck};
 use crate::managed_lists::ManagedLists;
 use crate::odoh::{self, Odoh};
+use crate::panel::{Panel, parse_origin};
 use crate::passes::Passes;
 use crate::proxy::{DIRECT, NamePattern, ProxyListener, ProxyLog, ProxyMetrics, Timeouts};
+use crate::reports::{Endpoint, Reports};
 use crate::sessions::Sessions;
 use crate::sni_proxy::{self, Names, SniProxy};
 use crate::tenant_source;
@@ -65,6 +70,8 @@ use crate::tls::TlsFiles;
 /// Like RouteDNS.
 const LOCATION_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-City.mmdb";
 const ASN_DATABASE: &str = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
+/// Searching through more would take too long.
+const MAX_QUERIES: u64 = 10_000_000;
 /// Listeners, connections to upstream servers, and logs.
 const OTHER_FILES: u64 = 500;
 /// How often lists of the admin API are loaded, if the group doesn't say it.
@@ -86,7 +93,8 @@ pub struct Pipeline {
 
 /// Validates the configuration and builds everything it describes, without
 /// using the network.
-pub fn build(config: Config) -> anyhow::Result<Pipeline> {
+pub fn build(mut config: Config) -> anyhow::Result<Pipeline> {
+    leave_out_panel(&mut config).context("panel: origins")?;
     let metrics = Arc::new(Metrics::default());
     let mut builder = Builder {
         nodes: BTreeMap::new(),
@@ -109,6 +117,10 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         passes: None,
         sessions: Arc::default(),
         reset: None,
+        history: None,
+        machine: None,
+        panel: None,
+        upstreams: Vec::new(),
         outgoing: Vec::new(),
         links: None,
         incoming: Arc::default(),
@@ -120,14 +132,20 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         alternatives: HashSet::new(),
     };
     if let Some(options) = config.alerts {
-        let has_api = |listener: &config::Listener| {
-            matches!(listener, config::Listener::Admin { api: Some(_), .. })
-        };
+        let has_api = |listener: &config::Listener| matches!(listener, config::Listener::Admin { api, panel, .. } if api.is_some() || *panel);
         ensure!(
             options.telegram.is_some() || config.listeners.values().any(has_api),
-            "[alerts] has no effect without [alerts.telegram] or an admin listener with api"
+            "[alerts] has no effect without [alerts.telegram] or an admin listener with api or panel"
         );
+        // Without any of them, it is at least that of the whole system.
+        let panel = config.panel.as_ref().map(|panel| &panel.file);
+        let file = panel.or(options.file.as_ref());
+        let folder = file.map_or(Path::new("/"), |file| machine::folder(file));
+        let disk = DiskCheck(folder.to_owned());
         let alerts = Alerts::new(options, alerts::INTERVAL).context("alerts")?;
+        alerts.watch(Arc::new(disk));
+        alerts.watch(Arc::new(MemoryCheck));
+        alerts.watch(Arc::new(PacketCheck::default()));
         builder.alerts = Some(Arc::new(alerts));
         let groups = config.groups.values();
         builder.alternatives = groups.flat_map(alternatives).cloned().collect();
@@ -179,6 +197,17 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
             });
         }
         builder.device_lock = Some(devices);
+    }
+    if let Some(panel) = config.panel {
+        let machine = Machine::open(&panel.file).context("panel: file")?;
+        let machine = Arc::new(machine);
+        builder.services.push(machine.clone());
+        builder.machine = Some(machine);
+        let (panel, history) = build_panel(panel, &metrics).context("panel")?;
+        builder.services.push(history.clone());
+        builder.services.push(panel.clone());
+        builder.panel = Some(panel);
+        builder.history = Some(history);
     }
     if let Some(tenants) = config.tenants {
         ensure!(tenants.refresh > 0, "tenants: refresh must not be 0");
@@ -322,6 +351,28 @@ pub fn build(config: Config) -> anyhow::Result<Pipeline> {
         builder.reset.is_none() || !admin.is_empty(),
         "device-lock: reset-token has no effect without an admin listener"
     );
+    let endpoints = listeners.iter().map(|listener| Endpoint {
+        id: listener.id.to_string(),
+        protocol: listener.transport.name(),
+        address: listener.address.to_string(),
+    });
+    let reports = Reports {
+        history: builder.history,
+        machine: builder.machine,
+        listeners: endpoints.collect(),
+        upstreams: builder.upstreams.into(),
+    };
+    let mut controls: Vec<_> = admin
+        .iter_mut()
+        .filter_map(|a| a.control.as_mut())
+        .collect();
+    ensure!(
+        builder.panel.is_none() || controls.iter().any(|control| control.panel.is_some()),
+        "[panel] has no effect without an admin listener with panel = true"
+    );
+    for control in &mut controls {
+        control.reports = reports.clone();
+    }
     let connects_directly = |transport: &Transport| match transport {
         Transport::Udp => false,
         Transport::Tcp { proxy_protocol, .. } => !proxy_protocol,
@@ -397,7 +448,55 @@ fn passes(
     Ok(Some(Arc::new(Passes::new(tenants, mode, ttl, file))))
 }
 
-fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result<Control> {
+/// Without the address of a panel in the environment, there is none, so that one
+/// configuration is for both.
+fn leave_out_panel(config: &mut Config) -> anyhow::Result<()> {
+    let Some(panel) = &mut config.panel else {
+        return Ok(());
+    };
+    ensure!(!panel.origins.is_empty(), "there are none");
+    let origins = std::mem::take(&mut panel.origins);
+    panel.origins = lists_from_environment(origins, |name| std::env::var(name).ok())?;
+    if panel.origins.is_empty() {
+        info!("there is no panel, since its origins are empty");
+        config.panel = None;
+        for listener in config.listeners.values_mut() {
+            if let config::Listener::Admin { panel, .. } = listener {
+                *panel = false;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_panel(
+    panel: config::Panel,
+    metrics: &Metrics,
+) -> anyhow::Result<(Arc<Panel>, Arc<History>)> {
+    let config::Panel {
+        origins,
+        file,
+        queries,
+    } = panel;
+    ensure!(
+        (1..=MAX_QUERIES).contains(&queries),
+        "queries must be 1 to {MAX_QUERIES}"
+    );
+    let headers = origins.iter().map(|origin| parse_origin(origin));
+    let headers = headers.collect::<Result<_, _>>().context("origins")?;
+    let lost = metrics.counter("panel.queries.lost");
+    let history = History::open(&file, queries, lost).context("file")?;
+    let accounts = Accounts::open(&file, origins).context("file")?;
+    Ok((Arc::new(Panel::new(headers, accounts)), Arc::new(history)))
+}
+
+/// For a listener with one of them.
+fn control(
+    id: &str,
+    api: Option<config::AdminApi>,
+    has_panel: bool,
+    builder: &Builder,
+) -> anyhow::Result<Control> {
     let key = |key: String| {
         let key = from_environment(key, |name| std::env::var(name).ok())?;
         ensure!(
@@ -407,15 +506,20 @@ fn control(id: &str, api: config::AdminApi, builder: &Builder) -> anyhow::Result
         );
         Ok(key)
     };
-    let read_key = api.read_key.map(key).transpose().context("read-key")?;
-    let key = key(api.key).context("key")?;
+    let (all, read) = api.map_or((None, None), |api| (Some(api.key), api.read_key));
+    let read_key = read.map(key).transpose().context("api: read-key")?;
+    let key = all.map(key).transpose().context("api: key")?;
     ensure!(
-        read_key.as_ref() != Some(&key),
-        "key and read-key must be different"
+        read_key.is_none() || read_key != key,
+        "api: key and read-key must be different"
     );
+    let panel = has_panel.then(|| builder.panel.clone().context("panel = true needs [panel]"));
     Ok(Control {
         key,
         read_key,
+        panel: panel.transpose()?,
+        // The listeners aren't known yet.
+        reports: Reports::default(),
         tenants: builder.tenants.clone(),
         bans: builder.bans.clone(),
         lists: builder.managed_lists.clone(),
@@ -631,6 +735,7 @@ fn add_listener(
             server_crt,
             server_key,
             api,
+            panel,
         } => {
             let tls = match (server_crt, server_key) {
                 (Some(cert), Some(key)) => Some(builder.tls_files(cert, key, false, None)?),
@@ -638,10 +743,11 @@ fn add_listener(
                 _ => bail!("both server-crt and server-key are needed, or neither"),
             };
             let address = address.with_default(443);
-            let control = api.map(|api| control(&id, api, builder)).transpose();
-            let control = control.context("api")?;
+            let has_control = api.is_some() || panel;
+            let control = has_control.then(|| control(&id, api, panel, builder));
+            let control = control.transpose()?;
             if control.is_some() && tls.is_none() && !address.ip().is_loopback() {
-                warn!(listener = %id, "others may see the key of the API: there is no server-crt");
+                warn!(listener = %id, "others may see the keys and passwords: there is no server-crt");
             }
             admin.push(AdminListener {
                 id,
@@ -679,6 +785,7 @@ fn add_listener(
         sessions: builder.sessions.clone(),
         resolver: builder.resolver(&resolver)?,
         metrics: ListenerMetrics::new(&id, &metrics),
+        history: builder.history.clone(),
         id: id.into(),
         address,
         allowed_net,
@@ -951,6 +1058,11 @@ struct Builder {
     passes: Option<Arc<Passes>>,
     sessions: Arc<Sessions>,
     reset: Option<DeviceReset>,
+    history: Option<Arc<History>>,
+    machine: Option<Arc<Machine>>,
+    panel: Option<Arc<Panel>>,
+    /// For the API.
+    upstreams: Vec<Endpoint>,
     /// The servers that are told who the client is.
     outgoing: Vec<links::Link>,
     links: Option<Arc<Links>>,
@@ -1112,6 +1224,14 @@ impl Builder {
             protocol == Odoh || !upstream.address.is_empty(),
             "address is missing"
         );
+        self.upstreams.push(Endpoint {
+            id: id.to_owned(),
+            protocol: protocol.name(),
+            address: match &upstream.target {
+                Some(target) if upstream.address.is_empty() => target.clone(),
+                _ => upstream.address.clone(),
+            },
+        });
         ensure!(
             upstream.shared_secret.is_none() || upstream.proxy_protocol,
             "shared-secret needs proxy-protocol"
@@ -2577,6 +2697,24 @@ mod tests {
             let error = error(&config(&format!("[device-lock]\n{table}"), TCP));
             assert!(error.contains(expected), "{expected:?} not in {error:?}");
         }
+        let file = std::env::temp_dir().join(format!("rdns-panel-{}.db", std::process::id()));
+        let file = format!("file = {:?}", file.to_str().unwrap());
+        let origins = "origins = ['https://panel.example.com']";
+        for (table, expected) in [
+            (format!("{file}\norigins = []"), "origins: there are none"),
+            (format!("{file}\norigins = ['*']"), "origins"),
+            (format!("{file}\n{origins}\nqueries = 0"), "queries"),
+            (
+                format!("{origins}\nfile = '/missing/a.db'"),
+                "/missing/a.db",
+            ),
+            (format!("{file}\n{origins}"), "panel = true"),
+        ] {
+            let error = error(&config(&format!("[panel]\n{table}"), TCP));
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
+        let admin = "[listeners.c]\naddress = '127.0.0.1:0'\nprotocol = 'admin'\npanel = true";
+        assert!(error(&config(admin, TCP)).contains("needs [panel]"));
         let example = include_str!("../../../examples/sni.toml");
         let text = example.replace("[device-lock]", "[device-lock]\nreset-token = 'x'");
         assert!(error(&text).contains("without an admin listener"));

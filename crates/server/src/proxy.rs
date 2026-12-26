@@ -12,7 +12,7 @@ use hickory_proto::rr::{Name, RecordType};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use rdns_core::metrics::{Counter, CounterMap, Metrics};
-use rdns_core::{ClientInfo, Resolver, TenantId};
+use rdns_core::{ClientInfo, Resolver, TenantId, Trace};
 use rdns_groups::{LogFormat, LogWriter};
 use rdns_upstream::is_public;
 use serde_json::json;
@@ -299,6 +299,7 @@ impl ProxyListener {
             listener: self.id.as_str().into(),
             server_name: None,
             http_path: None,
+            trace: Trace::default(),
         };
         let failed = |error: &dyn std::fmt::Display| Failure::Lookup(error.to_string());
         let mut absolute = Name::from_ascii(name).map_err(|error| failed(&error))?;

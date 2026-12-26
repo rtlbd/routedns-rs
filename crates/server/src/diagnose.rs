@@ -9,8 +9,9 @@ use rdns_core::TenantId;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::connections::client_network;
 use crate::control::{Control, name};
-use crate::passes::{Mode, Verdict};
+use crate::passes::{Mode, Verdict, shown};
 use crate::tenant_source::Subscription;
 use crate::tenants::{Activity, Status, Visit};
 
@@ -54,9 +55,14 @@ impl Control {
             let visits = activity.seen.iter().map(|visit| visit.ip);
             let refusals = activity.refused.iter().map(|(visit, _)| visit.ip);
             let addresses: BTreeSet<_> = given.chain(visits).chain(refusals).collect();
-            let bans = self.bans.as_ref();
-            let banned = addresses.into_iter();
-            let banned = banned.filter(|ip| bans.is_some_and(|bans| bans.contains(*ip)));
+            // A proxy server only knows the addresses that have a pass.
+            let has_pass = |ip: IpAddr| {
+                let network = shown(&client_network(ip));
+                passes.iter().flatten().any(|pass| pass.ip == network)
+            };
+            let bans = self.bans.iter().flat_map(|bans| bans.list());
+            let banned = bans.map(|(ip, _)| ip);
+            let banned = banned.filter(|ip| addresses.contains(ip) || has_pass(*ip));
             problems.extend(banned.map(|ip| problem("banned", format!("{ip} is banned"))));
             problems.extend(self.refusal(&activity, now));
         }

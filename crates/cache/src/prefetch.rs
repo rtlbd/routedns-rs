@@ -116,6 +116,7 @@ impl Inner {
             listener: "prefetch".into(),
             server_name: None,
             http_path: None,
+            trace: Default::default(),
         };
         tokio::spawn(async move {
             let inner = &repeated.inner;

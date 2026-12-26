@@ -272,13 +272,13 @@ api = { key = "${ADMIN_KEY}", read-key = "${READ_KEY}" }
 
 Requests need a key as `X-API-Key`. `read-key` is optional and can't change
 anything. Keys have at least 32 characters, such as from `openssl rand -hex 32`.
-Whoever has the key can lock out all customers, so the panel should ask the API
-from its server, not from the browser. Set `allowed-net`, which is also for the
-metrics.
+Whoever has the key can lock out all customers, so it doesn't belong in a
+browser. People use the [panel](#panel) instead. Set `allowed-net`, which is also
+for the metrics.
 
 | Request to `/api/v1/` | |
 |---|---|
-| `GET status` | Version, start, connections, number of tenants and bans, days until certificates expire |
+| `GET status` | Version, start, listeners, connections, number of tenants and bans, days until certificates expire |
 | `GET metrics` | The same as `/routedns/vars` |
 | `GET tenants` | All tenants with status, connections and devices |
 | `GET tenants/<code>` | One, with the address of each connection and device |
@@ -369,8 +369,8 @@ server, ask both, since each only knows its own part.
 
 ## Alerts
 
-The server can tell you about trouble before your customers do, with Telegram
-and in the [admin API](#admin-api):
+The server can tell you about trouble before your customers do, with Telegram,
+in the [admin API](#admin-api) and in the [panel](#panel):
 
 ```toml
 [alerts]
@@ -398,6 +398,9 @@ sent.
 | A server of a route of the [SNI proxy](#sni-proxy) can't be reached, or refuses the login | 3 times in a row, and for 2 minutes |
 | Most sites can't be reached through a route | 5 sites or more, for 3 clients or more, within 10 minutes |
 | Most questions to a DNS server fail, or to a group such as `fail-back` | 5 names or more, for 3 clients or more, within 10 minutes |
+| The disk is 90% full: that with the file of the [panel](#panel), or else that with the file of the alerts | After a minute |
+| 90% of the memory is in use | For 5 minutes |
+| UDP packets are lost, since they come faster than the server can read them | 100 or more, and 1% of all, within 10 minutes |
 
 - There is one message when it starts, one when it is over, and one each day in
   between. It is over after 5 minutes without the problem. That takes longer
@@ -407,10 +410,94 @@ sent.
 - Clients without a subscription don't count for the sites of a route.
 - A DNS server that you have removed is forgotten after a week.
 - Without any traffic, an alert about it goes on, since nobody knows.
+- In a container, the memory is that of the whole machine. A limit of the
+  container isn't watched.
+- If packets are lost without an attack, more of them have to wait for the
+  server: raise `net.core.rmem_default` on the machine, and restart the server.
 - If Telegram can't be reached, messages are sent later, with a pause of up to 10
   minutes between attempts.
 - Messages don't say who uses the server or which sites. They do have the
   addresses of your own servers and the names of your lists.
+
+## Panel
+
+[rdns-panel](https://github.com/rtlbd/rdns-panel) is a website for the
+administrator. It has no server of its own: the browser uses the
+[admin API](#admin-api) directly, after signing in here.
+
+```toml
+[panel]
+file = "/data/panel.db"                   # the account, queries and statistics
+origins = ["https://panel.example.com"]   # where the panel is, or "${PANEL_ORIGIN}"
+queries = 1000000                         # how many to keep, the default
+
+[listeners.admin]
+address = ":8443"
+protocol = "admin"
+server-crt = "/certs/fullchain.pem"
+server-key = "/certs/privkey.pem"
+panel = true
+```
+
+- `origins` can be a variable in the environment, with commas between several. If
+  it is empty, there is no panel, and no queries are kept.
+- The first time, the log has a setup code. The panel asks for it to create the
+  account. There is only one, and it can do everything.
+- To get in without the password, passkey or app, get a new code. It works for an
+  hour, and creating the account again with it ends all sessions:
+
+  ```sh
+  docker exec routedns /routedns-rs --reset-panel /etc/routedns-rs/config.toml
+  ```
+
+- People sign in with the name and password, and also a code of an app
+  (TOTP) if they turn that on, or with a passkey. Passkeys always need a PIN, a
+  fingerprint or such, so they need no code. They belong to the address of the
+  panel, and don't work any more if it changes.
+- After 10 wrong passwords from an address, or 10 wrong codes, it takes 15 minutes
+  until the next attempt. Behind a tunnel or a reverse proxy everybody has the
+  same address, so others can cause this. Passkeys still work then.
+- A session ends after 12 hours without use, or 30 days if someone chose to stay
+  signed in. The file only has hashes of the password, sessions and setup codes.
+- Without a certificate, others can see the password. A tunnel or a reverse proxy
+  on the same machine can do this instead. It should only let `/api/` through,
+  because the [metrics](#usage) need no password.
+- The file has all queries with addresses and names. Only the user of the
+  server can read it. A million queries take about 200 MB.
+
+These are for the panel, but also work with a key of the admin API:
+
+| `GET /api/v1/...` | Answer | Parameters |
+|---|---|---|
+| `stats` | Numbers over time, and the most frequent names, blocked names, clients, tenants, types, response codes, lists, upstream servers and listeners | `hours` (1 to 720, default 24), `top` (up to 100, default 10) |
+| `queries` | The last queries, the latest first. `next` is the value of `before` for the next page | `name` (a part of it), `client`, `tenant`, `type`, `status`, `limit` (up to 1000, default 100), `before` |
+| `queries/live` | New queries as server-sent events. The event `lost` has the number of queries that a slow client missed | The same without `limit` and `before` |
+| `system` | The machine: processor, memory, load, disk, network and system, what this server uses of it, and all that over time | `hours` (1 to 720, default 24) |
+| `upstreams` | Queries, response codes and errors of each upstream server since the start | |
+
+- `status` of a query is `allowed`, `blocked`, `rate_limited` or `error`. A name
+  is blocked if this server says that it doesn't exist or refuses it, or if the
+  only addresses are `0.0.0.0` or `::`, also when an upstream server says so. A
+  name that doesn't exist according to an upstream server is `allowed`.
+- `rule` has the group, list and rule that decided last. For an allowed query it
+  is the one that sent it to another resolver, or gave the answer.
+- `cached` is `null` if the query didn't get to a cache.
+- Queries and statistics are kept for 30 days. If there were more `queries` than
+  that number, the oldest are gone earlier, but the statistics still count them.
+- Statistics start with a whole period of 10 minutes, an hour or 6 hours,
+  depending on `hours`. If there were more than 500 different values in 10
+  minutes, rare ones may be missing or counted too low.
+- Statistics get into the file every 10 minutes and at the end. If the server is
+  killed, the last ones are lost. `routedns.panel.queries.lost` counts queries
+  that couldn't be written, such as with a full disk.
+- Clients that aren't in `allowed-net`, banned, or have no active tenant aren't
+  in there. The metrics count them.
+- `system` is measured every 5 seconds, and kept as an average of each minute for
+  30 days. Times without numbers are those when the server was off. `lost` counts
+  UDP packets in the last hour that came faster than they could be read.
+- In a container, `system` is about the whole machine, but the traffic is that of
+  the container. For the name of the system, the container needs
+  `/etc/os-release:/host/os-release:ro` as a volume.
 
 ## Bangladeshi names
 
@@ -715,6 +802,10 @@ place of RouteDNS in the stack of routedns-core. Before using it, note that:
   after the whole refresh period.
 - The `available` metric of a fail-back group is the number of resolvers from
   the active one on. In RouteDNS it drifts, even below zero.
+- In the query log, `status` follows the [rules of the API](#api). In RouteDNS
+  every name that doesn't exist is `blocked`, and every refusal `rate_limited`.
+  `cache` is `hit` or `miss`, and there are the fields `list`, `rule` and
+  `upstream` if they are known.
 - The query log never delays answers. If it can't be written fast enough, lines
   are dropped and counted in `routedns.router.<id>.lost`.
 - The type of an answer says whether it came from an upstream server. Only
@@ -857,7 +948,7 @@ the same key. See [examples/protocols/odoh.toml](examples/protocols/odoh.toml). 
 | `crates/cache` | Memory and Valkey cache, cache file, shared queries, prefetch |
 | `crates/dtls` | DNS messages over DTLS, for the server and the client |
 | `crates/upstream` | Clients for DNS over UDP, TCP, TLS, DTLS, HTTPS and QUIC, and for ODoH |
-| `crates/server` | Configuration, pipeline, listeners, the `routedns-rs` binary |
+| `crates/server` | Configuration, pipeline, listeners, API, the `routedns-rs` binary |
 | `deploy` | Compose files, image test, `release.py` for the version |
 | `crates/ab` | `rdns-ab`, which compares two running resolvers |
 | `tests` | Tests with other programs, a bad network, load and public servers |
