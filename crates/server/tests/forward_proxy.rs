@@ -9,7 +9,7 @@ use routedns_rs::config::Config;
 use routedns_rs::pipeline::build;
 use routedns_rs::proxy::{ProxyListener, ProxyMetrics};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -108,10 +108,13 @@ async fn read(client: &mut TcpStream, len: usize) -> Vec<u8> {
     data
 }
 
-/// A port where nothing listens.
-async fn closed_port() -> u16 {
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap().port()
+/// An address that refuses connections, as long as the socket is there. Nobody
+/// else can get it.
+fn closed_port() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
 }
 
 /// Sends back what it receives.
@@ -275,7 +278,8 @@ async fn http_errors() {
     assert_eq!(proxy.count("error", "login"), 3);
     assert_eq!(proxy.count("forward", "me"), 0);
 
-    let closed = closed_port().await;
+    let (_reserved, closed) = closed_port();
+    let closed = closed.port();
     let response = proxy
         .http(&request(&format!("a.test:{closed}"), LOGIN))
         .await;
@@ -320,7 +324,8 @@ async fn logs_connections() {
     socks5
         .send(socks(Some(("me", "wrong")), "a.test", site))
         .await;
-    let closed = closed_port().await;
+    let (_reserved, closed) = closed_port();
+    let closed = closed.port();
     socks5.send(socks(me, "127.0.0.1", closed)).await;
     for proxy in [http, socks5] {
         proxy.shutdown.cancel();
@@ -424,7 +429,8 @@ async fn socks_errors() {
     let proxy = Proxy::start("socks5", USERS, |_| {}).await;
     let refused = |code: u8| [&[5, 2, 1, 0, 5, code][..], &REPLY[2..]].concat();
     let me = Some(("me", "secret"));
-    let closed = closed_port().await;
+    let (_reserved, closed) = closed_port();
+    let closed = closed.port();
 
     assert_eq!(proxy.send(socks(None, "a.test", site)).await, [5, 0xff]);
     let wrong = socks(Some(("me", "wrong")), "a.test", site);
