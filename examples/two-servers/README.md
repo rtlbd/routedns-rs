@@ -17,15 +17,39 @@
 |---|---|
 | [`dns/`](dns) | DNS সার্ভারে |
 | [`proxy/`](proxy) | Proxy সার্ভারে |
-| [`update.sh`](update.sh), [`panel.sh`](panel.sh) | দুই সার্ভারেই, `.env`-এর পাশে। আপডেট, আর ওয়েব প্যানেল |
+| [`Makefile`](Makefile), `update.sh`, `panel.sh` | দুই সার্ভারেই: `make up dns`-এর মতো সহজ কমান্ড |
 | [`wireguard/`](wireguard) | লাগে না। শুধু নিজের WireGuard ব্যবহার করতে চাইলে |
 
 `config.toml` বদলাতে হয় না, সব মান `.env`-এ।
 
+## সব কমান্ড
+
+`~/rdns` ফোল্ডার থেকে। Proxy সার্ভারে `dns`-এর জায়গায় `proxy`:
+
+| কমান্ড | কাজ |
+|---|---|
+| `make setup dns` | `.env` বানায়, প্রথমবার |
+| `make check dns` | `.env` আর `config.toml` ঠিক আছে কি না, কিছু না বদলে |
+| `make up dns` | চালু। `.env` বদলের পরেও এটাই |
+| `make down dns` | বন্ধ। ডেটা থাকে |
+| `make restart dns` | আবার চালু, `config.toml` বদলালে |
+| `make status dns` | চলছে কি না, কোন ভার্সন |
+| `make logs dns` | লগ, Ctrl+C দিয়ে বের হোন |
+| `make update dns` | নতুন ভার্সন |
+| `make back dns` | আগের ভার্সনে ফেরা |
+| `make backup dns` | ডেটার backup |
+| `make panel dns PANEL=… API=…` | ওয়েব প্যানেলের সাথে জোড়া, ধাপ ১০ |
+| `make code dns` | প্যানেলের নতুন setup code |
+| `make why dns CODE=482913` | একজন গ্রাহকের কেন চলছে না। সাথে `IP=…` দেওয়া যায় |
+| `make passes proxy` | কার গেটপাস আছে, কে ছাড়া এসেছে |
+| `make enforce proxy`, `make relax proxy` | শুধু গ্রাহক ঢুকবে, বা আবার সবাই |
+
+শুধু `make` লিখলে তালিকাটা দেখায়। এক সার্ভারে শুধু একটার `.env` থাকলে `dns` বা `proxy` না লিখলেও চলে।
+
 ## ১. যা লাগবে
 
 - দুটো Linux সার্ভার, Docker 25 বা নতুন আর Compose 2.24 বা নতুন (`docker version`, `docker compose version`)
-- `v0.4.0`-এর পরের রিলিজ। তার আগের image এই `config.toml` নেয় না, `[panel]` চেনে না।
+- `v0.5.0` বা নতুন। তার আগের image এই `config.toml` নেয় না, `[panel]` চেনে না।
 - DNS রেকর্ড `*.dns.example.com` → **DNS সার্ভারের** IPv4। AAAA রেকর্ড দেবেন না: গ্রাহক DNS-এ IPv6 আর সাইটে IPv4 দিয়ে এলে গেটপাস মেলে না।
 - `*.dns.example.com`-এর wildcard সার্টিফিকেট, **শুধু DNS সার্ভারে**। Let's Encrypt এটা শুধু DNS-01 দিয়ে দেয়। Proxy সার্ভারে সার্টিফিকেট লাগে না: ট্রাফিক সেখানে খোলা হয় না, গ্রাহক সাইটের আসল সার্টিফিকেটই পায়।
 - গ্রাহকের তালিকার API: `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY`
@@ -44,11 +68,21 @@ Proxy সার্ভার থেকে সাইট খোলে কি না
 
 ## ২. ফোল্ডার কপি
 
+দুই সার্ভারেই একই:
+
 ```sh
+sudo apt install -y make git curl jq
 git clone --depth 1 https://github.com/rtlbd/routedns-rs
-cp -r routedns-rs/examples/two-servers/dns   ~/dns   && cp routedns-rs/examples/two-servers/*.sh ~/dns      # DNS সার্ভারে
-cp -r routedns-rs/examples/two-servers/proxy ~/proxy && cp routedns-rs/examples/two-servers/*.sh ~/proxy    # Proxy সার্ভারে
+cp -r routedns-rs/examples/two-servers ~/rdns && cd ~/rdns
 docker login ghcr.io                                    # image private হলে
+```
+
+**আগে থেকে `~/dns` বা `~/proxy` থাকলে** সেটা সরাবেন না, পাশেই তিনটা ফাইল রাখুন। `make` তখন ওই জায়গা থেকেই চলে, এখানে `~`:
+
+```sh
+cd ~ && for file in Makefile update.sh panel.sh; do
+  curl -fsSLO "https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/two-servers/$file"
+done && chmod +x update.sh panel.sh
 ```
 
 ## ৩. দুই সার্ভারের মাঝের লাইন
@@ -100,7 +134,7 @@ sudo systemctl daemon-reload
 
 ## ৪. সার্টিফিকেট
 
-শুধু DNS সার্ভারে, `certs/`-এ `fullchain.pem` আর `privkey.pem` রাখুন। Container চলে 1000 নম্বর user হিসেবে:
+শুধু DNS সার্ভারে, `~/rdns/dns` ফোল্ডারের `certs/`-এ `fullchain.pem` আর `privkey.pem` রাখুন। Container চলে 1000 নম্বর user হিসেবে:
 
 ```sh
 sudo chown 1000:1000 certs/*.pem
@@ -118,9 +152,11 @@ grep -c 'BEGIN CERTIFICATE' certs/fullchain.pem      # 2 বা বেশি চ
 ## ৫. `.env`
 
 ```sh
-cp .env.example .env && chmod 600 .env
-nano .env
+make setup dns          # Proxy সার্ভারে: make setup proxy
+nano dns/.env
 ```
+
+`ADMIN_KEY` নিজেই বসে যায়।
 
 **DNS সার্ভার**
 
@@ -130,7 +166,7 @@ nano .env
 | `PROXY_SERVER_IP` | Proxy সার্ভারের পাবলিক IP |
 | `LINK_SECRET` | দুই সার্ভারে একই, `openssl rand -hex 32` |
 | `MAP_BASE_URL`, `BIND_BASE_URL`, `API_KEY` | গ্রাহকের তালিকা আর ডিভাইসের API |
-| `ADMIN_KEY` | `openssl rand -hex 32` |
+| `ADMIN_KEY` | নিজেই বসে |
 
 **Proxy সার্ভার**
 
@@ -142,18 +178,20 @@ nano .env
 | `DNS_LISTEN_IP` | সাধারণত `PUBLIC_IP`-র মান |
 | `LINK_SECRET` | DNS সার্ভারের মতো হুবহু একই |
 | `BD_SOCKS5`, `BD_HTTP` | বাংলাদেশি সার্ভারে দুটোই **খালি**। বিদেশে হলে যেকোনো একটা |
-| `ADMIN_KEY` | আলাদা একটা, `openssl rand -hex 32` |
+| `ADMIN_KEY` | নিজেই বসে, আলাদা একটা |
 
 কোনো মান বাদ পড়লে চালু হয় না, আর কোনটা নেই তা বলে দেয়।
 
 ## ৬. চালু
 
-আগে proxy সার্ভার, তারপর DNS সার্ভার। নিজ নিজ ফোল্ডারে:
+আগে proxy সার্ভার, তারপর DNS সার্ভার:
 
 ```sh
-docker compose up -d --wait
-docker compose ps          # healthy দেখানো চাই
+make up proxy           # Proxy সার্ভারে
+make up dns             # DNS সার্ভারে
 ```
+
+`healthy` দেখানো চাই।
 
 ## ৭. যাচাই
 
@@ -171,15 +209,14 @@ kdig +tls-ca +tls-hostname=482913.dns.example.com @DNS_SERVER_PUBLIC_IP BD_DOMAI
 curl -sSI --resolve BD_DOMAIN:443:PROXY_SERVER_PUBLIC_IP https://BD_DOMAIN/
 ```
 
-**গেটপাস:** proxy সার্ভারে, `~/proxy` ফোল্ডারে:
+**গেটপাস:** proxy সার্ভারে `make passes proxy`। `passes`-এ আপনার IP আর কোড থাকবে।
+
+API সরাসরি ডাকতে, `~/rdns/proxy` ফোল্ডারে। `api` নিচের কিছু কমান্ডে লাগবে:
 
 ```sh
 set -a; . ./.env; set +a
 api() { curl -sS -H "X-API-Key: $ADMIN_KEY" "$@"; }
-api http://127.0.0.1:8443/api/v1/passes
 ```
-
-`passes`-এ আপনার IP আর কোড থাকবে। `api` নিচের কমান্ডগুলোতেও লাগবে।
 
 Proxy সার্ভারের admin API-তে TLS নেই, কারণ `8443` পোর্ট শুধু এই মেশিনের ভেতরে খোলে। তাই চালু হওয়ার সময় লগে `others may see the keys and passwords` আসে, এটা ঠিক আছে। কিন্তু **পোর্টটা বাইরে খুলবেন না**। ওয়েব প্যানেলের জন্যও খুলতে হয় না, ধাপ ১০-এর tunnel দিয়ে যায়।
 
@@ -194,8 +231,8 @@ Proxy সার্ভারের admin API-তে TLS নেই, কারণ `
 | `inactive`, `suspended` | ঠিকই আছে, মেয়াদ নেই |
 
 ```sh
-api -X PATCH -d '{"mode": "enforce"}' http://127.0.0.1:8443/api/v1/passes    # চালু
-api -X PATCH -d '{"mode": "log"}' http://127.0.0.1:8443/api/v1/passes        # ফেরত
+make enforce proxy      # চালু
+make relax proxy        # ফেরত
 ```
 
 মুড restart-এর পরেও থাকে।
@@ -211,36 +248,31 @@ api -X DELETE http://127.0.0.1:8443/api/v1/passes/IP                         # �
 
 | কাজ | কীভাবে |
 |---|---|
-| আপডেট | `./update.sh`, আগে proxy সার্ভারে। নিচে দেখুন |
-| আগের ভার্সনে ফেরা | `./update.sh --back` |
-| `.env` বা `config.toml` বদলের পর | `docker compose up -d --force-recreate --wait` |
-| লগ | `docker compose logs -f` |
-| একজন গ্রাহকের কেন চলছে না | দুই সার্ভারে `GET tenants/<code>/diagnose?ip=IP`। `ip` না দিলেও চলে |
+| আপডেট | `make update proxy`, তারপর `make update dns`। নিচে দেখুন |
+| আগের ভার্সনে ফেরা | `make back dns` |
+| `.env` বা `config.toml` বদলের পর | `make restart dns` |
+| লগ | `make logs dns` |
+| একজন গ্রাহকের কেন চলছে না | দুই সার্ভারে `make why dns CODE=<code> IP=<ip>`। `IP` না দিলেও চলে |
 | গ্রাহক suspend | **দুই সার্ভারেই** `POST tenants/<code>/suspend` |
 | BD ডোমেইন যোগ | **দুই সার্ভারেই** `POST bd/names`, যেমন `{"name": "*.example.com"}` |
 | আরও পোর্ট | Proxy সার্ভারে `docker-compose.yml`-এর `ports` আর `config.toml`-এর `additional-ports`, দুটোতেই |
 
 ### আপডেট
 
-`update.sh` না থাকলে একবার, সার্ভারের নিজের ফোল্ডারে (`~/dns` বা `~/proxy`):
+**আগে proxy সার্ভারে**, ধাপ ৭ দিয়ে যাচাই করে DNS সার্ভারে:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/two-servers/update.sh && chmod +x update.sh
-```
-
-তারপর **আগে proxy সার্ভারে**, ধাপ ৭ দিয়ে যাচাই করে DNS সার্ভারে:
-
-```sh
-./update.sh             # শেষ রিলিজে। নির্দিষ্ট ভার্সনে: ./update.sh v1.2.3
+make update proxy                    # শেষ রিলিজে
+make update proxy VERSION=v1.2.3     # নির্দিষ্ট ভার্সনে
 ```
 
 - নতুন `config.toml` আর `docker-compose.yml` নিজেই আনে। আপনি ওখানে কিছু বদলালে, যেমন বাড়তি পোর্ট, সেটা রেখে দেয় (`git` লাগে)। না মিললে কিছু না বদলেই থামে।
 - নতুন ভার্সন কনফিগ মানে কি না পুরনোটা চলতে থাকতেই দেখে নেয়।
 - বদলের সময় DNS কয়েক সেকেন্ড বন্ধ থাকে। নতুনটা চালু না হলে নিজেই আগের ভার্সন আর ডেটায় ফেরে, তখন মোট এক-দুই মিনিট লাগতে পারে।
 - `.env`-এ ভার্সনটা লিখে দেয়, তাই পরে `docker compose pull` দিয়ে আপডেট হয় না।
-- শেষ তিনটা backup `backup/`-এ থাকে। **ওখানে গ্রাহকের তালিকা আর সব চাবি আছে, কাউকে দেবেন না।**
+- শেষ তিনটা backup `dns/backup/` বা `proxy/backup/`-এ থাকে। **ওখানে গ্রাহকের তালিকা আর সব চাবি আছে, কাউকে দেবেন না।**
 
-`./update.sh --back` আগের ভার্সন আর তার ফাইল ফেরায়। এখনকার ban, গেটপাস আর `.env`-এর বাকি মান থেকে যায়।
+`make back proxy` আগের ভার্সন আর তার ফাইল ফেরায়। এখনকার ban, গেটপাস আর `.env`-এর বাকি মান থেকে যায়।
 
 ### Telegram-এ খবর
 
@@ -253,7 +285,7 @@ curl -fsSLO https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/tw
 read -rsp 'token: ' T; echo; curl -sS "https://api.telegram.org/bot$T/getUpdates"; unset T
 ```
 
-3. দুই সার্ভারের `.env`-এ `TELEGRAM_TOKEN` আর `TELEGRAM_CHAT` বসান, তারপর `docker compose up -d --wait`।
+3. দুই সার্ভারের `.env`-এ `TELEGRAM_TOKEN` আর `TELEGRAM_CHAT` বসান, তারপর `make up dns` বা `make up proxy`।
 4. পরীক্ষা, proxy সার্ভারে:
 
 ```sh
@@ -265,7 +297,7 @@ api http://127.0.0.1:8443/api/v1/alerts          # এখন কী কী স�
 
 ### লাইন বদল
 
-DNS সার্ভারে, `~/dns` ফোল্ডারে:
+DNS সার্ভারে, `~/rdns/dns` ফোল্ডারে:
 
 ```sh
 set -a; . ./.env; set +a
@@ -277,13 +309,9 @@ api -X PATCH -d '{"encrypted": true}' https://api.$ZONE:8443/api/v1/links/proxy-
 
 Restart লাগে না, আর restart-এর পরেও থাকে। নতুন পথে proxy সার্ভার উত্তর না দিলে কিছুই বদলায় না, কারণটা বলে দেয়।
 
-`data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban, গেটপাস আর প্যানেলের হিসাব। Backup:
+`data` volume-এ থাকে গ্রাহকের তালিকার কপি, BD list, ban, গেটপাস আর প্যানেলের হিসাব। `make backup dns` বা `make backup proxy` সেটা `backup/`-এ রাখে, শুধু প্যানেলের হিসাব আর একাউন্ট বাদে। আপডেটের আগে `make update` যেটা রাখে তাতে সব থাকে।
 
-```sh
-docker run --rm -v routedns-proxy_data:/data:ro -v "$PWD:/backup" alpine tar czf /backup/data.tgz -C /data .
-```
-
-DNS সার্ভারে `routedns-dns_data`। `docker compose down -v` দেবেন না, `-v` এই volume মুছে দেয়।
+`docker compose down -v` দেবেন না, `-v` এই volume মুছে দেয়।
 
 ## ১০. ওয়েব প্যানেল
 
@@ -312,14 +340,13 @@ npm run deploy -- --domain panel.example.com
 
 `https://panel.example.com` খুললে সার্ভারের ঠিকানা চাইবে। ঠিকানাটা এখনই ঠিক করুন: পরে বদলালে passkey আর চলে না।
 
-### খ. সার্ভার জোড়া, `panel.sh` দিয়ে
+### খ. সার্ভার জোড়া
 
-`v0.5.0` বা নতুন চাই, নইলে আগে `./update.sh`। সার্ভার চালু থাকতে, প্রতি সার্ভারের নিজের ফোল্ডারে:
+`v0.5.0` বা নতুন চাই, নইলে আগে `make update`। সার্ভার চালু থাকতে:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/rtlbd/routedns-rs/main/examples/two-servers/panel.sh && chmod +x panel.sh
-./panel.sh --panel panel.example.com --api dns-api.example.com        # DNS সার্ভারে
-./panel.sh --panel panel.example.com --api proxy-api.example.com      # Proxy সার্ভারে
+make panel dns PANEL=panel.example.com API=dns-api.example.com          # DNS সার্ভারে
+make panel proxy PANEL=panel.example.com API=proxy-api.example.com      # Proxy সার্ভারে
 ```
 
 এটা একটা Cloudflare API token চায়, কোথাও রাখে না। [এখানে](https://dash.cloudflare.com/profile/api-tokens) **Create Custom Token** দিয়ে বানান, শুধু নিজের ডোমেইনের জন্য, আর কাজ শেষে মুছে দিন:
@@ -359,7 +386,7 @@ TUNNEL_TOKEN=এই_সার্ভারের_token
 COMPOSE_PROFILES=panel
 ```
 
-আগে থেকে সার্ভার চললে আগে `./update.sh`। তারপর:
+আগে থেকে সার্ভার চললে আগে `make update dns`। তারপর, `~/rdns/dns` ফোল্ডারে:
 
 ```sh
 docker compose up -d --wait
@@ -375,11 +402,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://dns-api.example.com/routedns/v
 
 ### ঙ. প্রথমবার ঢোকা
 
-Setup code এক ঘণ্টা চলে। `panel.sh` সেটা দেখায়, আর একাউন্ট না থাকলে চালুর সময় লগেও আসে:
-
-```sh
-docker compose logs | grep 'setup code'
-```
+Setup code এক ঘণ্টা চলে। `make panel` সেটা দেখায়। সময় শেষ হলে `make code dns` দিয়ে নতুন নিন।
 
 `https://panel.example.com`-এ `https://dns-api.example.com` লিখুন, তারপর code, নাম আর পাসওয়ার্ড দিন। ঢুকে **একাউন্ট** পাতায় passkey যোগ করুন, বা 2FA চালু করুন।
 
@@ -392,7 +415,7 @@ Proxy সার্ভারের একাউন্ট আলাদা: বে�
 Code-এর সময় শেষ, বা পাসওয়ার্ড হারালে নতুন code বানিয়ে লগিনের নিচে **পাসওয়ার্ড বা কোড হারিয়েছে?**-তে দিন। এতে আগের একাউন্টের জায়গায় নতুনটা বসে, বাকি সব থাকে:
 
 ```sh
-docker compose exec dns /routedns-rs --reset-panel /etc/routedns-rs/config.toml      # proxy সার্ভারে dns-এর জায়গায় proxy
+make code dns
 ```
 
 ### বন্ধ করতে
@@ -400,23 +423,24 @@ docker compose exec dns /routedns-rs --reset-panel /etc/routedns-rs/config.toml 
 `.env`-এ `PANEL_ORIGIN` খালি করুন আর `COMPOSE_PROFILES`-এর লাইন মুছুন, তারপর:
 
 ```sh
-docker compose --profile panel down && docker compose up -d --wait
+make down dns && make up dns
 ```
 
 ## ১১. সমস্যা হলে
 
 | যা দেখছেন | কারণ আর সমাধান |
 |---|---|
+| `Which server?` | শেষে `dns` বা `proxy` লিখুন, যেমন `make up dns` |
 | `cannot assign requested address` | `DNS_LISTEN_IP` এই সার্ভারে নেই: `ip -br addr`। WireGuard-এর IP হলে সেটা চালু কি না দেখুন |
 | `address already in use` | অন্য প্রোগ্রাম ওই পোর্টে আছে: `sudo ss -ltnup` |
 | `write it to .env` | লেখার শুরুতে যে নাম আছে, `.env`-এ সেটা নেই |
 | DNS ঠিক, কিন্তু BD সাইট খোলে না | Proxy সার্ভার থেকে `curl -sSI -m 10 https://BD_DOMAIN/`। না খুললে `.env`-এ বাংলাদেশি IP-র proxy দিন |
-| Container বারবার বন্ধ হচ্ছে | `docker compose logs`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
+| Container বারবার বন্ধ হচ্ছে | `make logs dns`। DNS সার্ভারে বেশির ভাগ সময় সার্টিফিকেট 1000 নম্বর user পড়তে পারে না |
 | BD ডোমেইনে `SERVFAIL`, বাকি সব ঠিক | DNS সার্ভার proxy সার্ভারের 53-এ পৌঁছাতে পারছে না। DNS সার্ভার থেকে `nc -vz PROXY_SERVER_IP 53`, আর দুই `.env`-এর IP মেলান |
 | DNS সার্ভারের লগে `the server doesn't answer` | ওপরের মতো। শুধু এনক্রিপশন চালু থাকলে হয়? তাহলে দুই `.env`-এর `LINK_SECRET` এক নয় |
 | প্যানেল বলে সার্ভার থেকে উত্তর আসেনি | `PANEL_ORIGIN` ব্রাউজারের ঠিকানার সাথে হুবহু এক কি না দেখুন, শেষে `/` ছাড়া। তারপর ধাপ ১০-ঘ-এর দুই `curl` |
-| `docker compose ps`-এ `tunnel` বারবার `Restarting` | `TUNNEL_TOKEN` ভুল: `eyJ` দিয়ে শুরু পুরো লেখাটা চাই |
-| `curl`-এ `502` | Tunnel-এর Service ঠিকানা ভুল, বা DNS সার্ভারে Origin Server Name নেই। `docker compose logs tunnel` |
+| `make status`-এ `tunnel` বারবার `Restarting` | `TUNNEL_TOKEN` ভুল: `eyJ` দিয়ে শুরু পুরো লেখাটা চাই |
+| `curl`-এ `502` | Tunnel-এর Service ঠিকানা ভুল, বা DNS সার্ভারে Origin Server Name নেই। `make logs dns` |
 | `passes` খালি | গ্রাহক BD ডোমেইনের প্রশ্ন করেনি, বা DNS সার্ভারের পথে cache বসানো হয়েছে |
 | সব গ্রাহক আটকে যাচ্ছে | মুড `log`-এ ফেরান, তারপর `refused`-এর কারণ দেখুন |
 | নতুন যোগ করা ডোমেইন proxy দিয়ে যায় না | নামটা দুই সার্ভারেই যোগ করতে হয় |

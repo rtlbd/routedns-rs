@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Connects the server in this folder with the web panel: makes a Cloudflare
-# Tunnel to its API, writes it to .env, and starts it. Run it once on each server,
-# in the folder with .env.
+# Tunnel to its API, writes it to .env, and starts it. Once on each server, in the
+# folder with .env:
 #
-#   ./panel.sh --panel panel.example.com --api dns-api.example.com
+#   ../panel.sh --panel panel.example.com --api dns-api.example.com
+#
+# or one above: make panel dns PANEL=panel.example.com API=dns-api.example.com
 #
 # --panel is where the panel is, and --api a new address for this server. It asks
 # for a Cloudflare API token, which isn't kept. DNS is off for some seconds, as the
 # server starts again. Running it again changes nothing that is right already.
 set -euo pipefail
-cd "$(dirname "$0")"
 
 CLOUDFLARE=https://api.cloudflare.com/client/v4
 CONFIG=/etc/routedns-rs/config.toml
@@ -61,8 +62,8 @@ done
 HOST='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$'
 PANEL=${PANEL#https://} API=${API#https://}
 PANEL=${PANEL%/} API=${API%/}
-[[ $PANEL =~ $HOST ]] || die "where is the panel? --panel panel.example.com"
-[[ $API =~ $HOST ]] || die "which address should this server get? --api dns-api.example.com"
+[[ $PANEL =~ $HOST ]] || die "where is the panel? PANEL=panel.example.com"
+[[ $API =~ $HOST ]] || die "which address should this server get? API=$(basename "$PWD")-api.example.com"
 [ "$PANEL" != "$API" ] || die "the panel and this server need two addresses"
 
 [ -f .env ] || die "there is no .env here"
@@ -71,7 +72,7 @@ for program in docker curl jq; do
 done
 SETTINGS=$(docker compose --profile panel config --format json) || die "correct .env or docker-compose.yml first"
 SERVICE=$(jq -r '.services | keys[]' <<< "$SETTINGS" | grep -xE 'dns|proxy') || die "this isn't the folder of a server"
-jq -e '.services.tunnel' <<< "$SETTINGS" > /dev/null || die "this version has no panel yet, run update.sh first"
+jq -e '.services.tunnel' <<< "$SETTINGS" > /dev/null || die "this version has no panel yet, update first: make update $SERVICE"
 [ -n "$(docker compose ps --quiet "$SERVICE")" ] || die "the server doesn't run, start it first: docker compose up -d --wait"
 
 if [ "$SERVICE" = dns ]; then

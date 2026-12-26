@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Updates the server in this folder, and goes back by itself if the new version
-# doesn't start. Run it in the folder with .env, first on the proxy server.
+# doesn't start. First on the proxy server. In the folder with .env:
 #
-#   ./update.sh            to the last release
-#   ./update.sh v1.2.3     to this one
-#   ./update.sh --back     to what ran before the last update
+#   ../update.sh            to the last release        make update dns
+#   ../update.sh v1.2.3     to this one                make update dns VERSION=v1.2.3
+#   ../update.sh --back     to what ran before that    make back dns
 #
 # DNS is off for some seconds while the container is replaced. What was there
 # before is kept in backup/, with the customers and the keys in it.
 set -euo pipefail
-cd "$(dirname "$0")"
 
 REPOSITORY=rtlbd/routedns-rs
 KEEP=3 # backups
@@ -174,4 +173,4 @@ SWITCHING=
 # The tunnel of the panel. Customers don't need it.
 docker compose up -d || say "The panel has a problem, DNS doesn't: docker compose ps"
 backups | head -n "-$KEEP" | xargs -r rm -rf
-say "$NEW runs. To go back: ./update.sh --back"
+say "$NEW runs. To go back: make back $SERVICE"
